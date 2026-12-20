@@ -916,17 +916,26 @@ class VllmConfig:
     def get_varlen_decode_cudagraph_token_sizes(
         self, decode_query_len: int
     ) -> list[int]:
-        """Token counts of the FULL decode graphs for adaptive verification,
-        whose decode batches mix query lengths up to `decode_query_len`: the
-        token-count grid up to `max_decode_cudagraph_capture_requests` requests
-        of `decode_query_len` tokens each, within the decode token budget."""
+        """Token counts of the FULL decode graphs for mixed/adaptive decode,
+        whose batches mix query lengths up to `decode_query_len`: the
+        token-count grid up to the widest decode batch allowed by
+        `max_decode_cudagraph_capture_requests` and the decode query-length
+        schedule, within the decode token budget."""
         max_requests = self.compilation_config.max_decode_cudagraph_capture_requests
         assert max_requests is not None
+        try:
+            query_lens = self.get_decode_cudagraph_query_lens(decode_query_len)
+        except ValueError:
+            query_lens = {decode_query_len: self.scheduler_config.max_num_seqs}
+        max_decode_tokens = max(
+            (min(max_requests, max_reqs) * q for q, max_reqs in query_lens.items()),
+            default=0,
+        )
         max_tokens = min(
-            max_requests * decode_query_len,
+            max_decode_tokens,
             self.scheduler_config.max_num_batched_tokens,
             self.compilation_config.max_decode_cudagraph_capture_tokens
-            or max_requests * decode_query_len,
+            or max_decode_tokens,
         )
         return validate_cudagraph_capture_grid(
             current_platform.get_varlen_decode_cudagraph_capture_grid(

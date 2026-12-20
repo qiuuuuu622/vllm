@@ -12,12 +12,26 @@ from torch import nn
 _MISSING = object()
 # Pure uninitialized runtime scratch tensor attributes that never hold weights
 # (e.g. sized by `max_num_batched_tokens`, `max_num_seqs`, `num_speculative_tokens`,
-# or DBO microbatch count) and must never bust snapshot layout digests.
+# DBO microbatch count, or ReplaySSM / RecoverSSM runtime state) and must never
+# bust snapshot layout digests.
 _EXCLUDED_RUNTIME_TENSOR_ATTRS: frozenset[str] = frozenset(
     {
         "topk_indices_buffer",
         "_topk_indices_buffer",
         "packed_decode_scratch",
+        "recoverssm_records",
+        "recoverssm_verify",
+        "_replayssm_rand_seed",
+        "_replayssm_rand_seeds",
+    }
+)
+# Runtime scratch container classes held on attention/SSM layers whose source
+# modules live inside CuTe-DSL-hashed subtrees (keeping the exclusion here
+# avoids editing those files and busting persisted `.cuteaot` caches).
+_EXCLUDED_RUNTIME_CLASS_NAMES: frozenset[str] = frozenset(
+    {
+        "KDARecoverSSMRecords",
+        "CuteRecoverSSMVerify",
     }
 )
 
@@ -54,7 +68,10 @@ def _is_excluded_runtime_object(value: Any) -> bool:
     processes and would cause Xid-31 illegal memory accesses if restored.
     """
     cls = type(value)
-    if getattr(cls, "_exclude_from_weight_snapshot", False):
+    if (
+        getattr(cls, "_exclude_from_weight_snapshot", False)
+        or cls.__name__ in _EXCLUDED_RUNTIME_CLASS_NAMES
+    ):
         return True
     mod = getattr(cls, "__module__", "") or ""
     if (

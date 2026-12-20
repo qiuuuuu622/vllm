@@ -111,28 +111,69 @@ DEFAULT_LOGGING_CONFIG: dict[str, dict[str, Any] | Any] = {
 _last_configured_logging_config: "LoggingConfig | None" = None
 
 
+class _HashableLogArg:
+    """Hashable dedup wrapper preserving an unhashable log argument."""
+
+    __slots__ = ("value", "_key")
+
+    def __init__(self, value: Any) -> None:
+        self.value = value
+        self._key = (type(value), repr(value))
+
+    def __hash__(self) -> int:
+        return hash(self._key)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _HashableLogArg) and self._key == other._key
+
+
+def _make_hashable_log_args(args: tuple[Any, ...]) -> tuple[Hashable, ...]:
+    if not args:
+        return ()
+    result: list[Hashable] | None = None
+    for i, arg in enumerate(args):
+        try:
+            hash(arg)
+        except TypeError:
+            if result is None:
+                result = list(args[:i])
+            result.append(_HashableLogArg(arg))
+        else:
+            if result is not None:
+                result.append(arg)
+    return tuple(result) if result is not None else args
+
+
+def _unwrap_log_args(args: tuple[Any, ...]) -> tuple[Any, ...]:
+    if not any(isinstance(arg, _HashableLogArg) for arg in args):
+        return args
+    return tuple(
+        arg.value if isinstance(arg, _HashableLogArg) else arg for arg in args
+    )
+
+
 @lru_cache
 def _print_debug_once(logger: Logger, msg: str, *args: Hashable) -> None:
     # Set the stacklevel to 3 to print the original caller's line info
-    logger.debug(msg, *args, stacklevel=3)
+    logger.debug(msg, *_unwrap_log_args(args), stacklevel=3)
 
 
 @lru_cache
 def _print_info_once(logger: Logger, msg: str, *args: Hashable) -> None:
     # Set the stacklevel to 3 to print the original caller's line info
-    logger.info(msg, *args, stacklevel=3)
+    logger.info(msg, *_unwrap_log_args(args), stacklevel=3)
 
 
 @lru_cache
 def _print_warning_once(logger: Logger, msg: str, *args: Hashable) -> None:
     # Set the stacklevel to 3 to print the original caller's line info
-    logger.warning(msg, *args, stacklevel=3)
+    logger.warning(msg, *_unwrap_log_args(args), stacklevel=3)
 
 
 @lru_cache
 def _print_error_once(logger: Logger, msg: str, *args: Hashable) -> None:
     # Set the stacklevel to 3 to print the original caller's line info
-    logger.error(msg, *args, stacklevel=3)
+    logger.error(msg, *_unwrap_log_args(args), stacklevel=3)
 
 
 LogScope = Literal["process", "global", "local"]
@@ -160,39 +201,37 @@ class _VllmLogger(Logger):
 
     """
 
-    def debug_once(self, msg: str, *args: Hashable, scope: LogScope = "local") -> None:
+    def debug_once(self, msg: str, *args: Any, scope: LogScope = "local") -> None:
         """As [`debug`][logging.Logger.debug], but subsequent calls with
         the same message are silently dropped.
         """
         if not _should_log_with_scope(scope):
             return
-        _print_debug_once(self, msg, *args)
+        _print_debug_once(self, msg, *_make_hashable_log_args(args))
 
-    def info_once(self, msg: str, *args: Hashable, scope: LogScope = "local") -> None:
+    def info_once(self, msg: str, *args: Any, scope: LogScope = "local") -> None:
         """As [`info`][logging.Logger.info], but subsequent calls with
         the same message are silently dropped.
         """
         if not _should_log_with_scope(scope):
             return
-        _print_info_once(self, msg, *args)
+        _print_info_once(self, msg, *_make_hashable_log_args(args))
 
-    def warning_once(
-        self, msg: str, *args: Hashable, scope: LogScope = "local"
-    ) -> None:
+    def warning_once(self, msg: str, *args: Any, scope: LogScope = "local") -> None:
         """As [`warning`][logging.Logger.warning], but subsequent calls with
         the same message are silently dropped.
         """
         if not _should_log_with_scope(scope):
             return
-        _print_warning_once(self, msg, *args)
+        _print_warning_once(self, msg, *_make_hashable_log_args(args))
 
-    def error_once(self, msg: str, *args: Hashable, scope: LogScope = "local") -> None:
+    def error_once(self, msg: str, *args: Any, scope: LogScope = "local") -> None:
         """As [`error`][logging.Logger.error], but subsequent calls with
         the same message are silently dropped.
         """
         if not _should_log_with_scope(scope):
             return
-        _print_error_once(self, msg, *args)
+        _print_error_once(self, msg, *_make_hashable_log_args(args))
 
 
 # Pre-defined methods mapping to avoid repeated dictionary creation

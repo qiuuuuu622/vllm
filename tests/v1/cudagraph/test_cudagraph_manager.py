@@ -2390,3 +2390,158 @@ def test_sample_uses_captured_logits_for_trimmed_adaptive_verification():
     runner.sample(hidden_states, mixed_batch, None, token_logits=token_logits)
     assert len(compute_calls) == 1
     assert compute_calls[0].shape == (10, 4)
+
+
+def test_full_decode_only_spec_ladder_varlen_and_gdn_capture(monkeypatch):
+    """Regression test for c33-174 (5d7847b6):
+    With `FULL_DECODE_ONLY`, `max_num_seqs=64`, `spec_tokens=4`,
+    `num_speculative_tokens_per_batch_size=[[1,8,4],[9,20,3],[21,40,2],[41,64,1]]`,
+    and `decode_cudagraph_capture_request_sizes=[1,4,8,16,32,48,64]`:
+    - Uniform decode caps `max_cudagraph_capture_size` at `64 * (1 + 1) = 128`
+      (and GDN sizes `decode_cudagraph_max_bs = min(64 * 5, 128) = 128`).
+    - Varlen decode graphs MUST also respect the spec ladder and recorded
+      `max_cudagraph_capture_size` (<= 128, never `64 * 5 = 320`), so GDN's
+      `build_for_cudagraph_capture()` succeeds for every captured descriptor.
+    - Runtime uniform decode at every batch size 1..64 dispatches to an exact
+      captured FULL decode graph for its ladder tier."""
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+    from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+
+    ladder = [(1, 8, 4), (9, 20, 3), (21, 40, 2), (41, 64, 1)]
+    decode_sizes = [1, 4, 8, 16, 32, 48, 64]
+
+    compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        prefill_cudagraph_capture_token_sizes=[1, 2, 4, 8, 16, 32, 64, 128, 256, 512],
+        decode_cudagraph_capture_request_sizes=decode_sizes,
+    )
+    vllm_config = MagicMock(spec=VllmConfig)
+    vllm_config.compilation_config = compilation_config
+    vllm_config.model_config.max_model_len = 8192
+    vllm_config.scheduler_config = SchedulerConfig.default_factory(
+        max_num_seqs=64,
+        max_num_batched_tokens=8192,
+    )
+    vllm_config.parallel_config = ParallelConfig()
+    vllm_config.cache_config = SimpleNamespace(use_kda_recoverssm=False)
+    vllm_config.performance_mode = "balanced"
+    vllm_config.num_speculative_tokens = 4
+    vllm_config.num_spec_tokens_for_verification = 4
+    speculative_config = MagicMock()
+    speculative_config.uses_dynamic_speculative_decoding.return_value = True
+    speculative_config.num_speculative_tokens_per_batch_size = ladder
+    speculative_config.enable_adaptive_verification = False
+    vllm_config.speculative_config = speculative_config
+    vllm_config.get_draft_decode_cudagraph_request_sizes.return_value = []
+    _split_capture_sizes(vllm_config, legacy_sizes=False)
+
+    assert compilation_config.max_cudagraph_capture_size == 128
+    varlen_sizes = vllm_config.get_varlen_decode_cudagraph_token_sizes(5)
+    assert varlen_sizes[-1] == 128
+
+    query_lens = vllm_config.get_decode_cudagraph_query_lens(5)
+    assert query_lens == {5: 8, 4: 20, 3: 40, 2: 64}
+
+    manager = gpu_cudagraph_utils.CudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens=query_lens,
+        varlen_decode=True,
+    )
+    manager._graphs_captured = True
+
+    full_descs = manager._capture_descs[CUDAGraphMode.FULL]
+    assert full_descs
+    assert max(d.num_tokens for d in full_descs) == 128
+
+    # Exercise the exact GDN `build_for_cudagraph_capture()` guard on every
+    # captured descriptor (uniform and varlen).
+    gdn_builder = object.__new__(GDNAttentionMetadataBuilder)
+    gdn_builder.decode_cudagraph_max_bs = min(
+        vllm_config.scheduler_config.max_num_seqs * (4 + 1),
+        compilation_config.max_cudagraph_capture_size,
+    )
+    assert gdn_builder.decode_cudagraph_max_bs == 128
+    called_shapes: list[tuple[int, int]] = []
+    gdn_builder.build = lambda _idx, m, *_args, **_kwargs: called_shapes.append(
+        (m.num_reqs, m.num_actual_tokens)
+    )
+    for desc in full_descs:
+        num_reqs = desc.dummy_num_reqs(64)
+        num_tokens = desc.num_tokens
+        qsl = torch.zeros(num_reqs + 1, dtype=torch.int32)
+        qsl[1:] = torch.linspace(1, num_tokens, steps=num_reqs).to(torch.int32)
+        qsl[-1] = num_tokens
+        common = SimpleNamespace(
+            num_reqs=num_reqs,
+            num_actual_tokens=num_tokens,
+            query_start_loc=qsl,
+            query_start_loc_cpu=qsl,
+        )
+        gdn_builder.build_for_cudagraph_capture(common)
+    assert len(called_shapes) == len(full_descs)
+
+    # Every runtime batch size 1..64 at its ladder K hits an exact FULL graph.
+    dense_schedule = build_dynamic_sd_schedule_lookup(ladder, 64, 4)
+    for batch_size in range(1, 65):
+        q = 1 + dense_schedule[batch_size]
+        desc = manager.dispatch(
+            num_reqs=batch_size,
+            num_tokens=batch_size * q,
+            uniform_token_count=q,
+            num_active_loras=0,
+            max_query_len=q,
+        )
+        assert desc.cg_mode == CUDAGraphMode.FULL
+        assert desc.uniform_token_count == q
+        assert desc.num_reqs is not None and desc.num_reqs >= batch_size
+        assert desc.num_tokens == desc.num_reqs * q <= 128
+
+    # A drafter with wider decode_query_len (e.g. StandaloneAR's q + 1 = 6) and
+    # varlen_decode=True must also stay within max_cudagraph_capture_size (128).
+    drafter_manager = gpu_cudagraph_utils.CudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens=vllm_config.get_decode_cudagraph_query_lens(6),
+        varlen_decode=True,
+    )
+    assert (
+        max(d.num_tokens for d in drafter_manager._capture_descs[CUDAGraphMode.FULL])
+        <= compilation_config.max_cudagraph_capture_size
+    )
+
+    # Edge case: ladder dropping all the way to K=0 at high batch caps at 64.
+    speculative_config.num_speculative_tokens_per_batch_size = [
+        (1, 8, 4),
+        (9, 64, 0),
+    ]
+    vllm_config.compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        prefill_cudagraph_capture_token_sizes=[1, 2, 4, 8, 16, 32, 64, 128, 256, 512],
+        decode_cudagraph_capture_request_sizes=decode_sizes,
+    )
+    _split_capture_sizes(vllm_config, legacy_sizes=False)
+    assert vllm_config.compilation_config.max_cudagraph_capture_size == 64
+    assert vllm_config.get_varlen_decode_cudagraph_token_sizes(5)[-1] == 64
+
+    # Edge case: empty decode request sizes -> empty varlen sizes.
+    vllm_config.compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        prefill_cudagraph_capture_token_sizes=[1, 2, 4, 8, 16, 32, 64, 128, 256, 512],
+        decode_cudagraph_capture_request_sizes=[],
+    )
+    _split_capture_sizes(vllm_config, legacy_sizes=False)
+    assert vllm_config.get_varlen_decode_cudagraph_token_sizes(5) == []

@@ -347,12 +347,20 @@ class CudaGraphManager:
         token_keyed_descs: list[BatchExecutionDescriptor] = []
         # With one routine for every batch, decode batches take token-keyed graphs.
         capture_decode = separate_decode_routine and decode_mode != CUDAGraphMode.NONE
+        decode_max_tokens = decode_cudagraph_capture_max_tokens(compilation_config)
         if capture_decode and self.varlen_decode:
             # Varlen decode graphs take any mix of 1..decode_query_len tokens per
             # request, worst case 1 token per request (or max_num_reqs).
-            varlen_sizes = self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
-                self.decode_query_len
-            )
+            # Attention backends size CUDA graph buffers by the recorded max
+            # (`decode_max_tokens`), so varlen decode graphs must stay within it
+            # just like uniform decode graphs below.
+            varlen_sizes = [
+                n
+                for n in self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
+                    self.decode_query_len
+                )
+                if n <= decode_max_tokens
+            ]
             for num_tokens, num_active_loras in product(
                 varlen_sizes, self.lora_capture_cases
             ):
@@ -374,7 +382,7 @@ class CudaGraphManager:
             decode_shapes = decode_cudagraph_capture_shapes(
                 decode_sizes,
                 self.decode_max_reqs,
-                decode_cudagraph_capture_max_tokens(compilation_config),
+                decode_max_tokens,
             )
             for (n, q), num_active_loras in product(
                 decode_shapes, self.lora_capture_cases
