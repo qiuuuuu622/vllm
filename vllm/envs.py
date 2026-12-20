@@ -282,6 +282,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE: bool = False
     VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD: bool = False
     VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE: bool = False
+    VLLM_KIMI_K3_SM120_SP_AG_MXFP8: bool = False
     VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ: bool = False
     VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D: bool = False
     VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D_MIN_TOKENS: int = 8192
@@ -2484,6 +2485,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", "0")
         .strip()
         .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in SM120 CUDA-Graph-safe decode MXFP8-packed sequence-parallel
+    # all_gather: locally quantizes sharded AttnRes outputs [M/TP, 7168] into
+    # contiguous packed int32 [M/TP, 1848] (7,392 B/row, -48.4% PCIe traffic;
+    # or +BF16 wkv_index tail for DSA), gathers over PCIe IPC, and unpacks +
+    # F8_128x4-swizzles into QuantizedActivation(kMxfp8Dynamic) for downstream
+    # KDA/DSA/MLP linears without duplicating full-batch mxfp8_e4m3_quantize.
+    "VLLM_KIMI_K3_SM120_SP_AG_MXFP8": lambda: (
+        os.getenv("VLLM_KIMI_K3_SM120_SP_AG_MXFP8", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Opt-in CUDA-Graph-safe Kimi-K3 non-MegaMoE decode overlap: runs grouped

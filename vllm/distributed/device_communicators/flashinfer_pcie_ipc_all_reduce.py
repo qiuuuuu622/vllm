@@ -2028,11 +2028,15 @@ class FlashInferPcieIpcAllGather:
         prepare_fn = getattr(self.workspace, "prepare", None)
         if not callable(prepare_fn):
             return
+        candidate_rows = {num_tokens}
+        if self.world_size > 1:
+            candidate_rows.add(cdiv(num_tokens, self.world_size))
         missing = [
-            (num_tokens, width)
+            (rows, width)
+            for rows in sorted(candidate_rows)
             for width in sorted(self.widths)
-            if num_tokens <= self.max_rows.get(width, 0)
-            and (num_tokens, width) not in self._prepared_shapes
+            if rows <= self.max_rows.get(width, 0)
+            and (rows, width) not in self._prepared_shapes
         ]
         if missing:
             prepare_fn(missing, dtype=self.dtype)
