@@ -70,9 +70,9 @@ from vllm.model_executor.layers.fused_moe import all2all_utils
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
+    FUSED_MOE_UNQUANTIZED_CONFIG,
     FusedMoEConfig,
     FusedMoEParallelConfig,
-    FusedMoEQuantConfig,
 )
 from vllm.model_executor.layers.fused_moe.prepare_finalize import (
     flashinfer_rdma as rdma_mod,
@@ -223,6 +223,7 @@ def _make_moe_config(
         dp_rank=0,
         ep_size=ep_size,
         ep_rank=0,
+        sp_size=1,
         use_ep=True,
         all2all_backend="flashinfer_rdma",
         enable_eplb=False,
@@ -434,24 +435,29 @@ def _run_all2all_utils_1wave(
     _world_size = world_size
 
     class _FakeMoe:
-        use_fi_rdma_kernels = True
-        use_alltoall_batched_kernels = False
-        use_ag_rs_all2all_kernels = False
-        use_mooncake_ep_kernels = False
-        use_nixl_ep_kernels = False
         use_deepep_ht_kernels = False
         use_deepep_ll_kernels = False
+        use_deepep_v2_kernels = False
+        use_moonep_kernels = False
+        use_mooncake_ep_kernels = False
+        use_nixl_ep_kernels = False
         use_pplx_kernels = False
+        use_mori_epv2_kernels = False
+        use_mori_epv1_kernels = False
         use_mori_kernels = False
         use_fi_nvl_two_sided_kernels = False
         use_fi_nvl_one_sided_kernels = False
         use_fi_ep_ll_kernels = False
+        use_fi_rdma_kernels = True
+        use_alltoall_batched_kernels = False
+        use_ag_rs_all2all_kernels = False
         hidden_dim = 3584
         num_experts = _num_experts
         num_local_experts = _num_experts // _world_size
         experts_per_token = 16
         max_num_tokens = 1280
         moe_parallel_config = SimpleNamespace(
+            use_passthrough_all2all=False,
             use_all2all_kernels=True,
             sp_size=8,
             is_sequence_parallel=True,
@@ -895,7 +901,7 @@ def _build_1wave_e2e_harness(
                 top_k=top_k,
                 ep_size=num_ranks,
             )
-            self.quant_config = FusedMoEQuantConfig()
+            self.quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
             self.a2_scale = None
             self._expects_unq = True
 
