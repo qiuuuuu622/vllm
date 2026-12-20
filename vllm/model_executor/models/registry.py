@@ -4,6 +4,7 @@
 `tests/models/registry.py` with example HuggingFace models for it.
 """
 
+import contextlib
 import importlib
 import importlib.util
 import json
@@ -12,6 +13,8 @@ import pickle
 import subprocess
 import sys
 import tempfile
+import threading
+import traceback
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Set
 from dataclasses import asdict, dataclass, field
@@ -1720,10 +1723,76 @@ def _fill_model_info_cache(models: list[_LazyRegisteredModel]) -> None:
         model._save_modelinfo_to_cache(mi, module_hash)
 
 
+def _can_fork_in_subprocess() -> bool:
+    """Whether `os.fork()` is safe for isolating model-class inspection.
+
+    Forking inherits pre-imported Python/PyTorch/vLLM modules via CoW
+    (critical under `vllm warm-pool`, cutting cache-miss inspection from ~11s
+    to <0.5s) while isolating any CUDA initialization inside the child. Falls
+    back to `subprocess.run` off POSIX, with multiple threads, or once
+    CUDA/accelerator state is initialized in the parent.
+    """
+    if not hasattr(os, "fork") or threading.active_count() != 1:
+        return False
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None and cuda_mod.is_initialized():
+            return False
+        accel_mod = getattr(torch_mod, "accelerator", None)
+        is_init = getattr(accel_mod, "is_initialized", None)
+        if callable(is_init) and is_init():
+            return False
+    return True
+
+
+def _run_in_forked_subprocess(fn: Callable[[], _T], tempdir: str) -> _T:
+    output_filepath = os.path.join(tempdir, "registry_output.tmp")
+    error_filepath = os.path.join(tempdir, "registry_error.tmp")
+
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            stream.flush()
+
+    pid = os.fork()
+    if pid == 0:
+        try:
+            from vllm.plugins import load_general_plugins
+
+            load_general_plugins()
+            result = fn()
+            with open(output_filepath, "wb") as f:
+                f.write(pickle.dumps(result))
+            os._exit(0)
+        except BaseException:
+            with (
+                contextlib.suppress(Exception),
+                open(error_filepath, "w", encoding="utf-8") as ef,
+            ):
+                ef.write(traceback.format_exc())
+            os._exit(1)
+
+    _, status = os.waitpid(pid, 0)
+    if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+        err_msg = ""
+        if os.path.exists(error_filepath):
+            with open(error_filepath, encoding="utf-8") as ef:
+                err_msg = ef.read()
+        elif os.WIFSIGNALED(status):
+            err_msg = f"Forked subprocess terminated by signal {os.WTERMSIG(status)}"
+        raise RuntimeError(f"Error raised in subprocess:\n{err_msg}")
+
+    with open(output_filepath, "rb") as f:
+        return pickle.load(f)
+
+
 def _run_in_subprocess(fn: Callable[[], _T]) -> _T:
     # NOTE: We use a temporary directory instead of a temporary file to avoid
     # issues like https://stackoverflow.com/questions/23212435/permission-denied-to-write-to-my-temporary-file
     with tempfile.TemporaryDirectory() as tempdir:
+        if _can_fork_in_subprocess():
+            return _run_in_forked_subprocess(fn, tempdir)
+
         output_filepath = os.path.join(tempdir, "registry_output.tmp")
 
         # `cloudpickle` allows pickling lambda functions directly

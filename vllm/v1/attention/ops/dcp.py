@@ -2314,6 +2314,8 @@ class MLADCPManager:
                 "Using direct symmetric-memory DCP chunked-context KV gather for MLA."
             )
             self._kv_gather = direct_workspace.gather
+        elif callable(getattr(self.group, "all_gather_into", None)):
+            self._kv_gather = self.group.all_gather_into
         else:
             self._kv_gather = functools.partial(
                 torch.distributed.all_gather_single,
