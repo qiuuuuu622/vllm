@@ -1118,9 +1118,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         decode_attn_res_fuse = getattr(
             envs, "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", False
         )
+        sp_ag_mxfp8 = getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
         defer_last_combine = int(getattr(envs, "VLLM_KIMI_K3_DEFER_LAST_COMBINE", 0))
         if (
-            not (envs.VLLM_PREFILL_QUANT_FUSION or decode_attn_res_fuse)
+            not (envs.VLLM_PREFILL_QUANT_FUSION or decode_attn_res_fuse or sp_ag_mxfp8)
             or not current_platform.is_cuda()
             or not current_platform.is_device_capability_family(120)
         ):
@@ -1135,11 +1136,13 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
         # Detect whether in_proj_qkvgfab can consume prequantized MXFP8 rows
         # directly (used when VLLM_KIMI_K3_RING_HOP_OVERLAP=1,
-        # VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE=1, or
+        # VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE=1,
+        # VLLM_KIMI_K3_SM120_SP_AG_MXFP8=1, or
         # VLLM_KIMI_K3_DEFER_LAST_COMBINE>=3).
         if (
             getattr(envs, "VLLM_KIMI_K3_RING_HOP_OVERLAP", False)
             or decode_attn_res_fuse
+            or sp_ag_mxfp8
             or defer_last_combine >= 3
         ):
             in_proj = getattr(self, "in_proj_qkvgfab", None)
@@ -1217,6 +1220,43 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
         return not linear_uses_decode_gemv(self.in_proj_qkvgfab, num_tokens)
 
+    def can_consume_sp_ag_mxfp8(
+        self,
+        shard_hidden: torch.Tensor,
+        full_num_tokens: int,
+    ) -> bool:
+        """Whether SP pre-attn norm may fuse packed MXFP8 quantization, gather
+        packed int32 rows across TP, and feed `QuantizedActivation(kMxfp8Dynamic)`
+        directly into `in_proj_qkvgfab` without BF16 materialization
+        (CUDA-Graph safe on SM120 decode)."""
+        if not (
+            envs.VLLM_KIMI_K3_SM120_SP_AG_MXFP8
+            and getattr(self, "_can_fuse_in_proj_mxfp8", False)
+            and shard_hidden.is_cuda
+            and shard_hidden.dtype == torch.bfloat16
+            and shard_hidden.ndim == 2
+            and 0 < shard_hidden.shape[0] <= 256
+            and shard_hidden.shape[1] == 7168
+            and shard_hidden.is_contiguous()
+            and full_num_tokens > 0
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and not torch.compiler.is_compiling()
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            return False
+        if (
+            self._projection_events is not None
+            and self._projection_aux_stream is not None
+            and full_num_tokens <= self._projection_overlap_max_tokens
+        ):
+            return False
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            linear_uses_decode_gemv,
+        )
+
+        return not linear_uses_decode_gemv(self.in_proj_qkvgfab, full_num_tokens)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1224,7 +1264,14 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         *,
         prequantized_mxfp8: QuantizedActivation | None = None,
     ) -> torch.Tensor:
-        num_tokens = hidden_states.size(0)
+        if prequantized_mxfp8 is not None:
+            num_tokens = int(prequantized_mxfp8.orig_shape[0])
+            out_dtype = prequantized_mxfp8.orig_dtype
+            out_device = prequantized_mxfp8.data.device
+        else:
+            num_tokens = hidden_states.size(0)
+            out_dtype = hidden_states.dtype
+            out_device = hidden_states.device
         projection_events = self._projection_events
         projection_aux_stream = self._projection_aux_stream
         if (
@@ -1272,8 +1319,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         g2 = g_proj_states.reshape(num_tokens, self.local_num_heads, self.head_dim)
         core_attn_out = torch.empty(
             (1, num_tokens, self.local_num_heads, self.head_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
+            dtype=out_dtype,
+            device=out_device,
         )
         fuse_o_norm_mxfp8 = False
         if (

@@ -223,10 +223,12 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         self._can_share_qkv_g_mxfp8_input = False
         self._can_fuse_wkv_index_mxfp8_input = False
         self._can_fuse_qkv_a_mxfp8_input = False
+        sp_ag_mxfp8 = getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
         if (
             not (
                 envs.VLLM_PREFILL_QUANT_FUSION
                 or envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+                or sp_ag_mxfp8
             )
             or not current_platform.is_cuda()
             or not current_platform.is_device_capability_family(120)
@@ -259,7 +261,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         if self.q_lora_rank is not None:
             qkv_in = _swizzled_mxfp8_unpadded_in_features(self.fused_qkv_a_proj)
             if qkv_in is not None:
-                if envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE:
+                if envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE or sp_ag_mxfp8:
                     assert self.fused_qkv_a_proj is not None
                     self.fused_qkv_a_proj.prequantized_input = True
                     self._can_fuse_qkv_a_mxfp8_input = True
@@ -327,6 +329,74 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             and not linear_uses_decode_gemv(self.g_proj, num_tokens)
         )
         return qkv_wants_mxfp8 or g_wants_mxfp8
+
+    def sp_ag_mxfp8_extra_wkv_cols(
+        self,
+        shard_hidden: torch.Tensor,
+        full_num_tokens: int,
+    ) -> int | None:
+        """Whether this MLA wrapper can run completely without BF16
+        `hidden_states` after SP all-gather, consuming `prequantized_mxfp8`
+        for `fused_qkv_a_proj` (+ `g_proj`) and optional exact-BF16
+        `precomputed_wkv` packed into the same SP all-gather payload.
+
+        Returns:
+          - `None`: not eligible (fall back to BF16 `sp_all_gather`).
+          - `0`: eligible with zero BF16 tail (non-sparse or `skip_topk`).
+          - `wkv_dim > 0`: eligible sparse DSA layer needing local BF16
+            `wkv_index` packed as `wkv_dim` BF16 cols (`wkv_dim % 8 == 0`).
+
+        """
+        can_qkv = getattr(self, "_can_fuse_qkv_a_mxfp8_input", False)
+        can_share_g = getattr(self, "_can_share_qkv_g_mxfp8_input", False)
+        if not (
+            envs.VLLM_KIMI_K3_SM120_SP_AG_MXFP8
+            and self.q_lora_rank is not None
+            and self.fused_qkv_a_proj is not None
+            and (can_qkv or can_share_g)
+            and (self.g_proj is None or can_share_g)
+            and shard_hidden.is_cuda
+            and shard_hidden.dtype == torch.bfloat16
+            and shard_hidden.ndim == 2
+            and 0 < shard_hidden.shape[0] <= 256
+            and shard_hidden.shape[1] == 7168
+            and shard_hidden.is_contiguous()
+            and full_num_tokens > 0
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and not torch.compiler.is_compiling()
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            return None
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            linear_uses_decode_gemv,
+        )
+
+        if linear_uses_decode_gemv(self.fused_qkv_a_proj, full_num_tokens):
+            return None
+        if self.g_proj is not None and linear_uses_decode_gemv(
+            self.g_proj, full_num_tokens
+        ):
+            return None
+
+        if self.indexer is not None and self.is_sparse and not self.skip_topk:
+            if not getattr(self.indexer, "supports_precomputed_wkv", False):
+                return None
+            wkv_linear = getattr(self.indexer, "wkv_index", None)
+            wkv_weight = getattr(wkv_linear, "weight", None)
+            if not (
+                isinstance(wkv_weight, torch.Tensor)
+                and wkv_weight.is_cuda
+                and wkv_weight.dtype == torch.bfloat16
+                and wkv_weight.ndim == 2
+                and int(wkv_weight.shape[1]) == 7168
+            ):
+                return None
+            wkv_dim = int(wkv_weight.shape[0])
+            if wkv_dim <= 0 or wkv_dim % 8 != 0:
+                return None
+            return wkv_dim
+        return 0
 
     def _uses_fused_q_fp8_quant(self) -> bool:
         if not self.fuse_qkv_rmsnorm or self.q_lora_rank is None:

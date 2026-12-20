@@ -686,6 +686,7 @@ class KimiK3DSAAttention(nn.Module):
 
         self.num_heads = num_heads
         tp_size = get_tensor_model_parallel_world_size()
+        self.tp_size = tp_size
         if num_heads % tp_size > 0:
             num_padded_heads = (num_heads + tp_size - 1) // tp_size * tp_size
             logger.warning_once(
@@ -976,16 +977,39 @@ class KimiK3DSAAttention(nn.Module):
             return False
         return self.mla_attn.can_consume_prequantized_mxfp8(hidden_states)
 
+    def sp_ag_mxfp8_extra_wkv_cols(
+        self,
+        shard_hidden: torch.Tensor,
+        full_num_tokens: int,
+    ) -> int | None:
+        """Return exact-BF16 `wkv_index` tail cols (`0` or `wkv_dim`) if this
+        DSA layer can run SP-AG-MXFP8 without BF16 `hidden_states`, else None."""
+        if self._packed is not None:
+            return None
+        return self.mla_attn.sp_ag_mxfp8_extra_wkv_cols(shard_hidden, full_num_tokens)
+
+    def project_local_wkv(
+        self,
+        hidden_states_shard: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """Project exact BF16 `wkv_index` on local SP shard directly into `out`."""
+        torch.mm(hidden_states_shard, self.dsa_indexer.wkv_index.weight.t(), out=out)
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         *,
         prequantized_mxfp8: QuantizedActivation | None = None,
+        precomputed_wkv: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self._packed is None:
             return self.mla_attn(
-                positions, hidden_states, prequantized_mxfp8=prequantized_mxfp8
+                positions,
+                hidden_states,
+                prequantized_mxfp8=prequantized_mxfp8,
+                precomputed_wkv=precomputed_wkv,
             )
         # As in the dense Kimi-K3 MLA: the output-gate GEMM overlaps the
         # attention front-end on the aux stream for small batches.

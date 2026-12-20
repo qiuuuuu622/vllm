@@ -139,7 +139,9 @@ from vllm.models.kimi_k3.nvidia.low_latency_gemm import (
 )
 from vllm.models.kimi_k3.nvidia.mla import MultiHeadLatentAttention
 from vllm.models.kimi_k3.nvidia.ops.attn_res import (
+    _sm120_sp_ag_mxfp8_eligible,
     attn_res,
+    attn_res_packed_mxfp8,
     attn_res_with_mxfp8,
     uses_native_sm100_attn_res,
 )
@@ -687,6 +689,7 @@ class KimiMLP(nn.Module):
         self._can_fuse_down_proj_mxfp8 = False
         self._can_fuse_down_proj_humming_mxfp8 = False
         self._can_fuse_gate_up_mxfp8_input = False
+        self._can_sp_ag_gate_up_mxfp8 = False
         self._humming_down_act_params: Any = None
 
     def process_weights_after_loading(self) -> None:
@@ -697,13 +700,20 @@ class KimiMLP(nn.Module):
         self._can_fuse_down_proj_mxfp8 = False
         self._can_fuse_down_proj_humming_mxfp8 = False
         self._can_fuse_gate_up_mxfp8_input = False
+        self._can_sp_ag_gate_up_mxfp8 = False
         self._humming_down_act_params = None
         allow_flashinfer_cutlass = getattr(
             envs, "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", None
         )
+        sp_ag_mxfp8 = getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
         if (
-            envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
-            and not self.shard_sequence_parallel
+            (
+                (
+                    envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+                    and not self.shard_sequence_parallel
+                )
+                or (sp_ag_mxfp8 and self.shard_sequence_parallel)
+            )
             and getattr(self.gate_up_proj, "bias", None) is None
             and not getattr(self.gate_up_proj, "requires_unquantized_input", False)
             and current_platform.is_cuda()
@@ -721,7 +731,10 @@ class KimiMLP(nn.Module):
                 == 7168
             ):
                 self.gate_up_proj.prequantized_input = True
-                self._can_fuse_gate_up_mxfp8_input = True
+                if self.shard_sequence_parallel:
+                    self._can_sp_ag_gate_up_mxfp8 = True
+                else:
+                    self._can_fuse_gate_up_mxfp8_input = True
         allow_padded_k_mxfp8 = (
             envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K
             and self._down_proj_padded_k > 0
@@ -979,6 +992,48 @@ class KimiMLP(nn.Module):
 
         return not linear_uses_decode_gemv(self.gate_up_proj, hidden_states.shape[0])
 
+    @property
+    def tp_all_gather_widths(self) -> tuple[tuple[int, torch.dtype], ...]:
+        """Packed int32 row width when sharded SP MLP uses MXFP8 SP all-gather."""
+        if (
+            getattr(self, "shard_sequence_parallel", False)
+            and getattr(self, "_can_sp_ag_gate_up_mxfp8", False)
+            and getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
+            and not getattr(envs, "VLLM_BATCH_INVARIANT", False)
+        ):
+            from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+                packed_mxfp8_i32_cols,
+            )
+
+            return ((packed_mxfp8_i32_cols(7168), torch.int32),)
+        return ()
+
+    def _can_sp_ag_mxfp8(self, x: torch.Tensor) -> bool:
+        """Whether this TP-sharded SP `KimiMLP` may pack MXFP8 locally before
+        `sp_all_gather` (CUDA-Graph safe on SM120 decode)."""
+        if not (
+            getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
+            and getattr(self, "_can_sp_ag_gate_up_mxfp8", False)
+            and getattr(self, "shard_sequence_parallel", False)
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and 0 < x.shape[0] <= 256
+            and x.shape[1] == 7168
+            and x.is_contiguous()
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and not torch.compiler.is_compiling()
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            return False
+        from vllm.model_executor.kernels.linear.decode_gemv import (
+            linear_uses_decode_gemv,
+        )
+
+        full_rows = x.shape[0] * get_tensor_model_parallel_world_size()
+        return not linear_uses_decode_gemv(self.gate_up_proj, full_rows)
+
     def supports_split_forward(self) -> bool:
         """Whether this MLP can split into `forward_gate_up_act` (w13 + act)
         and `forward_down_proj` (w2) with identical kernels, 1.0x weight reads,
@@ -1018,7 +1073,22 @@ class KimiMLP(nn.Module):
             # compute this rank's partial for all of them, then reduce-scatter,
             # which sums across TP and restores the sequence sharding.
             assert isinstance(x, torch.Tensor)
-            x = sp_all_gather(x)
+            if self._can_sp_ag_mxfp8(x):
+                from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+                    pack_mxfp8_rows_i32,
+                    sp_all_gather_packed_mxfp8,
+                )
+
+                packed_i32 = pack_mxfp8_rows_i32(x)
+                full_rows = x.shape[0] * get_tensor_model_parallel_world_size()
+                x, _ = sp_all_gather_packed_mxfp8(
+                    packed_i32,
+                    full_rows,
+                    x.shape[1],
+                    x.dtype,
+                )
+            else:
+                x = sp_all_gather(x)
         x = self._forward_gate_up_act(x)
 
         if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(x):
@@ -2617,6 +2687,156 @@ class KimiDecoderLayer(nn.Module):
         _run_tail_norm(norm_out[ready_rows:], False)
         return norm_out, False
 
+    @property
+    def tp_all_gather_widths(self) -> tuple[tuple[int, torch.dtype], ...]:
+        """Packed int32 row width(s) for SM120 MXFP8 SP all-gather."""
+        if not (
+            self.use_sequence_parallel
+            and self.use_attn_res
+            and self.hidden_size == 7168
+            and getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
+            and not getattr(envs, "VLLM_BATCH_INVARIANT", False)
+        ):
+            return ()
+        from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+            packed_mxfp8_i32_cols,
+        )
+
+        if isinstance(self.self_attn, KimiK3DeltaAttention):
+            if getattr(self.self_attn, "_can_fuse_in_proj_mxfp8", False):
+                return ((packed_mxfp8_i32_cols(self.hidden_size), torch.int32),)
+            return ()
+        if isinstance(self.self_attn, KimiK3DSAAttention):
+            mla = self.self_attn.mla_attn
+            can_qkv = getattr(mla, "_can_fuse_qkv_a_mxfp8_input", False)
+            can_share_g = getattr(mla, "_can_share_qkv_g_mxfp8_input", False)
+            if (
+                self.self_attn._packed is None
+                and mla.q_lora_rank is not None
+                and mla.fused_qkv_a_proj is not None
+                and (can_qkv or can_share_g)
+                and (mla.g_proj is None or can_share_g)
+            ):
+                if mla.is_sparse and not mla.skip_topk:
+                    if self.self_attn.dsa_indexer.supports_precomputed_wkv:
+                        wkv_weight = self.self_attn.dsa_indexer.wkv_index.weight
+                        wkv_dim = int(wkv_weight.shape[0])
+                        if wkv_dim > 0 and wkv_dim % 8 == 0:
+                            return (
+                                (
+                                    packed_mxfp8_i32_cols(self.hidden_size, wkv_dim),
+                                    torch.int32,
+                                ),
+                            )
+                    return ()
+                return ((packed_mxfp8_i32_cols(self.hidden_size), torch.int32),)
+        return ()
+
+    def _try_sp_ag_mxfp8_pre_attn_and_attention(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | None,
+        residual: torch.Tensor,
+        prefix_sum: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """SM120 decode SP-AG-MXFP8 fast path: fuses local MXFP8 packing into
+        sharded AttnRes, optionally projects exact BF16 DSA `wkv_index` into
+        the packed tail, gathers int32 rows over PCIe IPC (-48.4% / -46.2%
+        wire bytes), unpacks + F8_128x4 swizzles, and feeds `self_attn`."""
+        if not getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False):
+            return None
+        full_num_tokens = int(positions.shape[0])
+        shard_rows = int(prefix_sum.shape[0])
+        if full_num_tokens <= 0 or shard_rows <= 0:
+            return None
+        if getattr(envs, "VLLM_KIMI_K3_RING_HOP_OVERLAP", False):
+            from vllm.models.kimi_k3.nvidia.ring_hop_overlap import (
+                _min_streamed_shard_rows,
+            )
+
+            if shard_rows >= _min_streamed_shard_rows():
+                return None
+
+        extra_wkv_cols: int | None
+        if callable(getattr(self.self_attn, "can_consume_sp_ag_mxfp8", None)):
+            if not self.self_attn.can_consume_sp_ag_mxfp8(prefix_sum, full_num_tokens):
+                return None
+            extra_wkv_cols = 0
+        elif callable(getattr(self.self_attn, "sp_ag_mxfp8_extra_wkv_cols", None)):
+            extra_wkv_cols = self.self_attn.sp_ag_mxfp8_extra_wkv_cols(
+                prefix_sum, full_num_tokens
+            )
+            if extra_wkv_cols is None:
+                return None
+        else:
+            return None
+
+        block_write_idx = self.block_write_idx if self.is_block_write_layer else -1
+        if not _sm120_sp_ag_mxfp8_eligible(
+            prefix_sum,
+            hidden_states,
+            residual,
+            self.prev_valid_blocks,
+            block_write_idx,
+        ):
+            return None
+
+        if hidden_states is None:
+            flush_pending_chunk_combine()
+        else:
+            pending = pop_pending_chunk_combine(hidden_states)
+            if pending is not None:
+                wait_pending_chunk_combine(pending)
+
+        from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+            packed_mxfp8_row_bytes,
+            sp_all_gather_packed_mxfp8,
+        )
+
+        packed_i32, bf16_shard = attn_res_packed_mxfp8(
+            prefix_sum,
+            hidden_states,
+            residual,
+            self.self_attention_res_norm.weight,
+            self.self_attention_res_proj.weight.squeeze(0),
+            self.input_layernorm.weight,
+            num_blocks=self.prev_valid_blocks,
+            block_write_idx=block_write_idx,
+            eps=self.self_attention_res_norm.variance_epsilon,
+            output_norm_eps=self.input_layernorm.variance_epsilon,
+            extra_bf16_cols=extra_wkv_cols,
+            emit_bf16_out=extra_wkv_cols > 0,
+        )
+        if extra_wkv_cols > 0:
+            assert bf16_shard is not None
+            mxfp8_bf16_cols = packed_mxfp8_row_bytes(prefix_sum.shape[1]) // 2
+            wkv_dst = packed_i32.view(prefix_sum.dtype)[:, mxfp8_bf16_cols:]
+            self.self_attn.project_local_wkv(bf16_shard, out=wkv_dst)
+
+        pre_attn_mxfp8, precomputed_wkv = sp_all_gather_packed_mxfp8(
+            packed_i32,
+            full_num_tokens,
+            prefix_sum.shape[1],
+            prefix_sum.dtype,
+            extra_bf16_cols=extra_wkv_cols,
+        )
+        if precomputed_wkv is not None:
+            attn_out = self.self_attn(
+                hidden_states=pre_attn_mxfp8.data,
+                positions=positions,
+                prequantized_mxfp8=pre_attn_mxfp8,
+                precomputed_wkv=precomputed_wkv,
+            )
+        else:
+            attn_out = self.self_attn(
+                hidden_states=pre_attn_mxfp8.data,
+                positions=positions,
+                prequantized_mxfp8=pre_attn_mxfp8,
+            )
+        if attn_out.shape[0] == full_num_tokens:
+            attn_out = sp_reduce_scatter(attn_out)
+        return attn_out, prefix_sum, residual
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -2650,6 +2870,20 @@ class KimiDecoderLayer(nn.Module):
             )
         if defer3_res is not None:
             hidden_states, attn_done = defer3_res
+        elif (
+            self.use_sequence_parallel
+            and self.use_attn_res
+            and residual is not None
+            and prefix_sum is not None
+            and (
+                sp_ag_res := self._try_sp_ag_mxfp8_pre_attn_and_attention(
+                    positions, hidden_states, residual, prefix_sum
+                )
+            )
+            is not None
+        ):
+            hidden_states, prefix_sum, residual = sp_ag_res
+            attn_done = True
         else:
             attn_done = False
             if can_pre_attn_fuse:

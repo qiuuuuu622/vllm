@@ -405,6 +405,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "into the next AttnRes kernel via delta2.",
     "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE": "Opt-in SM120 CUDA-Graph-safe "
     "small-batch decode Split-D AttnRes + fused F8_128x4 MXFP8 quantization.",
+    "VLLM_KIMI_K3_SM120_SP_AG_MXFP8": "Opt-in SM120 CUDA-Graph-safe decode "
+    "MXFP8-packed sequence-parallel all_gather (+ F8_128x4 swizzle unpack and "
+    "PCIe IPC int32 width registration).",
     "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D": "Opt-in FlashKDA K1 inline width-4 "
     "causal conv1d + SiLU fusion for Kimi-K3 prefill.",
     "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D_MIN_TOKENS": "Minimum non-spec prefill "

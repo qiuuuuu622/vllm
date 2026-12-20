@@ -352,6 +352,106 @@ def _warm_attn_res(worker: Worker) -> None:
                     output_norm_eps=eps if apply_output_norm else 0.0,
                 )
 
+    if (
+        envs.VLLM_KIMI_K3_SM120_SP_AG_MXFP8
+        and dtype == torch.bfloat16
+        and hidden_size == 7168
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+        and not envs.VLLM_BATCH_INVARIANT
+    ):
+        from vllm.models.kimi_k3.nvidia.ops.attn_res import (
+            _ATTN_RES_SM120_DECODE_MAX_BLOCKS,
+            attn_res_packed_mxfp8,
+        )
+        from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+            pack_mxfp8_rows_i32,
+            packed_mxfp8_i32_cols,
+            unpack_sp_mxfp8_swizzled,
+        )
+
+        decode_max_blocks = min(max_blocks, _ATTN_RES_SM120_DECODE_MAX_BLOCKS)
+        max_warm_m = 128
+        p_sp = torch.zeros((max_warm_m, hidden_size), dtype=dtype, device=device)
+        d_sp = torch.zeros_like(p_sp)
+        b_sp = torch.zeros(
+            (max_warm_m, max_blocks, hidden_size),
+            dtype=dtype,
+            device=device,
+        )
+
+        extra_modes: list[tuple[int, bool]] = [(0, False)]
+        dsa_cfg = getattr(config, "dsa_config", None)
+        if dsa_cfg is not None:
+            wkv_dim = int(dsa_cfg.index_head_dim) + int(dsa_cfg.index_num_heads)
+            if wkv_dim > 0 and wkv_dim % 8 == 0:
+                extra_modes.append((wkv_dim, True))
+
+        # (m, num_blocks, has_delta, block_write_idx, extra_cols, emit_bf16)
+        sp_profiles: list[tuple[int, int, bool, int, int, bool]] = []
+        for extra_cols, emit_bf16 in extra_modes:
+            for m_rep in (1, 8):
+                sp_profiles.append((m_rep, 0, False, 0, extra_cols, emit_bf16))
+                sp_profiles.append((m_rep, 0, True, -1, extra_cols, emit_bf16))
+                if decode_max_blocks >= 2:
+                    sp_profiles.append((m_rep, 2, True, -1, extra_cols, emit_bf16))
+                    if decode_max_blocks > 2:
+                        sp_profiles.append((m_rep, 2, True, 2, extra_cols, emit_bf16))
+            # Fused S=1 (`_attn_res_7168_kernel`): nb=0 (m>64) and nb=1 (m>=6).
+            sp_profiles.append((128, 0, False, 0, extra_cols, emit_bf16))
+            sp_profiles.append((128, 0, True, -1, extra_cols, emit_bf16))
+            if decode_max_blocks >= 1:
+                sp_profiles.append((8, 1, True, -1, extra_cols, emit_bf16))
+                if decode_max_blocks > 1:
+                    sp_profiles.append((8, 1, True, 1, extra_cols, emit_bf16))
+            # Generic `_attn_res_kernel` packed fallback for nb>=2, m>32.
+            for nb in range(2, decode_max_blocks + 1):
+                sp_profiles.append((64, nb, True, -1, extra_cols, emit_bf16))
+                if nb < decode_max_blocks:
+                    sp_profiles.append((64, nb, True, nb, extra_cols, emit_bf16))
+
+        for (
+            m_rep,
+            num_blocks,
+            has_delta,
+            block_write_idx,
+            extra_cols,
+            emit_bf16,
+        ) in schedule_warmup_items_for_rank(
+            tuple(dict.fromkeys(sp_profiles)),
+            weight_fn=estimate_shape_compile_weight,
+        ):
+            attn_res_packed_mxfp8(
+                p_sp[:m_rep],
+                d_sp[:m_rep] if has_delta else None,
+                b_sp[:m_rep],
+                norm_weight,
+                qk_weight,
+                output_norm_weight,
+                num_blocks=num_blocks,
+                block_write_idx=block_write_idx,
+                eps=eps,
+                output_norm_eps=eps,
+                extra_bf16_cols=extra_cols,
+                emit_bf16_out=emit_bf16,
+            )
+
+        # Warm unpack + F8_128x4 swizzle kernel for each active packed width.
+        for extra_cols, _ in extra_modes:
+            cols_i32 = packed_mxfp8_i32_cols(hidden_size, extra_cols)
+            gathered_dummy = torch.zeros(
+                (16, cols_i32), dtype=torch.int32, device=device
+            )
+            unpack_sp_mxfp8_swizzled(
+                gathered_dummy,
+                8,
+                hidden_size,
+                dtype,
+                extra_bf16_cols=extra_cols,
+            )
+        if envs.VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT:
+            pack_mxfp8_rows_i32(p_sp[:8])
+
 
 def _warm_routed_norm_mxfp8(worker: Worker) -> None:
     """Warm `_rms_norm_mxfp8_swizzled_kernel` for SM120 latent MoE

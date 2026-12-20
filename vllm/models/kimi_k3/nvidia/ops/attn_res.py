@@ -233,6 +233,41 @@ def _sm120_decode_fuse_eligible(
     )
 
 
+def _sm120_sp_ag_mxfp8_eligible(
+    prefix: torch.Tensor,
+    delta: torch.Tensor | None,
+    blocks: torch.Tensor,
+    num_blocks: int,
+    block_write_idx: int,
+) -> bool:
+    """Opt-in SM120 CUDA-Graph-safe decode eligibility guard for fused packed
+    MXFP8 SP all-gather (`H=7168`, `1 <= shard_rows <= 256`, `0 <= nb <= 8`).
+
+    Intentionally has NO CUDA Graph capture/warmup check so eager, warmup,
+    capture, and replay execute the exact same kernel schedule.
+    """
+    num_tokens, hidden_size = prefix.shape
+    return (
+        envs.VLLM_KIMI_K3_SM120_SP_AG_MXFP8
+        and 0 < num_tokens <= _ATTN_RES_SM120_DECODE_MAX_TOKENS
+        and hidden_size == _ATTN_RES_7168_HIDDEN
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+        and prefix.dtype == torch.bfloat16
+        and (delta is None or delta.dtype == torch.bfloat16)
+        and blocks.dtype == torch.bfloat16
+        and blocks.ndim == 3
+        and blocks.shape[2] == hidden_size
+        and ((num_blocks == 0 and block_write_idx < 0) or blocks.shape[0] >= num_tokens)
+        and 0 <= num_blocks <= _ATTN_RES_SM120_DECODE_MAX_BLOCKS
+        and num_blocks <= blocks.shape[1]
+        and not (0 <= block_write_idx < num_blocks)
+        and (block_write_idx == -1 or 0 <= block_write_idx < blocks.shape[1])
+        and not torch.compiler.is_compiling()
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
 @triton.jit
 def _store_chunk_7168(
     m_chunk,
@@ -254,6 +289,9 @@ def _store_chunk_7168(
     APPLY_OUTPUT_NORM: tl.constexpr,
     FUSE_MXFP8: tl.constexpr,
     FUSE_HUMMING_SCALES: tl.constexpr = False,
+    PACKED_MXFP8: tl.constexpr = False,
+    WRITE_BF16_OUT: tl.constexpr = True,
+    STRIDE_PACKED_U8: tl.constexpr = 0,
 ):
     off = CHUNK_IDX * 1024 + d
     if APPLY_OUTPUT_NORM:
@@ -262,32 +300,45 @@ def _store_chunk_7168(
     else:
         out_f32 = m_chunk
     out_bf16 = out_f32.to(output_ptr.dtype.element_ty)
-    tl.store(output_ptr + row_idx * stride_output_m + off, out_bf16)
+    if WRITE_BF16_OUT:
+        tl.store(output_ptr + row_idx * stride_output_m + off, out_bf16)
     if FUSE_MXFP8:
         codes, sf = _mxfp8_quantize_b12x_128(
             tl.reshape(out_bf16.to(tl.float32), [8, 128]), 8
         )
-        tl.store(
-            codes_ptr + row_idx * 7168 + off,
-            tl.reshape(codes, [1024]),
-            eviction_policy="evict_first",
-        )
         sf_u8 = sf.to(tl.uint8)
-        scale_base = (m_tile * 56 + CHUNK_IDX * 8) * 512 + r32 * 16 + r4 * 4
-        tl.store(
-            scales_ptr + scale_base + kt_local[:, None] * 512 + k4[None, :],
-            sf_u8,
-        )
-        if FUSE_HUMMING_SCALES:
-            # Humming dense W4A8 consumes row-major [num_tokens, K // 128] int32
-            # packed UE8M0 scales, whose uint8 view is contiguous [num_tokens, 224].
+        if PACKED_MXFP8:
+            packed_row_base = codes_ptr + row_idx * STRIDE_PACKED_U8
+            tl.store(packed_row_base + off, tl.reshape(codes, [1024]))
             tl.store(
-                linear_scales_ptr
-                + row_idx * 224
+                packed_row_base
+                + 7168
                 + (CHUNK_IDX * 8 + kt_local[:, None]) * 4
                 + k4[None, :],
                 sf_u8,
             )
+        else:
+            tl.store(
+                codes_ptr + row_idx * 7168 + off,
+                tl.reshape(codes, [1024]),
+                eviction_policy="evict_first",
+            )
+            scale_base = (m_tile * 56 + CHUNK_IDX * 8) * 512 + r32 * 16 + r4 * 4
+            tl.store(
+                scales_ptr + scale_base + kt_local[:, None] * 512 + k4[None, :],
+                sf_u8,
+            )
+            if FUSE_HUMMING_SCALES:
+                # Humming dense W4A8 consumes row-major [num_tokens, K // 128]
+                # int32 packed UE8M0 scales, whose uint8 view is contiguous
+                # [num_tokens, 224].
+                tl.store(
+                    linear_scales_ptr
+                    + row_idx * 224
+                    + (CHUNK_IDX * 8 + kt_local[:, None]) * 4
+                    + k4[None, :],
+                    sf_u8,
+                )
 
 
 @triton.jit(do_not_specialize=["num_tokens", "m_pad"])
@@ -322,13 +373,17 @@ def _attn_res_7168_kernel(
     FUSE_MXFP8: tl.constexpr,
     FUSE_HUMMING_SCALES: tl.constexpr,
     launch_pdl: tl.constexpr,
+    PACKED_MXFP8: tl.constexpr = False,
+    WRITE_BF16_OUT: tl.constexpr = True,
+    STRIDE_PACKED_U8: tl.constexpr = 0,
 ):
     """Opt-in SM120 H=7168 (7 x 1024, 256 threads) prefix-first AttnRes kernel.
 
     Scores the in-register updated prefix before streaming residual blocks once
     (`evict_first`), eliminating the `tl.debug_barrier()` prefix HBM reload and
     BLOCK_D=8192 padding. Optionally emits `F8_128x4` swizzled MXFP8 codes and
-    UE8M0 scales via `_mxfp8_quantize_b12x_128`.
+    UE8M0 scales (or row-packed `[codes | scales]` bytes when `PACKED_MXFP8=True`)
+    via `_mxfp8_quantize_b12x_128`.
     """
     row_idx = tl.program_id(0).to(tl.int64)
     d = tl.max_contiguous(tl.arange(0, 1024), 1024)
@@ -336,7 +391,7 @@ def _attn_res_7168_kernel(
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
 
-    if FUSE_MXFP8:
+    if FUSE_MXFP8 and not PACKED_MXFP8:
         m_tile = row_idx // 128
         r4 = (row_idx % 128) // 32
         r32 = row_idx % 32
@@ -595,13 +650,13 @@ def _attn_res_7168_kernel(
     else:
         out_rstd = tl.full((), 1.0, tl.float32)
 
-    _store_chunk_7168(m0, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 0, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
-    _store_chunk_7168(m1, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 1, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
-    _store_chunk_7168(m2, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 2, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
-    _store_chunk_7168(m3, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 3, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
-    _store_chunk_7168(m4, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 4, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
-    _store_chunk_7168(m5, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 5, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
-    _store_chunk_7168(m6, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 6, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES)  # noqa: E501
+    _store_chunk_7168(m0, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 0, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
+    _store_chunk_7168(m1, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 1, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
+    _store_chunk_7168(m2, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 2, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
+    _store_chunk_7168(m3, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 3, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
+    _store_chunk_7168(m4, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 4, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
+    _store_chunk_7168(m5, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 5, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
+    _store_chunk_7168(m6, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 6, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
 
 
 @triton.jit(do_not_specialize=["num_blocks", "block_write_idx"])
@@ -774,6 +829,9 @@ def _attn_res_7168_split_pass2_kernel(
     FUSE_MXFP8: tl.constexpr,
     FUSE_HUMMING_SCALES: tl.constexpr,
     launch_pdl: tl.constexpr,
+    PACKED_MXFP8: tl.constexpr = False,
+    WRITE_BF16_OUT: tl.constexpr = True,
+    STRIDE_PACKED_U8: tl.constexpr = 0,
 ):
     """Pass 2 of SM120 Split-D AttnRes (H=7168, NUM_SPLITS in {14, 28}).
 
@@ -781,12 +839,13 @@ def _attn_res_7168_split_pass2_kernel(
     softmax weights and exact `output_rstd = rsqrt(w^T G w / 7168 + eps)`,
     mixes L2-hot residual blocks + prefix once, stores BF16 `output`, and
     optionally emits disjoint `F8_128x4` swizzled MXFP8 codes/scales (plus
-    optional Humming row-major packed int32 scales).
+    optional Humming row-major packed int32 scales) or row-packed
+    `[codes | scales]` bytes (`PACKED_MXFP8=True`) for SP all-gather.
 
-    When `FUSE_MXFP8=True` and `m_tiles * 128 > num_tokens`, a single extra
-    padding CTA per split (`pid_m == num_tokens`) fills all trailing scale
-    rows in `[num_tokens, m_tiles * 128)` with UE8M0 unity (`127`) and zeroes
-    any `[num_tokens, m_pad)` padding codes.
+    When `FUSE_MXFP8=True`, `PACKED_MXFP8=False`, and `m_tiles * 128 > num_tokens`,
+    a single extra padding CTA per split (`pid_m == num_tokens`) fills all
+    trailing scale rows in `[num_tokens, m_tiles * 128)` with UE8M0 unity
+    (`127`) and zeroes any `[num_tokens, m_pad)` padding codes.
     """
     pid_m = tl.program_id(0).to(tl.int64)
     split_idx = tl.program_id(1).to(tl.int64)
@@ -798,7 +857,7 @@ def _attn_res_7168_split_pass2_kernel(
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
 
-    if FUSE_MXFP8:  # noqa: SIM102
+    if FUSE_MXFP8 and not PACKED_MXFP8:  # noqa: SIM102
         if pid_m >= num_tokens:
             m_tile_last = (tl.cast(m_pad, tl.int64) - 1) // 128
             base_row = m_tile_last * 128
@@ -922,14 +981,16 @@ def _attn_res_7168_split_pass2_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
     if FUSE_MXFP8:
-        m_tile = row_idx // 128
-        r4 = (row_idx % 128) // 32
-        r32 = row_idx % 32
+        if not PACKED_MXFP8:
+            m_tile = row_idx // 128
+            r4 = (row_idx % 128) // 32
+            r32 = row_idx % 32
         kt_local = tl.arange(0, 2).to(tl.int64)
         k4 = tl.arange(0, 4).to(tl.int64)
 
     p_row_base = prefix_ptr + row_idx * stride_prefix_m
-    out_row_base = output_ptr + row_idx * stride_output_m
+    if WRITE_BF16_OUT:
+        out_row_base = output_ptr + row_idx * stride_output_m
     if HAS_BLOCKS:
         b_row_base = blocks_ptr + row_idx * stride_block_m
 
@@ -952,33 +1013,45 @@ def _attn_res_7168_split_pass2_kernel(
         else:
             out_f32 = mixed
 
-        out_bf16 = out_f32.to(output_ptr.dtype.element_ty)
-        tl.store(out_row_base + col, out_bf16)
+        out_bf16 = out_f32.to(prefix_ptr.dtype.element_ty)
+        if WRITE_BF16_OUT:
+            tl.store(out_row_base + col, out_bf16)
 
         if FUSE_MXFP8:
             codes, sf = _mxfp8_quantize_b12x_128(
                 tl.reshape(out_bf16.to(tl.float32), [2, 128]), 2
             )
-            tl.store(
-                codes_ptr + row_idx * 7168 + col,
-                tl.reshape(codes, [K_STEP]),
-                eviction_policy="evict_first",
-            )
             sf_u8 = sf.to(tl.uint8)
             kt_base = split_idx * K_TILES_PER_SPLIT + (k_off // 128)
-            scale_base = (m_tile * 56 + kt_base) * 512 + r32 * 16 + r4 * 4
-            tl.store(
-                scales_ptr + scale_base + kt_local[:, None] * 512 + k4[None, :],
-                sf_u8,
-            )
-            if FUSE_HUMMING_SCALES:
+            if PACKED_MXFP8:
+                packed_row_base = codes_ptr + row_idx * STRIDE_PACKED_U8
+                tl.store(packed_row_base + col, tl.reshape(codes, [K_STEP]))
                 tl.store(
-                    linear_scales_ptr
-                    + row_idx * 224
+                    packed_row_base
+                    + 7168
                     + (kt_base + kt_local[:, None]) * 4
                     + k4[None, :],
                     sf_u8,
                 )
+            else:
+                tl.store(
+                    codes_ptr + row_idx * 7168 + col,
+                    tl.reshape(codes, [K_STEP]),
+                    eviction_policy="evict_first",
+                )
+                scale_base = (m_tile * 56 + kt_base) * 512 + r32 * 16 + r4 * 4
+                tl.store(
+                    scales_ptr + scale_base + kt_local[:, None] * 512 + k4[None, :],
+                    sf_u8,
+                )
+                if FUSE_HUMMING_SCALES:
+                    tl.store(
+                        linear_scales_ptr
+                        + row_idx * 224
+                        + (kt_base + kt_local[:, None]) * 4
+                        + k4[None, :],
+                        sf_u8,
+                    )
 
 
 def _launch_sm120_decode_attn_res(
@@ -1001,6 +1074,9 @@ def _launch_sm120_decode_attn_res(
     linear_scales_u8: torch.Tensor | None = None,
     m_pad: int | None = None,
     num_splits: int | None = None,
+    packed_mxfp8: bool = False,
+    write_bf16_out: bool = True,
+    packed_row_stride_u8: int = 0,
 ) -> None:
     """Launch SM120 CUDA-Graph-safe H=7168 decode AttnRes (`S in {1, 14, 28}`)."""
     num_tokens = prefix.shape[0]
@@ -1017,9 +1093,19 @@ def _launch_sm120_decode_attn_res(
     )
     launch_pdl = current_platform.is_arch_support_pdl()
     apply_output_norm = output_norm_weight is not None
+    packed_kwargs: dict[str, object] = (
+        {
+            "PACKED_MXFP8": True,
+            "WRITE_BF16_OUT": write_bf16_out,
+            "STRIDE_PACKED_U8": packed_row_stride_u8,
+        }
+        if packed_mxfp8
+        else {}
+    )
+    output_stride = output.stride(0) if write_bf16_out else 0
 
     if splits == 1:
-        grid_m = m_tiles * 128 if fuse_mxfp8 else num_tokens
+        grid_m = m_tiles * 128 if (fuse_mxfp8 and not packed_mxfp8) else num_tokens
         if grid_m == 0:
             return
         _attn_res_7168_kernel[(grid_m,)](
@@ -1041,7 +1127,7 @@ def _launch_sm120_decode_attn_res(
             0,
             blocks.stride(0),
             blocks.stride(1),
-            output.stride(0),
+            output_stride,
             num_blocks,
             block_write_idx,
             eps,
@@ -1055,6 +1141,7 @@ def _launch_sm120_decode_attn_res(
             launch_pdl=launch_pdl,
             num_warps=8,
             num_stages=1,
+            **packed_kwargs,
         )
         return
 
@@ -1097,7 +1184,7 @@ def _launch_sm120_decode_attn_res(
         num_warps=4,
         num_stages=stages,
     )
-    has_pad_cta = fuse_mxfp8 and (m_tiles * 128 > num_tokens)
+    has_pad_cta = fuse_mxfp8 and (not packed_mxfp8) and (m_tiles * 128 > num_tokens)
     grid_m = num_tokens + (1 if has_pad_cta else 0)
     _attn_res_7168_split_pass2_kernel[(grid_m, splits)](
         prefix,
@@ -1114,7 +1201,7 @@ def _launch_sm120_decode_attn_res(
         prefix.stride(0),
         blocks.stride(0),
         blocks.stride(1),
-        output.stride(0),
+        output_stride,
         eps,
         output_norm_eps,
         NUM_SPLITS=splits,
@@ -1127,6 +1214,7 @@ def _launch_sm120_decode_attn_res(
         launch_pdl=launch_pdl,
         num_warps=4,
         num_stages=stages,
+        **packed_kwargs,
     )
 
 
@@ -1166,6 +1254,9 @@ def _attn_res_kernel(
     BLOCK_L: tl.constexpr,
     BLOCK_D: tl.constexpr,
     launch_pdl: tl.constexpr,
+    PACKED_MXFP8: tl.constexpr = False,
+    WRITE_BF16_OUT: tl.constexpr = True,
+    STRIDE_PACKED_U8: tl.constexpr = 0,
 ):
     row_idx = tl.program_id(0).to(tl.int64)
     d_offsets = tl.max_contiguous(tl.arange(0, BLOCK_D), BLOCK_D)
@@ -1176,31 +1267,35 @@ def _attn_res_kernel(
 
     if FUSE_MXFP8:
         BLOCK_K_TILES: tl.constexpr = BLOCK_D // 128
-        m_tile = row_idx // 128
-        r4 = (row_idx % 128) // 32
-        r32 = row_idx % 32
         kt = tl.arange(0, BLOCK_K_TILES).to(tl.int64)
         k4 = tl.arange(0, 4).to(tl.int64)
-        scale_offs = (
-            (m_tile * K_TILES + kt[:, None]) * 512 + r32 * 16 + r4 * 4 + k4[None, :]
-        )
         kt_mask = kt[:, None] < K_TILES
-        if row_idx >= num_tokens:
-            if row_idx < m_pad:
-                tl.store(
-                    codes_ptr + row_idx * hidden_size + d_offsets,
-                    tl.zeros((BLOCK_D,), dtype=tl.uint8),
-                    mask=d_mask,
-                    eviction_policy="evict_first",
-                )
-            tl.store(
-                scales_ptr + scale_offs,
-                tl.full((BLOCK_K_TILES, 4), 127, dtype=tl.uint8),
-                mask=kt_mask,
+        if not PACKED_MXFP8:
+            m_tile = row_idx // 128
+            r4 = (row_idx % 128) // 32
+            r32 = row_idx % 32
+            scale_offs = (
+                (m_tile * K_TILES + kt[:, None]) * 512
+                + r32 * 16
+                + r4 * 4
+                + k4[None, :]
             )
-            if launch_pdl:
-                tl.extra.cuda.gdc_launch_dependents()
-            return
+            if row_idx >= num_tokens:
+                if row_idx < m_pad:
+                    tl.store(
+                        codes_ptr + row_idx * hidden_size + d_offsets,
+                        tl.zeros((BLOCK_D,), dtype=tl.uint8),
+                        mask=d_mask,
+                        eviction_policy="evict_first",
+                    )
+                tl.store(
+                    scales_ptr + scale_offs,
+                    tl.full((BLOCK_K_TILES, 4), 127, dtype=tl.uint8),
+                    mask=kt_mask,
+                )
+                if launch_pdl:
+                    tl.extra.cuda.gdc_launch_dependents()
+                return
 
     updated_prefix = tl.load(
         prefix_ptr + row_idx * stride_prefix_m + d_offsets,
@@ -1307,38 +1402,52 @@ def _attn_res_kernel(
         ).to(tl.float32)
         output = mixed * output_reciprocal_std * output_norm_weight
 
-    out_bf16 = output.to(output_ptr.dtype.element_ty)
-    tl.store(
-        output_ptr + row_idx * stride_output_m + d_offsets,
-        out_bf16,
-        mask=d_mask,
-    )
+    out_bf16 = output.to(prefix_ptr.dtype.element_ty)
+    if WRITE_BF16_OUT:
+        tl.store(
+            output_ptr + row_idx * stride_output_m + d_offsets,
+            out_bf16,
+            mask=d_mask,
+        )
     if FUSE_MXFP8:
         out_f32_q = tl.where(d_mask, out_bf16.to(tl.float32), 0.0)
         codes, sf = _mxfp8_quantize_b12x_128(
             tl.reshape(out_f32_q, [BLOCK_K_TILES, 128]), BLOCK_K_TILES
         )
-        tl.store(
-            codes_ptr + row_idx * hidden_size + d_offsets,
-            tl.reshape(codes, [BLOCK_D]),
-            mask=d_mask,
-            eviction_policy="evict_first",
-        )
         sf_u8 = sf.to(tl.uint8)
-        tl.store(
-            scales_ptr + scale_offs,
-            sf_u8,
-            mask=kt_mask,
-        )
-        if FUSE_HUMMING_SCALES:
+        if PACKED_MXFP8:
+            packed_row_base = codes_ptr + row_idx * STRIDE_PACKED_U8
             tl.store(
-                linear_scales_ptr
-                + row_idx * (K_TILES * 4)
-                + kt[:, None] * 4
-                + k4[None, :],
+                packed_row_base + d_offsets,
+                tl.reshape(codes, [BLOCK_D]),
+                mask=d_mask,
+            )
+            tl.store(
+                packed_row_base + hidden_size + kt[:, None] * 4 + k4[None, :],
                 sf_u8,
                 mask=kt_mask,
             )
+        else:
+            tl.store(
+                codes_ptr + row_idx * hidden_size + d_offsets,
+                tl.reshape(codes, [BLOCK_D]),
+                mask=d_mask,
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                scales_ptr + scale_offs,
+                sf_u8,
+                mask=kt_mask,
+            )
+            if FUSE_HUMMING_SCALES:
+                tl.store(
+                    linear_scales_ptr
+                    + row_idx * (K_TILES * 4)
+                    + kt[:, None] * 4
+                    + k4[None, :],
+                    sf_u8,
+                    mask=kt_mask,
+                )
 
 
 def uses_native_sm100_attn_res(
@@ -1801,3 +1910,142 @@ def attn_res_with_mxfp8(
         )
         return output, quant_act, humming_quant_act
     return output, quant_act
+
+
+def attn_res_packed_mxfp8(
+    prefix: torch.Tensor,
+    delta: torch.Tensor | None,
+    blocks: torch.Tensor,
+    norm_weight: torch.Tensor,
+    qk_weight: torch.Tensor,
+    output_norm_weight: torch.Tensor | None,
+    num_blocks: int,
+    block_write_idx: int,
+    eps: float,
+    output_norm_eps: float,
+    *,
+    extra_bf16_cols: int = 0,
+    emit_bf16_out: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run AttnRes on an SP-sharded `[M_shard, H]` tensor and emit contiguous
+    packed `int32` MXFP8 rows `[M_shard, packed_i32_cols]` (`codes [0:H)` +
+    unswizzled UE8M0 `scales [H:H+H//32)` + optional `extra_bf16_cols` tail)
+    in a single fused SM120 decode kernel pass.
+
+    When `emit_bf16_out=False` (pure-MXFP8 consumers like KDA), skips storing
+    the BF16 output tensor altogether. When `emit_bf16_out=True` (e.g. DSA
+    local BF16 `wkv_index`), also returns the `[M_shard, H]` BF16 output.
+    """
+    from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
+        pack_mxfp8_rows_i32,
+        packed_mxfp8_row_bytes,
+    )
+
+    _validate_attn_res_shapes(prefix, delta, blocks, num_blocks, block_write_idx)
+    num_tokens, hidden_size = prefix.shape
+    row_bytes = packed_mxfp8_row_bytes(hidden_size, extra_bf16_cols)
+    packed_i32 = torch.empty(
+        (num_tokens, row_bytes // 4), dtype=torch.int32, device=prefix.device
+    )
+    bf16_out = prefix.new_empty(prefix.shape) if emit_bf16_out else None
+    if num_tokens == 0:
+        return packed_i32, bf16_out
+
+    if _sm120_sp_ag_mxfp8_eligible(
+        prefix, delta, blocks, num_blocks, block_write_idx
+    ):
+        assert norm_weight.stride(-1) == 1
+        assert qk_weight.stride(-1) == 1
+        assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
+
+        decode_splits = select_sm120_decode_splits(
+            num_tokens, num_blocks, fused_mxfp8=True
+        )
+        # Keep output_ptr valid BF16 for Triton element_ty typing even when
+        # WRITE_BF16_OUT=False (no store touches output_ptr in that mode).
+        output_arg = bf16_out if bf16_out is not None else prefix
+        packed_u8 = packed_i32.view(torch.uint8)
+        if decode_splits is not None:
+            _launch_sm120_decode_attn_res(
+                prefix,
+                delta,
+                blocks,
+                norm_weight,
+                qk_weight,
+                output_norm_weight,
+                output_arg,
+                num_blocks=num_blocks,
+                block_write_idx=block_write_idx,
+                eps=eps,
+                output_norm_eps=output_norm_eps,
+                fuse_mxfp8=True,
+                codes_u8=packed_u8,
+                num_splits=decode_splits,
+                packed_mxfp8=True,
+                write_bf16_out=emit_bf16_out,
+                packed_row_stride_u8=row_bytes,
+            )
+            return packed_i32, bf16_out
+
+        if num_tokens >= 256 or num_blocks <= 1:
+            block_l, num_warps = 1, 4
+        else:
+            block_l, num_warps = 4, 8
+        _attn_res_kernel[(num_tokens,)](
+            prefix,
+            delta,
+            None,
+            blocks,
+            norm_weight,
+            qk_weight,
+            output_norm_weight,
+            output_arg,
+            packed_u8,
+            None,
+            None,
+            num_tokens,
+            num_tokens,
+            prefix.stride(0),
+            0 if delta is None else delta.stride(0),
+            0,
+            blocks.stride(0),
+            blocks.stride(1),
+            bf16_out.stride(0) if bf16_out is not None else 0,
+            num_blocks,
+            hidden_size,
+            block_write_idx,
+            eps,
+            output_norm_eps,
+            HAS_DELTA=delta is not None,
+            HAS_DELTA2=False,
+            WRITE_BLOCK=block_write_idx >= 0,
+            APPLY_OUTPUT_NORM=output_norm_weight is not None,
+            FUSE_MXFP8=True,
+            FUSE_HUMMING_SCALES=False,
+            K_TILES=hidden_size // 128,
+            BLOCK_L=block_l,
+            BLOCK_D=triton.next_power_of_2(hidden_size),
+            launch_pdl=current_platform.is_arch_support_pdl(),
+            PACKED_MXFP8=True,
+            WRITE_BF16_OUT=emit_bf16_out,
+            STRIDE_PACKED_U8=row_bytes,
+            num_warps=num_warps,
+            num_stages=2,
+        )
+        return packed_i32, bf16_out
+
+    out_bf16 = attn_res(
+        prefix,
+        delta,
+        blocks,
+        norm_weight,
+        qk_weight,
+        output_norm_weight,
+        num_blocks,
+        block_write_idx,
+        eps,
+        output_norm_eps,
+        out=bf16_out,
+    )
+    pack_mxfp8_rows_i32(out_bf16, extra_bf16_cols=extra_bf16_cols, out=packed_i32)
+    return packed_i32, (out_bf16 if emit_bf16_out else None)
