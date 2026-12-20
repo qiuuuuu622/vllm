@@ -11,6 +11,7 @@ from vllm._custom_ops import (
     cutlass_scaled_mm_supports_fp4,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.utils import is_restoring_weight_snapshot
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
@@ -33,6 +34,7 @@ def swizzle_blockscale(scale: torch.Tensor) -> torch.Tensor:
         "torch.float8_e4m3fn format."
     )
 
+    orig_scale = scale
     scale_ndim = scale.ndim
     if scale_ndim == 2:
         scale = scale.unsqueeze(0)  # (1, M, K)
@@ -42,6 +44,25 @@ def swizzle_blockscale(scale: torch.Tensor) -> torch.Tensor:
 
     M_padded = round_up(M, 128)
     K_padded = round_up(K, 4)
+
+    if is_restoring_weight_snapshot():
+        target_shape = (
+            (M_padded, K_padded) if scale_ndim == 2 else (B, M_padded, K_padded)
+        )
+        if (
+            orig_scale.is_cuda
+            and orig_scale.shape == target_shape
+            and orig_scale.is_contiguous()
+        ):
+            return orig_scale
+        target_device = (
+            orig_scale.device
+            if orig_scale.is_cuda or not torch.cuda.is_available()
+            else torch.device("cuda")
+        )
+        return torch.empty(
+            target_shape, dtype=orig_scale.dtype, device=target_device
+        )
 
     padded = torch.zeros(
         (B, M_padded, K_padded), dtype=scale.dtype, device=scale.device

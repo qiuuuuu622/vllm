@@ -128,15 +128,22 @@ class StructuredOutputManager:
     def tokenizer(self) -> Any:
         if self._tokenizer_loaded:
             return self._tokenizer
-        if self.vllm_config.model_config.skip_tokenizer_init:
+        skip_init = self.vllm_config.model_config.skip_tokenizer_init
+        if skip_init and not envs.VLLM_RUST_HEADLESS_SKIP_TOKENIZER:
             raise AttributeError(
                 "Tokenizer is not available when `skip_tokenizer_init=True`"
             )
         with self._tokenizer_lock:
             if not self._tokenizer_loaded:
-                self._tokenizer = cached_tokenizer_from_config(
-                    model_config=self.vllm_config.model_config
-                )
+                if skip_init:
+                    self._tokenizer = cached_tokenizer_from_config(
+                        model_config=self.vllm_config.model_config,
+                        ignore_skip_tokenizer_init=True,
+                    )
+                else:
+                    self._tokenizer = cached_tokenizer_from_config(
+                        model_config=self.vllm_config.model_config
+                    )
                 self._tokenizer_loaded = True
         return self._tokenizer
 
@@ -144,6 +151,18 @@ class StructuredOutputManager:
     def tokenizer(self, value: Any) -> None:
         self._tokenizer = value
         self._tokenizer_loaded = True
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        executor = getattr(self, "executor", None)
+        if executor is not None:
+            return executor
+        with self._tokenizer_lock:
+            executor = getattr(self, "executor", None)
+            if executor is None:
+                max_workers = max(1, (multiprocessing.cpu_count() + 1) // 2)
+                executor = ThreadPoolExecutor(max_workers=max_workers)
+                self.executor = executor
+        return executor
 
     def _get_reasoner(self, request: "Request") -> "ReasoningParser | None":
         structured_req = request.structured_output_request
@@ -206,7 +225,9 @@ class StructuredOutputManager:
 
         grammar: Future[StructuredOutputGrammar] | StructuredOutputGrammar
         if self._use_async_grammar_compilation:
-            grammar = self.executor.submit(self._create_grammar, request, backend)
+            grammar = self._get_executor().submit(
+                self._create_grammar, request, backend
+            )
         else:
             try:
                 grammar = self._create_grammar(request, backend)
@@ -539,8 +560,9 @@ class StructuredOutputManager:
 
     def clear_backend(self) -> None:
         # Finish tasks that can still use the backend before releasing it.
-        if not self.vllm_config.model_config.skip_tokenizer_init:
-            self.executor.shutdown(wait=True, cancel_futures=True)
+        executor = getattr(self, "executor", None)
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         if (
             self.fill_bitmask_parallel_threshold
             < self.vllm_config.scheduler_config.max_num_seqs

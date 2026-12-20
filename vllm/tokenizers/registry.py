@@ -304,8 +304,13 @@ def get_tokenizer(
 cached_get_tokenizer = lru_cache(get_tokenizer)
 
 
-def cached_tokenizer_from_config(model_config: "ModelConfig", **kwargs):
-    if model_config.skip_tokenizer_init:
+def cached_tokenizer_from_config(
+    model_config: "ModelConfig",
+    *,
+    ignore_skip_tokenizer_init: bool = False,
+    **kwargs,
+):
+    if model_config.skip_tokenizer_init and not ignore_skip_tokenizer_init:
         return None
 
     _maybe_register_hf_config(getattr(model_config, "hf_config", None))

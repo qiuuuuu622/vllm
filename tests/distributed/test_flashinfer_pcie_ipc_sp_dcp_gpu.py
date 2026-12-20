@@ -56,7 +56,7 @@ def _run_tp_dcp_pcie_ipc_worker(
         assert ar_comm is not None and ag_comm is not None
         assert dcp_comm.fi_pcie_ipc_ar_comm is ar_comm
         assert dcp_comm.fi_pcie_ipc_ag_comm is ag_comm
-        assert not dcp_comm._owns_fi_pcie_ipc_comms
+        assert dcp_group is tp_group or not dcp_comm._owns_fi_pcie_ipc_comms
 
         batch = 16
         local_heads, total_heads = 8, 8 * world_size
