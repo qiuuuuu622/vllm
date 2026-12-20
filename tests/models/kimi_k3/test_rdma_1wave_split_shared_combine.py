@@ -199,6 +199,7 @@ def _make_kimi_mlp(
         if hidden_act == "situ"
         else SiluAndMul()
     )
+    mlp._down_proj_padded_k = 0
     mlp._can_fuse_down_proj_mxfp8 = False
     mlp._can_fuse_down_proj_humming_mxfp8 = False
     mlp._humming_down_act_params = None
