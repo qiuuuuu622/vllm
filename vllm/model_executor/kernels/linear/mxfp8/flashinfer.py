@@ -146,6 +146,7 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
         layer: torch.nn.Module,
         x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         weight = layer.weight  # [N padded to a multiple of 32, K]
         weight_scale = layer.weight_scale
@@ -156,6 +157,8 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
         if qa is not None:
             input_mxfp8, input_scale = qa.data, qa.scale
             out_dtype, input_shape = qa.orig_dtype, qa.orig_shape
+            if input_mxfp8.ndim != 2:
+                input_mxfp8 = input_mxfp8.view(-1, K)
         else:
             assert isinstance(x, torch.Tensor)
             out_dtype, input_shape = layer.params_dtype, x.shape
@@ -165,6 +168,37 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
 
         if not weight.is_contiguous():
             weight = weight.contiguous()
+
+        output_shape = (*input_shape[:-1], N)
+        if out is not None:
+            assert tuple(out.shape) == tuple(output_shape), (
+                f"FlashInferCutlassMxfp8LinearKernel out shape {tuple(out.shape)} "
+                f"!= expected {tuple(output_shape)}"
+            )
+            assert out.dtype == out_dtype, (
+                f"FlashInferCutlassMxfp8LinearKernel out dtype {out.dtype} "
+                f"!= expected {out_dtype}"
+            )
+            assert out.device == input_mxfp8.device, (
+                f"FlashInferCutlassMxfp8LinearKernel out device {out.device} "
+                f"!= expected {input_mxfp8.device}"
+            )
+            if (
+                padded_n == N
+                and bias is None
+                and out.is_contiguous()
+                and hasattr(vllm_flashinfer, "mm_mxfp8_out")
+            ):
+                vllm_flashinfer.mm_mxfp8_out(
+                    input_mxfp8,
+                    weight.t(),
+                    input_scale,
+                    weight_scale,
+                    out.view(-1, N),
+                    out_dtype=out_dtype,
+                    backend=self._mm_backend,
+                )
+                return out
 
         output = vllm_flashinfer.mm_mxfp8(
             input_mxfp8,
@@ -180,8 +214,11 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
         if bias is not None:
             output = output + bias
 
-        output_shape = (*input_shape[:-1], N)
-        return output.view(output_shape)
+        output = output.view(output_shape)
+        if out is not None:
+            out.copy_(output)
+            return out
+        return output
 
 
 class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):

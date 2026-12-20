@@ -1534,6 +1534,50 @@ if has_flashinfer():
 
     mm_mxfp8 = eager_bypass_custom_op("mm_mxfp8", _mm_mxfp8)
 
+    def _mm_mxfp8_out(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        A_scale: torch.Tensor,
+        B_scale: torch.Tensor,
+        out: torch.Tensor,
+        out_dtype: torch.dtype,
+        backend: str = "cutlass",
+        use_8x4_sf_layout: bool = False,
+    ) -> None:
+        from flashinfer import mm_mxfp8 as mm_mxfp8_
+
+        mm_mxfp8_(
+            A,
+            B,
+            A_scale,
+            B_scale,
+            out=out,
+            out_dtype=out_dtype,
+            backend=backend,
+            use_8x4_sf_layout=use_8x4_sf_layout,
+        )
+
+    def mm_mxfp8_out_fake(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        A_scale: torch.Tensor,
+        B_scale: torch.Tensor,
+        out: torch.Tensor,
+        out_dtype: torch.dtype,
+        backend: str = "cutlass",
+        use_8x4_sf_layout: bool = False,
+    ) -> None:
+        return None
+
+    direct_register_custom_op(
+        op_name="mm_mxfp8_out",
+        op_func=_mm_mxfp8_out,
+        mutates_args=["out"],
+        fake_impl=mm_mxfp8_out_fake,
+    )
+
+    mm_mxfp8_out = eager_bypass_custom_op("mm_mxfp8_out", _mm_mxfp8_out)
+
 
 def flashinfer_scaled_fp4_mm(
     a: torch.Tensor,

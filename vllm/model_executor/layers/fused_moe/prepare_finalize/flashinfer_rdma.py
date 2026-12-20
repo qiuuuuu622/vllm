@@ -306,13 +306,21 @@ def _resolve_chunk_pipeline_ranges(
 @dataclass(slots=True)
 class PendingChunkCombine:
     """In-flight final-chunk RDMA combine whose completion is deferred to the
-    next consumer (e.g. chunked SM12x prefill mHC) so rows ``[0:ready_rows]``
-    can start executing while ``C(last)`` finishes ``[ready_rows:]``."""
+    next consumer (e.g. chunked SM12x prefill mHC / Kimi-K3 AttnRes) so rows
+    ``[0:ready_rows]`` can start executing while ``C(last)`` finishes
+    ``[ready_rows:]``.
+
+    When ``delta2`` is set (``VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD=1``), the
+    deferred tensor holds only the routed transform output and ``delta2``
+    holds the matching ``shared_output`` to be fused into the next AttnRes
+    kernel (or materialized via ``done_event.wait()`` on any non-fused path).
+    """
 
     tensor_data_ptr: int
     ready_rows: int
     done_event: Any
     keepalive: tuple[Any, ...]
+    delta2: torch.Tensor | None = None
 
 
 def _wait_join_events(events: tuple[Any, ...]) -> None:

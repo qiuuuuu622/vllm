@@ -107,6 +107,7 @@ def _validate_attn_res_shapes(
     blocks: torch.Tensor,
     num_blocks: int,
     block_write_idx: int,
+    delta2: torch.Tensor | None = None,
 ) -> None:
     """Validate AttnRes tensor layouts before any Triton/CUDA kernel launch.
 
@@ -124,6 +125,20 @@ def _validate_attn_res_shapes(
         "delta="
         f"{None if delta is None else (tuple(delta.shape), tuple(delta.stride()))}"
     )
+    if delta2 is not None:
+        assert (
+            delta is not None
+            and delta2.shape == prefix.shape
+            and delta2.dtype == prefix.dtype
+            and delta2.device == prefix.device
+            and delta2.stride(-1) == 1
+        ), (
+            "attn_res delta2 requires non-None delta and matching prefix layout: "
+            f"prefix=({tuple(prefix.shape)}, {prefix.dtype}, {prefix.device}), "
+            f"delta={'None' if delta is None else tuple(delta.shape)}, "
+            f"delta2=({tuple(delta2.shape)}, {delta2.dtype}, {delta2.device}, "
+            f"{tuple(delta2.stride())})"
+        )
     assert blocks.ndim == 3 and blocks.stride(-1) == 1, (
         "attn_res expects 3D contiguous-last-dim blocks, "
         f"got shape={tuple(blocks.shape)} strides={tuple(blocks.stride())}"
@@ -153,6 +168,7 @@ def _sm120_eager_eligible(
     blocks: torch.Tensor,
     num_blocks: int,
     block_write_idx: int,
+    delta2: torch.Tensor | None = None,
 ) -> bool:
     """Positive SM120 prefill eligibility guard (never alters SM100/B300,
     small-batch decode, CUDA graph capture, torch.compile, or batch-invariant)."""
@@ -164,6 +180,7 @@ def _sm120_eager_eligible(
         and current_platform.is_device_capability(120)
         and prefix.dtype == torch.bfloat16
         and (delta is None or delta.dtype == torch.bfloat16)
+        and (delta2 is None or (delta is not None and delta2.dtype == torch.bfloat16))
         and blocks.dtype == torch.bfloat16
         and blocks.ndim == 3
         and blocks.shape[2] == hidden_size
@@ -183,6 +200,7 @@ def _sm120_decode_fuse_eligible(
     blocks: torch.Tensor,
     num_blocks: int,
     block_write_idx: int,
+    delta2: torch.Tensor | None = None,
 ) -> bool:
     """Opt-in SM120 CUDA-Graph-safe decode eligibility guard (`H=7168`,
     `1 <= num_tokens <= 256`, `0 <= num_blocks <= 8`).
@@ -191,6 +209,8 @@ def _sm120_decode_fuse_eligible(
     `in_cudagraph_capture_or_warmup()` check so eager, CUDA Graph warmup,
     capture, and replay execute the exact same kernel path.
     """
+    if delta2 is not None:
+        return False
     num_tokens, hidden_size = prefix.shape
     return (
         envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
@@ -274,6 +294,7 @@ def _store_chunk_7168(
 def _attn_res_7168_kernel(
     prefix_ptr,
     delta_ptr,
+    delta2_ptr,
     blocks_ptr,
     norm_weight_ptr,
     qk_weight_ptr,
@@ -286,6 +307,7 @@ def _attn_res_7168_kernel(
     m_pad,
     stride_prefix_m: tl.constexpr,
     stride_delta_m: tl.constexpr,
+    stride_delta2_m: tl.constexpr,
     stride_block_m: tl.constexpr,
     stride_block_r: tl.constexpr,
     stride_output_m: tl.constexpr,
@@ -294,6 +316,7 @@ def _attn_res_7168_kernel(
     eps: tl.constexpr,
     output_norm_eps: tl.constexpr,
     HAS_DELTA: tl.constexpr,
+    HAS_DELTA2: tl.constexpr,
     WRITE_BLOCK: tl.constexpr,
     APPLY_OUTPUT_NORM: tl.constexpr,
     FUSE_MXFP8: tl.constexpr,
@@ -357,20 +380,106 @@ def _attn_res_7168_kernel(
     if HAS_DELTA:
         d_base = delta_ptr + row_idx * stride_delta_m
         elem_ty = prefix_ptr.dtype.element_ty
-        d0 = tl.load(d_base + 0 * 1024 + d, eviction_policy="evict_first")
-        d1 = tl.load(d_base + 1 * 1024 + d, eviction_policy="evict_first")
-        d2 = tl.load(d_base + 2 * 1024 + d, eviction_policy="evict_first")
-        d3 = tl.load(d_base + 3 * 1024 + d, eviction_policy="evict_first")
-        d4 = tl.load(d_base + 4 * 1024 + d, eviction_policy="evict_first")
-        d5 = tl.load(d_base + 5 * 1024 + d, eviction_policy="evict_first")
-        d6 = tl.load(d_base + 6 * 1024 + d, eviction_policy="evict_first")
-        p0 = (p0 + d0.to(tl.float32)).to(elem_ty).to(tl.float32)
-        p1 = (p1 + d1.to(tl.float32)).to(elem_ty).to(tl.float32)
-        p2 = (p2 + d2.to(tl.float32)).to(elem_ty).to(tl.float32)
-        p3 = (p3 + d3.to(tl.float32)).to(elem_ty).to(tl.float32)
-        p4 = (p4 + d4.to(tl.float32)).to(elem_ty).to(tl.float32)
-        p5 = (p5 + d5.to(tl.float32)).to(elem_ty).to(tl.float32)
-        p6 = (p6 + d6.to(tl.float32)).to(elem_ty).to(tl.float32)
+        d0 = tl.load(d_base + 0 * 1024 + d, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        d1 = tl.load(d_base + 1 * 1024 + d, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        d2 = tl.load(d_base + 2 * 1024 + d, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        d3 = tl.load(d_base + 3 * 1024 + d, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        d4 = tl.load(d_base + 4 * 1024 + d, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        d5 = tl.load(d_base + 5 * 1024 + d, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        d6 = tl.load(d_base + 6 * 1024 + d, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        if HAS_DELTA2:
+            d2_base = delta2_ptr + row_idx * stride_delta2_m
+            d0 = (
+                (
+                    d0
+                    + tl.load(
+                        d2_base + 0 * 1024 + d, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                )
+                .to(elem_ty)
+                .to(tl.float32)
+            )
+            d1 = (
+                (
+                    d1
+                    + tl.load(
+                        d2_base + 1 * 1024 + d, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                )
+                .to(elem_ty)
+                .to(tl.float32)
+            )
+            d2 = (
+                (
+                    d2
+                    + tl.load(
+                        d2_base + 2 * 1024 + d, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                )
+                .to(elem_ty)
+                .to(tl.float32)
+            )
+            d3 = (
+                (
+                    d3
+                    + tl.load(
+                        d2_base + 3 * 1024 + d, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                )
+                .to(elem_ty)
+                .to(tl.float32)
+            )
+            d4 = (
+                (
+                    d4
+                    + tl.load(
+                        d2_base + 4 * 1024 + d, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                )
+                .to(elem_ty)
+                .to(tl.float32)
+            )
+            d5 = (
+                (
+                    d5
+                    + tl.load(
+                        d2_base + 5 * 1024 + d, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                )
+                .to(elem_ty)
+                .to(tl.float32)
+            )
+            d6 = (
+                (
+                    d6
+                    + tl.load(
+                        d2_base + 6 * 1024 + d, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                )
+                .to(elem_ty)
+                .to(tl.float32)
+            )
+        p0 = (p0 + d0).to(elem_ty).to(tl.float32)
+        p1 = (p1 + d1).to(elem_ty).to(tl.float32)
+        p2 = (p2 + d2).to(elem_ty).to(tl.float32)
+        p3 = (p3 + d3).to(elem_ty).to(tl.float32)
+        p4 = (p4 + d4).to(elem_ty).to(tl.float32)
+        p5 = (p5 + d5).to(elem_ty).to(tl.float32)
+        p6 = (p6 + d6).to(elem_ty).to(tl.float32)
         tl.store(p_base + 0 * 1024 + d, p0)
         tl.store(p_base + 1 * 1024 + d, p1)
         tl.store(p_base + 2 * 1024 + d, p2)
@@ -916,6 +1025,7 @@ def _launch_sm120_decode_attn_res(
         _attn_res_7168_kernel[(grid_m,)](
             prefix,
             delta,
+            None,
             blocks,
             norm_weight,
             qk_weight,
@@ -928,6 +1038,7 @@ def _launch_sm120_decode_attn_res(
             eff_m_pad,
             prefix.stride(0),
             0 if delta is None else delta.stride(0),
+            0,
             blocks.stride(0),
             blocks.stride(1),
             output.stride(0),
@@ -936,6 +1047,7 @@ def _launch_sm120_decode_attn_res(
             eps,
             output_norm_eps,
             HAS_DELTA=delta is not None,
+            HAS_DELTA2=False,
             WRITE_BLOCK=block_write_idx >= 0,
             APPLY_OUTPUT_NORM=apply_output_norm,
             FUSE_MXFP8=fuse_mxfp8,
@@ -1022,6 +1134,7 @@ def _launch_sm120_decode_attn_res(
 def _attn_res_kernel(
     prefix_ptr,
     delta_ptr,
+    delta2_ptr,
     blocks_ptr,
     norm_weight_ptr,
     qk_weight_ptr,
@@ -1034,6 +1147,7 @@ def _attn_res_kernel(
     m_pad,
     stride_prefix_m: tl.constexpr,
     stride_delta_m: tl.constexpr,
+    stride_delta2_m: tl.constexpr,
     stride_block_m: tl.constexpr,
     stride_block_r: tl.constexpr,
     stride_output_m: tl.constexpr,
@@ -1043,6 +1157,7 @@ def _attn_res_kernel(
     eps: tl.constexpr,
     output_norm_eps: tl.constexpr,
     HAS_DELTA: tl.constexpr,
+    HAS_DELTA2: tl.constexpr,
     WRITE_BLOCK: tl.constexpr,
     APPLY_OUTPUT_NORM: tl.constexpr,
     FUSE_MXFP8: tl.constexpr,
@@ -1098,6 +1213,14 @@ def _attn_res_kernel(
             mask=d_mask,
             other=0.0,
         ).to(tl.float32)
+        if HAS_DELTA2:
+            delta2 = tl.load(
+                delta2_ptr + row_idx * stride_delta2_m + d_offsets,
+                mask=d_mask,
+                other=0.0,
+            ).to(tl.float32)
+            # Match torch.add(delta2, delta) BF16 rounding (0-ULP bit-exact).
+            delta = (delta + delta2).to(prefix_ptr.dtype.element_ty).to(tl.float32)
         updated_prefix += delta
         # Match the BF16 prefix-add result before using it as a residual source.
         updated_prefix = updated_prefix.to(prefix_ptr.dtype.element_ty).to(tl.float32)
@@ -1255,8 +1378,12 @@ def attn_res(
     eps: float,
     output_norm_eps: float,
     out: torch.Tensor | None = None,
+    *,
+    delta2: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    _validate_attn_res_shapes(prefix, delta, blocks, num_blocks, block_write_idx)
+    _validate_attn_res_shapes(
+        prefix, delta, blocks, num_blocks, block_write_idx, delta2=delta2
+    )
     num_tokens, hidden_size = prefix.shape
     assert norm_weight.stride(-1) == 1
     assert qk_weight.stride(-1) == 1
@@ -1264,12 +1391,16 @@ def attn_res(
     # The native kernel covers every Kimi-K3 AttnRes variant on dense SM100
     # inputs. The op is only compiled under CUDA >= 13, so a device check alone
     # is not enough to know it exists.
-    if out is None and uses_native_sm100_attn_res(
-        prefix,
-        delta,
-        blocks,
-        num_blocks=num_blocks,
-        block_write_idx=block_write_idx,
+    if (
+        out is None
+        and delta2 is None
+        and uses_native_sm100_attn_res(
+            prefix,
+            delta,
+            blocks,
+            num_blocks=num_blocks,
+            block_write_idx=block_write_idx,
+        )
     ):
         return ops.kimi_k3_attn_res(
             prefix,
@@ -1296,7 +1427,7 @@ def attn_res(
         if num_tokens == 0:
             return output
     decode_eligible = _sm120_decode_fuse_eligible(
-        prefix, delta, blocks, num_blocks, block_write_idx
+        prefix, delta, blocks, num_blocks, block_write_idx, delta2=delta2
     )
     if decode_eligible:
         decode_splits = select_sm120_decode_splits(
@@ -1323,11 +1454,14 @@ def attn_res(
         not decode_eligible
         and envs.VLLM_KIMI_K3_ATTN_RES_7168
         and hidden_size == _ATTN_RES_7168_HIDDEN
-        and _sm120_eager_eligible(prefix, delta, blocks, num_blocks, block_write_idx)
+        and _sm120_eager_eligible(
+            prefix, delta, blocks, num_blocks, block_write_idx, delta2=delta2
+        )
     ):
         _attn_res_7168_kernel[(num_tokens,)](
             prefix,
             delta,
+            delta2,
             blocks,
             norm_weight,
             qk_weight,
@@ -1340,6 +1474,7 @@ def attn_res(
             num_tokens,
             prefix.stride(0),
             0 if delta is None else delta.stride(0),
+            0 if delta2 is None else delta2.stride(0),
             blocks.stride(0),
             blocks.stride(1),
             output.stride(0),
@@ -1348,6 +1483,7 @@ def attn_res(
             eps,
             output_norm_eps,
             HAS_DELTA=delta is not None,
+            HAS_DELTA2=delta2 is not None,
             WRITE_BLOCK=block_write_idx >= 0,
             APPLY_OUTPUT_NORM=output_norm_weight is not None,
             FUSE_MXFP8=False,
@@ -1367,6 +1503,7 @@ def attn_res(
     _attn_res_kernel[(num_tokens,)](
         prefix,
         delta,
+        delta2,
         blocks,
         norm_weight,
         qk_weight,
@@ -1379,6 +1516,7 @@ def attn_res(
         num_tokens,
         prefix.stride(0),
         0 if delta is None else delta.stride(0),
+        0 if delta2 is None else delta2.stride(0),
         blocks.stride(0),
         blocks.stride(1),
         output.stride(0),
@@ -1388,6 +1526,7 @@ def attn_res(
         eps,
         output_norm_eps,
         HAS_DELTA=delta is not None,
+        HAS_DELTA2=delta2 is not None,
         WRITE_BLOCK=block_write_idx >= 0,
         APPLY_OUTPUT_NORM=output_norm_weight is not None,
         FUSE_MXFP8=False,
@@ -1416,6 +1555,7 @@ def attn_res_with_mxfp8(
     *,
     emit_humming_scales: bool = False,
     out: torch.Tensor | None = None,
+    delta2: torch.Tensor | None = None,
 ):
     """Run AttnRes and emit both the BF16 output and its `F8_128x4` swizzled
     MXFP8 `QuantizedActivation` in one kernel pass on SM120.
@@ -1446,10 +1586,12 @@ def attn_res_with_mxfp8(
         kMxfp8Dynamic,
     )
 
-    _validate_attn_res_shapes(prefix, delta, blocks, num_blocks, block_write_idx)
+    _validate_attn_res_shapes(
+        prefix, delta, blocks, num_blocks, block_write_idx, delta2=delta2
+    )
     num_tokens, hidden_size = prefix.shape
     decode_eligible = _sm120_decode_fuse_eligible(
-        prefix, delta, blocks, num_blocks, block_write_idx
+        prefix, delta, blocks, num_blocks, block_write_idx, delta2=delta2
     )
     decode_splits = (
         select_sm120_decode_splits(num_tokens, num_blocks, fused_mxfp8=True)
@@ -1459,7 +1601,9 @@ def attn_res_with_mxfp8(
     use_sm120_decode = decode_splits is not None
     use_sm120_prefill = not decode_eligible and (
         envs.VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE
-        and _sm120_eager_eligible(prefix, delta, blocks, num_blocks, block_write_idx)
+        and _sm120_eager_eligible(
+            prefix, delta, blocks, num_blocks, block_write_idx, delta2=delta2
+        )
     )
     if not (use_sm120_decode or use_sm120_prefill):
         output = attn_res(
@@ -1474,6 +1618,7 @@ def attn_res_with_mxfp8(
             eps,
             output_norm_eps,
             out=out,
+            delta2=delta2,
         )
         quant_act = quantize_mxfp8_activation_swizzled(output)
         if emit_humming_scales:
@@ -1543,6 +1688,7 @@ def attn_res_with_mxfp8(
             _attn_res_7168_kernel[(m_tiles * 128,)](
                 prefix,
                 delta,
+                delta2,
                 blocks,
                 norm_weight,
                 qk_weight,
@@ -1555,6 +1701,7 @@ def attn_res_with_mxfp8(
                 m_pad,
                 prefix.stride(0),
                 0 if delta is None else delta.stride(0),
+                0 if delta2 is None else delta2.stride(0),
                 blocks.stride(0),
                 blocks.stride(1),
                 output.stride(0),
@@ -1563,6 +1710,7 @@ def attn_res_with_mxfp8(
                 eps,
                 output_norm_eps,
                 HAS_DELTA=delta is not None,
+                HAS_DELTA2=delta2 is not None,
                 WRITE_BLOCK=block_write_idx >= 0,
                 APPLY_OUTPUT_NORM=output_norm_weight is not None,
                 FUSE_MXFP8=True,
@@ -1575,6 +1723,7 @@ def attn_res_with_mxfp8(
             _attn_res_kernel[(m_tiles * 128,)](
                 prefix,
                 delta,
+                delta2,
                 blocks,
                 norm_weight,
                 qk_weight,
@@ -1587,6 +1736,7 @@ def attn_res_with_mxfp8(
                 m_pad,
                 prefix.stride(0),
                 0 if delta is None else delta.stride(0),
+                0 if delta2 is None else delta2.stride(0),
                 blocks.stride(0),
                 blocks.stride(1),
                 output.stride(0),
@@ -1596,6 +1746,7 @@ def attn_res_with_mxfp8(
                 eps,
                 output_norm_eps,
                 HAS_DELTA=delta is not None,
+                HAS_DELTA2=delta2 is not None,
                 WRITE_BLOCK=block_write_idx >= 0,
                 APPLY_OUTPUT_NORM=output_norm_weight is not None,
                 FUSE_MXFP8=True,

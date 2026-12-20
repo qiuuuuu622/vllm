@@ -296,6 +296,24 @@ def _try_cublas_mxfp8_packed_linear_out(
     return bool(apply_cublas_mxfp8_packed_linear_out(linear, x, out))
 
 
+def _try_flashinfer_cutlass_mxfp8_out(
+    linear: torch.nn.Module,
+    x: torch.Tensor | QuantizedActivation,
+    out: torch.Tensor,
+) -> bool:
+    """Lazily invoke zero-copy ``run_flashinfer_cutlass_mxfp8_out`` when
+    ``VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE=1``."""
+    if not getattr(envs, "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", False):
+        return False
+    try:
+        from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+            run_flashinfer_cutlass_mxfp8_out,
+        )
+    except ImportError:
+        return False
+    return bool(run_flashinfer_cutlass_mxfp8_out(linear, x, out))
+
+
 def _linear_prequant_or_copy(
     linear: torch.nn.Module,
     x: QuantizedActivation,
@@ -307,7 +325,10 @@ def _linear_prequant_or_copy(
         getattr(linear, "bias", None) is None
         and not getattr(linear, "reduce_results", False)
         and not getattr(linear, "gather_output", False)
-        and _try_cublas_mxfp8_packed_linear_out(linear, x, out)
+        and (
+            _try_cublas_mxfp8_packed_linear_out(linear, x, out)
+            or _try_flashinfer_cutlass_mxfp8_out(linear, x, out)
+        )
     ):
         return
     out.copy_(linear(x)[0])
@@ -323,8 +344,13 @@ def _linear_bf16_or_cublas_out(
         and not getattr(linear, "reduce_results", False)
         and not getattr(linear, "gather_output", False)
         and not getattr(linear, "requires_unquantized_input", False)
-        and getattr(linear, "b12x_mxfp8_packed_weight", None) is not None
-        and _try_cublas_mxfp8_packed_linear_out(linear, x, out)
+        and (
+            (
+                getattr(linear, "b12x_mxfp8_packed_weight", None) is not None
+                and _try_cublas_mxfp8_packed_linear_out(linear, x, out)
+            )
+            or _try_flashinfer_cutlass_mxfp8_out(linear, x, out)
+        )
     ):
         return
     out.copy_(linear(x)[0])

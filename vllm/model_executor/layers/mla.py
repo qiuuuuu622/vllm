@@ -69,13 +69,21 @@ def _mla_linear_direct_out(
     out: torch.Tensor,
 ) -> None:
     """Write ``linear(x)`` into contiguous ``out``, preferring non-persistent
-    cuBLASLt MXFP8 (safe concurrently with 32-SM GreenCtx RDMA combine)."""
+    cuBLASLt MXFP8 (safe concurrently with 32-SM GreenCtx RDMA combine) or
+    zero-copy FlashInfer CUTLASS MXFP8 ``out=`` when opted in."""
     if _mla_linear_supports_cublas_mxfp8(linear):
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
             apply_cublas_mxfp8_packed_linear_out,
         )
 
         if apply_cublas_mxfp8_packed_linear_out(linear, x, out):
+            return
+    if getattr(envs, "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", False):
+        from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+            run_flashinfer_cutlass_mxfp8_out,
+        )
+
+        if run_flashinfer_cutlass_mxfp8_out(linear, x, out):
             return
     out.copy_(linear(x)[0])
 
@@ -224,43 +232,32 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             or not current_platform.is_device_capability_family(120)
         ):
             return
-        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-            B12xMxfp8LinearKernel,
+        from vllm.model_executor.layers.fusion.mxfp8_swizzled import (
+            swizzled_mxfp8_in_features,
         )
 
-        def _b12x_mxfp8_unpadded_in_features(
+        allow_flashinfer_cutlass = getattr(
+            envs, "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", None
+        )
+
+        def _swizzled_mxfp8_unpadded_in_features(
             linear: torch.nn.Module | None,
         ) -> int | None:
-            if (
-                linear is None
-                or getattr(linear, "bias", None) is not None
-                or getattr(linear, "requires_unquantized_input", False)
-            ):
-                return None
-            packed = getattr(linear, "b12x_mxfp8_packed_weight", None)
-            kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
-            in_feat = int(getattr(packed, "in_features", 0))
-            padded_in = int(getattr(packed, "padded_in_features", 0))
-            if (
-                packed is not None
-                and type(kernel) is B12xMxfp8LinearKernel
-                and in_feat > 0
-                and in_feat == padded_in
-                and in_feat % 128 == 0
-            ):
-                return in_feat
-            return None
+            return swizzled_mxfp8_in_features(
+                linear,
+                allow_flashinfer_cutlass=allow_flashinfer_cutlass,
+            )
 
         if (
             self.g_proj is not None
             and getattr(self.o_proj, "input_is_parallel", True)
-            and _b12x_mxfp8_unpadded_in_features(self.o_proj) is not None
+            and _swizzled_mxfp8_unpadded_in_features(self.o_proj) is not None
         ):
             self.o_proj.prequantized_input = True
             self._can_fuse_gate_o_proj_mxfp8 = True
 
         if self.q_lora_rank is not None:
-            qkv_in = _b12x_mxfp8_unpadded_in_features(self.fused_qkv_a_proj)
+            qkv_in = _swizzled_mxfp8_unpadded_in_features(self.fused_qkv_a_proj)
             if qkv_in is not None:
                 if envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE:
                     assert self.fused_qkv_a_proj is not None
@@ -268,7 +265,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                     self._can_fuse_qkv_a_mxfp8_input = True
                 if (
                     self.g_proj is not None
-                    and _b12x_mxfp8_unpadded_in_features(self.g_proj) == qkv_in
+                    and _swizzled_mxfp8_unpadded_in_features(self.g_proj) == qkv_in
                 ):
                     assert self.fused_qkv_a_proj is not None
                     self.fused_qkv_a_proj.prequantized_input = True
