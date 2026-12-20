@@ -43,6 +43,7 @@ from vllm.forward_context import (
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
+    FUSED_MOE_UNQUANTIZED_CONFIG,
     FusedMoEQuantConfig,
     RoutedScaleMode,
 )
@@ -397,7 +398,7 @@ def _build_kimi_moe_harness(
             use_fi_nvl_two_sided_kernels=False,
         ),
     )
-    quant_config = FusedMoEQuantConfig()
+    quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
     fused_experts = _DummyBatchedExperts(moe_config, quant_config)
     moe_kernel = mk.FusedMoEKernel(pf, fused_experts)
 
@@ -560,7 +561,13 @@ def _patch_fake_cuda_runtime(
         k3_model.current_platform, "is_cuda", lambda: False, raising=False
     )
     monkeypatch.setattr(
-        "vllm.model_executor.layers.fused_moe.router.grouped_topk_router.current_platform.is_cuda",
+        forward_context,
+        "current_platform",
+        SimpleNamespace(is_current_stream_capturing=lambda: False),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.router.grouped_topk_router."
+        "current_platform.is_cuda",
         lambda: False,
     )
     yield
@@ -665,7 +672,12 @@ def test_default_off_zero_diff_and_single_call_overlap_parity(
 
     with _patch_fake_cuda_runtime(monkeypatch, stream_ref):
         # Count router.select_experts and quantize calls in both runs.
-        counts = {"select_off": 0, "select_on": 0, "quant_into_on": 0, "quant_pack_on": 0}
+        counts = {
+            "select_off": 0,
+            "select_on": 0,
+            "quant_into_on": 0,
+            "quant_pack_on": 0,
+        }
 
         orig_sel_off = moe_off.experts.router.select_experts
 
@@ -806,11 +818,13 @@ def test_router_parameters_and_padding_mask_bit_exact(
             )
             stack.enter_context(set_forward_context(None, None))
             monkeypatch.setattr(
-                "vllm.model_executor.layers.fused_moe.router.base_router.get_forward_context",
+                "vllm.model_executor.layers.fused_moe.router.base_router."
+                "get_forward_context",
                 lambda: fc,
             )
             monkeypatch.setattr(
-                "vllm.model_executor.layers.fused_moe.router.base_router.is_forward_context_available",
+                "vllm.model_executor.layers.fused_moe.router.base_router."
+                "is_forward_context_available",
                 lambda: True,
             )
 
@@ -820,7 +834,9 @@ def test_router_parameters_and_padding_mask_bit_exact(
         monkeypatch.setenv("VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ", "1")
         out_on = moe_on(x)
 
-    assert torch.equal(buf_on.dispatched[-1]["topk_ids"], buf_off.dispatched[-1]["topk_ids"])
+    assert torch.equal(
+        buf_on.dispatched[-1]["topk_ids"], buf_off.dispatched[-1]["topk_ids"]
+    )
     assert torch.equal(
         buf_on.dispatched[-1]["x"].view(torch.uint8),
         buf_off.dispatched[-1]["x"].view(torch.uint8),
@@ -1097,9 +1113,13 @@ def test_rule3_no_bare_is_current_stream_capturing_and_warmup_capture_parity(
         "_maybe_overlap_router_and_down_proj",
     }
     for node in ast.walk(model_tree):
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in targets_model:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.ClassDef))
+            and node.name in targets_model
+        ):
             assert "is_current_stream_capturing" not in _collect_refs(node), (
-                f"Rule #3 violation: {node.name} must not call bare is_current_stream_capturing()"
+                f"Rule #3 violation: {node.name} must not call bare "
+                "is_current_stream_capturing()"
             )
             checked += 1
     assert checked == len(targets_model)
