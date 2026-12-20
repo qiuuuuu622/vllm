@@ -47,6 +47,90 @@ VALID_RECAPTURE_MODES: frozenset[str] = frozenset(
 _RECAPTURE_MODE_ALIASES: dict[str, str] = {
     "decode": "full",
 }
+# Init-time-allocated or weight/layout-shaping env vars that MUST NOT be
+# mutated on a live worker via `hot_reload_tune`; changing them post-init
+# leaves mismatched buffers, RDMA contexts, or layer state (or triggers GPU
+# faults) and requires a full worker restart/redeploy.
+HOT_RELOAD_DISALLOWED_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "VLLM_KIMI_K3_DEFER_LAST_COMBINE",
+        "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT",
+        "VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS",
+        "VLLM_FLASHINFER_RDMA_DISPATCH_NUM_CONTEXTS",
+        "VLLM_FLASHINFER_RDMA_COMBINE_NUM_CONTEXTS",
+        "VLLM_FLASHINFER_RDMA_GIN",
+        "FLASHINFER_RDMA_GIN",
+        "VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE",
+        "VLLM_DCP_GATHER_MAX_TOKENS",
+    }
+)
+# Compiled FlashInfer SM120 DSA sample tile switch values; unsupported tile
+# sizes (e.g. "48") can trigger illegal instruction / GPU Xid 13.
+VALID_SM120_DSA_SAMPLE_TILES: frozenset[str] = frozenset({"12", "32", "64"})
+
+
+def validate_hot_reload_env_updates(
+    env_updates: Mapping[str, str | None],
+) -> str | None:
+    """Validate normalized `env_updates` against init-time denylist and
+    value-safety rules. Returns an actionable error string if invalid, else None."""
+    blocked = sorted(
+        key for key in env_updates if key in HOT_RELOAD_DISALLOWED_ENV_VARS
+    )
+    if blocked:
+        return (
+            "Refused to mutate init-time/unsafe environment variable(s) via "
+            f"hot_reload_tune: {', '.join(blocked)}. Restart or redeploy the "
+            "serving worker with these environment variables set at startup."
+        )
+    if "FLASHINFER_SM120_DSA_SAMPLE_TILES" in env_updates:
+        tile_val = env_updates["FLASHINFER_SM120_DSA_SAMPLE_TILES"]
+        if tile_val is not None and tile_val not in VALID_SM120_DSA_SAMPLE_TILES:
+            allowed = ", ".join(sorted(VALID_SM120_DSA_SAMPLE_TILES))
+            return (
+                f"Invalid FLASHINFER_SM120_DSA_SAMPLE_TILES={tile_val!r} for "
+                f"hot_reload_tune; expected one of {{{allowed}}} (or None/unset) "
+                "to match FlashInfer SM120 compiled tile switches and prevent "
+                "GPU Xid 13."
+            )
+    return None
+
+
+def build_hot_reload_error_result(
+    error: str,
+    *,
+    role: str = "worker",
+    rank: int | None = None,
+    local_rank: int | None = None,
+    elapsed_s: float = 0.0,
+) -> dict[str, Any]:
+    """Build a structured `ok=False` hot-reload result without mutating state."""
+    return {
+        "ok": False,
+        "status": "error",
+        "error": error,
+        "pid": os.getpid(),
+        "role": role,
+        "rank": rank,
+        "local_rank": local_rank,
+        "elapsed_s": round(elapsed_s, 4),
+        "elapsed_ms": round(elapsed_s * 1000.0, 2),
+        "phase_elapsed_s": {
+            "env_s": 0.0,
+            "reload_s": 0.0,
+            "recapture_s": 0.0,
+        },
+        "phase_elapsed_ms": {
+            "env_ms": 0.0,
+            "reload_ms": 0.0,
+            "recapture_ms": 0.0,
+        },
+        "applied_env": {},
+        "envs_cache_cleared": False,
+        "reloaded_modules": [],
+        "recaptured_cudagraphs": False,
+        "recapture_modes": None,
+    }
 
 
 def validate_reload_module_name(name: Any) -> str:
@@ -264,6 +348,16 @@ def apply_process_hot_reload(
         recapture_cudagraphs=recapture_cudagraphs,
         recapture_modes=recapture_modes,
     )
+    env_error = validate_hot_reload_env_updates(norm_env)
+    if env_error is not None:
+        logger.warning("hot_reload_tune rejected: %s", env_error)
+        return build_hot_reload_error_result(
+            env_error,
+            role=role,
+            rank=rank,
+            local_rank=local_rank,
+            elapsed_s=time.perf_counter() - t_total,
+        )
 
     same_pid_skip = (
         skip_env_reload_pid is not None and skip_env_reload_pid == os.getpid()
@@ -340,7 +434,13 @@ def aggregate_hot_reload_results(
     core_phases_s = engine_core_result.get("phase_elapsed_s", {})
     env_s = float(core_phases_s.get("env_s", 0.0))
     reload_s = float(core_phases_s.get("reload_s", 0.0))
-    return {
+    error = engine_core_result.get("error")
+    if not error:
+        for r in rank_results:
+            if isinstance(r, dict) and r.get("error"):
+                error = r["error"]
+                break
+    out = {
         "ok": ok,
         "status": "ok" if ok else "error",
         "dp_rank": dp_rank,
@@ -370,3 +470,6 @@ def aggregate_hot_reload_results(
         "engine_core": engine_core_result,
         "rank_results": rank_results,
     }
+    if error:
+        out["error"] = error
+    return out

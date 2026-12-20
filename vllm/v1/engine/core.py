@@ -1366,7 +1366,9 @@ class EngineCore:
         from vllm.v1.worker.hot_reload import (
             aggregate_hot_reload_results,
             apply_process_hot_reload,
+            build_hot_reload_error_result,
             normalize_hot_reload_args,
+            validate_hot_reload_env_updates,
         )
 
         t0 = time.perf_counter()
@@ -1385,6 +1387,22 @@ class EngineCore:
                 0,
             )
         )
+        env_error = validate_hot_reload_env_updates(norm_env)
+        if env_error is not None:
+            elapsed = time.perf_counter() - t0
+            err_result = build_hot_reload_error_result(
+                env_error,
+                role="engine_core",
+                rank=dp_rank,
+                elapsed_s=elapsed,
+            )
+            return aggregate_hot_reload_results(
+                engine_core_result=err_result,
+                rank_results=[],
+                dp_rank=dp_rank,
+                total_elapsed_s=elapsed,
+                workers_elapsed_s=0.0,
+            )
         core_result = apply_process_hot_reload(
             env_updates=norm_env,
             reload_modules=norm_mods,
