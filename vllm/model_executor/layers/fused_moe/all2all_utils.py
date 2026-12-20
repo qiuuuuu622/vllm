@@ -655,6 +655,10 @@ def maybe_make_prepare_finalize(
         )
         use_expert_pipeline = False
         use_chunk_pipeline = False
+        use_one_wave_split_shared = False
+        one_wave_dispatch_stream = None
+        one_wave_combine_stream = None
+        one_wave_combine_green_sms: int | None = None
         pipeline_comm_stream = None
         pipeline_comm_stream_wave1 = None
         pipeline_combine_stream = None
@@ -1768,9 +1772,97 @@ def maybe_make_prepare_finalize(
             if callable(get_out_cache):
                 pipeline_dispatch_out_cache = get_out_cache()
         else:
-            buffers = all2all_manager.get_handle(
-                {**base_args, "slot_id": 0, "use_ubatching": False}
+            one_wave_req = envs.VLLM_FLASHINFER_RDMA_1WAVE_SPLIT_SHARED_COMBINE
+            handle_args: dict[str, Any] = {
+                **base_args,
+                "slot_id": 0,
+                "use_ubatching": False,
+            }
+            one_wave_combine_sms = (
+                envs.VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_SMS if one_wave_req else 0
             )
+            if one_wave_req and one_wave_combine_sms > 0:
+                handle_args["combine_num_sms"] = one_wave_combine_sms
+            buffers = all2all_manager.get_handle(handle_args)
+            if one_wave_req:
+                use_one_wave_split_shared = True
+                buf_cfg = getattr(buffers, "config", None)
+                actual_comb_sms = getattr(buf_cfg, "combine_num_sms", None)
+                actual_disp_sms = getattr(buf_cfg, "dispatch_num_sms", None)
+                if (
+                    one_wave_combine_sms <= 0
+                    and envs.VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS is None
+                ):
+                    logger.warning_once(
+                        "VLLM_FLASHINFER_RDMA_1WAVE_SPLIT_SHARED_COMBINE=1 "
+                        "with uncapped combine SMs "
+                        "(VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_SMS=0): cooperative "
+                        "low_precision_combine may occupy nearly all SMs (e.g. "
+                        "180/188 CTAs for E=896 on SM120) and starve concurrent "
+                        "shared_experts.forward_down_proj(). Set "
+                        "VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_SMS (e.g. 64..96) "
+                        "to reserve SMs for down_proj without cutting dispatch "
+                        "or routed_experts SMs."
+                    )
+                get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
+                if callable(get_stream):
+                    try:
+                        one_wave_dispatch_stream = get_stream(priority=-1, slot=0)
+                    except TypeError:
+                        try:
+                            one_wave_dispatch_stream = get_stream(priority=-1)
+                        except TypeError:
+                            one_wave_dispatch_stream = get_stream()
+                one_wave_combine_stream = one_wave_dispatch_stream
+                if (
+                    envs.VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_GREEN_CTX
+                    and one_wave_combine_sms > 0
+                ):
+                    req_green_sms = (
+                        int(actual_comb_sms)
+                        if isinstance(actual_comb_sms, int) and actual_comb_sms > 0
+                        else one_wave_combine_sms
+                    )
+                    comm_only = cuda_green_ctx.maybe_create_comm_only_green_stream(
+                        comm_sms=req_green_sms,
+                        comm_priority=-1,
+                    )
+                    if comm_only is not None:
+                        g_stream, g_sms = comm_only
+                        if (
+                            isinstance(actual_comb_sms, int)
+                            and actual_comb_sms > g_sms
+                        ):
+                            logger.warning_once(
+                                "Post-clamp 1-wave combine_num_sms (%d) exceeds "
+                                "comm-only GreenCtx (%d SMs); falling back to "
+                                "high-priority primary combine stream to avoid "
+                                "cudaErrorCooperativeLaunchTooLarge.",
+                                actual_comb_sms,
+                                g_sms,
+                            )
+                        else:
+                            one_wave_combine_stream = g_stream
+                            one_wave_combine_green_sms = g_sms
+                get_out_cache = getattr(
+                    all2all_manager, "get_dispatch_out_cache", None
+                ) or getattr(all2all_manager, "get_pipeline_dispatch_out_cache", None)
+                if callable(get_out_cache):
+                    pipeline_dispatch_out_cache = get_out_cache()
+                logger.info_once(
+                    "Enabled FlashInfer RDMA 1-wave split-shared-combine "
+                    "(E=%d, capacity=%d, D_sms=%s, C_sms=%s, combine_ctx=%s; "
+                    "routed_experts & dense GEMMs retain full primary SMs).",
+                    moe.num_experts,
+                    capacity,
+                    actual_disp_sms if actual_disp_sms is not None else "full",
+                    actual_comb_sms if actual_comb_sms is not None else "full",
+                    (
+                        f"comm-only GreenCtx({one_wave_combine_green_sms} SMs)"
+                        if one_wave_combine_green_sms is not None
+                        else "primary priority=-1"
+                    ),
+                )
 
         prealloc_output_dtype = FlashInferRdmaPrepareAndFinalize.resolve_output_dtype(
             dispatch_dtype, quant_config
@@ -1836,6 +1928,10 @@ def maybe_make_prepare_finalize(
             pipeline_disp_can_run_combine=pipeline_disp_can_run_combine,
             compact_dispatch=use_compact_dispatch,
             experts_per_token=moe.experts_per_token,
+            one_wave_split_shared=use_one_wave_split_shared,
+            one_wave_dispatch_stream=one_wave_dispatch_stream,
+            one_wave_combine_stream=one_wave_combine_stream,
+            one_wave_combine_green_sms=one_wave_combine_green_sms,
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:

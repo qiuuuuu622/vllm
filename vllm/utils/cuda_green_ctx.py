@@ -81,6 +81,9 @@ class CommComputeGreenCtx:
 _COMM_COMPUTE_GREEN_CTXS: dict[int, CommComputeGreenCtx] = {}
 _COMPUTE_AUX_STREAMS: dict[int, tuple[torch.cuda.Stream, Any]] = {}
 _COMM_AUX_STREAMS: dict[tuple[int, int, int], tuple[torch.cuda.Stream, Any]] = {}
+_COMM_ONLY_GREEN_STREAMS: dict[
+    tuple[int, int, int], tuple[torch.cuda.Stream, int, tuple[Any, ...]]
+] = {}
 
 
 def get_sm_count_constraint(major: int, minor: int) -> tuple[int, int]:
@@ -1214,8 +1217,144 @@ def get_or_create_comm_green_streams(
         return None
 
 
+def maybe_create_comm_only_green_stream(
+    comm_sms: int,
+    *,
+    device: torch.device | int | None = None,
+    comm_priority: int = -1,
+) -> tuple[torch.cuda.Stream, int] | None:
+    """Create or retrieve a cached high-priority CUDA stream bound to a
+    comm-only hardware Green Context (``comm_sms`` SMs) WITHOUT creating a
+    compute Green Context or populating ``_COMM_COMPUTE_GREEN_CTXS``.
+
+    Primary-context compute streams retain 100% of physical SMs (e.g. all 188
+    SMs on SM120) for routed MoE and dense GEMMs, while kernels launched on
+    the returned stream are hardware-confined to ``actual_comm_sms`` SMs.
+    Fails open to ``None`` when CUDA or driver Green Context APIs are
+    unavailable. Must be called outside CUDA Graph capture/warmup.
+    """
+    if comm_sms <= 0:
+        return None
+    if not current_platform.is_cuda() or not torch.cuda.is_available():
+        return None
+
+    device_index = _normalize_device_index(device)
+    dev = torch.device("cuda", device_index)
+    try:
+        props = torch.cuda.get_device_properties(dev)
+        total_sms = int(props.multi_processor_count)
+        major = int(props.major)
+        minor = int(props.minor)
+        aligned_comm_sms, _ = align_comm_green_ctx_sms(
+            int(comm_sms),
+            total_sms,
+            major,
+            minor,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail open to primary stream
+        logger.warning_once(
+            "Comm-only CUDA Green Context skipped on cuda:%d (%s); "
+            "falling back to primary comm stream.",
+            device_index,
+            exc,
+        )
+        return None
+
+    cache_key = (device_index, aligned_comm_sms, int(comm_priority))
+    cached = _COMM_ONLY_GREEN_STREAMS.get(cache_key)
+    if cached is not None:
+        return (cached[0], cached[1])
+
+    green_ctx: Any = None
+    raw_stream: Any = None
+    try:
+        import cuda.bindings.driver as driver
+
+        cu_dev = _check_driver_result(driver.cuDeviceGet(device_index), "cuDeviceGet")
+        sm_resource = _check_driver_result(
+            driver.cuDeviceGetDevResource(
+                cu_dev, driver.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM
+            ),
+            "cuDeviceGetDevResource",
+        )
+        groups, num_groups, _ = _check_driver_result(
+            driver.cuDevSmResourceSplitByCount(1, sm_resource, 0, aligned_comm_sms),
+            "cuDevSmResourceSplitByCount(comm_only)",
+        )
+        if int(num_groups) != 1 or len(groups) != 1:
+            raise RuntimeError(
+                f"cuDevSmResourceSplitByCount(comm_only) produced {num_groups} "
+                "groups, expected 1"
+            )
+        comm_res = groups[0]
+        actual_comm_sms = int(comm_res.sm.smCount)
+        if actual_comm_sms <= 0:
+            raise RuntimeError(
+                f"cuDevSmResourceSplitByCount(comm_only) returned {actual_comm_sms} SMs"
+            )
+        comm_desc = _check_driver_result(
+            driver.cuDevResourceGenerateDesc([comm_res], 1),
+            "cuDevResourceGenerateDesc(comm_only)",
+        )
+        green_ctx = _check_driver_result(
+            driver.cuGreenCtxCreate(
+                comm_desc,
+                cu_dev,
+                driver.CUgreenCtxCreate_flags.CU_GREEN_CTX_DEFAULT_STREAM,
+            ),
+            "cuGreenCtxCreate(comm_only)",
+        )
+        raw_stream = _check_driver_result(
+            driver.cuGreenCtxStreamCreate(
+                green_ctx,
+                driver.CUstream_flags.CU_STREAM_NON_BLOCKING,
+                int(comm_priority),
+            ),
+            "cuGreenCtxStreamCreate(comm_only)",
+        )
+        ext_stream = cast(
+            torch.cuda.Stream,
+            torch.cuda.ExternalStream(int(raw_stream), device=dev),
+        )
+        _COMM_ONLY_GREEN_STREAMS[cache_key] = (
+            ext_stream,
+            actual_comm_sms,
+            (green_ctx, raw_stream),
+        )
+        logger.info_once(
+            "Comm-only CUDA Green Context active on cuda:%d: "
+            "comm=%d SMs (requested=%d, priority=%d; primary context retains "
+            "all %d SMs).",
+            device_index,
+            actual_comm_sms,
+            comm_sms,
+            comm_priority,
+            total_sms,
+        )
+        return (ext_stream, actual_comm_sms)
+    except Exception as exc:  # noqa: BLE001 - fail open to primary stream
+        try:
+            import cuda.bindings.driver as driver
+
+            if raw_stream is not None:
+                driver.cuStreamDestroy(raw_stream)
+            if green_ctx is not None:
+                driver.cuGreenCtxDestroy(green_ctx)
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            pass
+        logger.warning_once(
+            "Comm-only CUDA Green Context creation failed on cuda:%d (%s: %s); "
+            "falling back to primary comm stream.",
+            device_index,
+            type(exc).__name__,
+            exc,
+        )
+        return None
+
+
 def reset_comm_compute_green_ctx_cache() -> None:
     """Clear cached Green Contexts (for unit tests)."""
     _COMM_COMPUTE_GREEN_CTXS.clear()
     _COMPUTE_AUX_STREAMS.clear()
     _COMM_AUX_STREAMS.clear()
+    _COMM_ONLY_GREEN_STREAMS.clear()

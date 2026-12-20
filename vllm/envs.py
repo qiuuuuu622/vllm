@@ -377,6 +377,9 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_ALLOW_UNEVEN: bool = False
     VLLM_FLASHINFER_RDMA_SPLIT_SHARED_EXPERTS: bool = False
     VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM: bool = False
+    VLLM_FLASHINFER_RDMA_1WAVE_SPLIT_SHARED_COMBINE: bool = False
+    VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_SMS: int = 0
+    VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_GREEN_CTX: bool = False
     VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS: int = 0
     VLLM_FLASHINFER_RDMA_PRE_ENGRAM_C_LAST_COMM_CTX: bool = False
     VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED: str = "0"
@@ -3244,6 +3247,38 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default OFF.
     "VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM": lambda: (
         os.environ.get("VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in 1-Wave monolithic FlashInfer RDMA split-shared-combine overlap
+    # (default OFF): runs shared_experts Phase 1 (`forward_gate_up_act`)
+    # overlapped with dispatch, full-SM routed_experts on primary compute
+    # stream (no static GreenCtx compute SM cut), and Phase 2
+    # (`forward_down_proj`) overlapped with high-priority comm-stream combine.
+    # Strictly 0-ULP bit-identical and FULL CUDA Graph compatible.
+    "VLLM_FLASHINFER_RDMA_1WAVE_SPLIT_SHARED_COMBINE": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_1WAVE_SPLIT_SHARED_COMBINE", "0")
+        .strip()
+        .lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Optional combine SM budget for 1-Wave split-shared-combine (default 0 =
+    # leave FlashInfer default / VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS intact).
+    # Setting e.g. 64..96 caps legacy low_precision_combine CTAs so concurrent
+    # shared_experts.forward_down_proj() retains ample SMs without cutting
+    # dispatch or routed_experts SMs.
+    "VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_SMS": lambda: max(
+        0, int(os.getenv("VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_SMS", "0").strip() or "0")
+    ),
+    # Optional hardware comm-only Green Context for the combine phase of 1-Wave
+    # split-shared-combine (default OFF; requires
+    # VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_SMS > 0). Pins only the combine stream
+    # to the comm GreenCtx while keeping dispatch, routed_experts, and dense
+    # GEMMs on full primary SMs (never cuts compute SMs or pollutes global
+    # GreenCtx caches).
+    "VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_GREEN_CTX": lambda: (
+        os.environ.get("VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_GREEN_CTX", "0")
         .strip()
         .lower()
         in ("true", "1", "yes", "on")
