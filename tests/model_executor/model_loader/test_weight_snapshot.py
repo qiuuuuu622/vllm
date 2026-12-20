@@ -1045,6 +1045,8 @@ def test_weight_snapshot_multi_accelerator_support_and_identity(
 def test_snapshot_identity_ignore_code_hash_skips_walk_and_keeps_weight_envs(
     tmp_path, monkeypatch
 ):
+    import json
+
     from vllm.model_executor.model_loader import weight_snapshot_key as wsk
 
     (tmp_path / "model-00001-of-00001.safetensors").write_bytes(b"weights")
