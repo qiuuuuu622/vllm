@@ -630,6 +630,10 @@ def _run_all2all_utils_kimi_ep32(
     class _FakeMoe:
         use_deepep_ht_kernels = False
         use_deepep_ll_kernels = False
+        use_deepep_v2_kernels = False
+        use_moonep_kernels = False
+        use_mori_epv2_kernels = False
+        use_mori_epv1_kernels = False
         use_mori_kernels = False
         use_fi_nvl_two_sided_kernels = False
         use_fi_nvl_one_sided_kernels = False
