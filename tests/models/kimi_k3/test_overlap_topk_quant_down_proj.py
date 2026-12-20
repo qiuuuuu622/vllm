@@ -1022,6 +1022,70 @@ def test_non_mxfp8_dispatch_skips_prequant_but_overlaps_topk(
     ]
 
 
+def test_current_stream_zero_arg_and_record_cross_stream_eager_vs_warmup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `current_stream()` is called with 0 args and `_record_cross_stream`
+    records in eager mode while skipping during warmup/capture (#67 Rule #3)."""
+    recorded: list[tuple[int, Any]] = []
+
+    class _MockCudaStream(torch.cuda.Stream):
+        def __new__(cls):
+            return object.__new__(cls)
+
+    class _TrackedCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+        def record_stream(self, stream: Any) -> None:  # type: ignore[override]
+            recorded.append((self.data_ptr(), stream))
+
+    fake_stream = _MockCudaStream()
+    t_plain = torch.zeros((4, 8), dtype=torch.bfloat16).as_subclass(_TrackedCudaTensor)
+    qa = QuantizedActivation(
+        data=torch.zeros((4, 8), dtype=torch.float8_e4m3fn).as_subclass(
+            _TrackedCudaTensor
+        ),
+        scale=torch.zeros((4, 1), dtype=torch.int32).as_subclass(_TrackedCudaTensor),
+        orig_dtype=torch.bfloat16,
+        orig_shape=torch.Size((4, 8)),
+        quant_key=kMxfp8Dynamic,
+    )
+
+    monkeypatch.setattr(
+        forward_context,
+        "current_platform",
+        SimpleNamespace(is_current_stream_capturing=lambda: False),
+    )
+    k3_model._record_cross_stream(t_plain, fake_stream)
+    k3_model._record_cross_stream(qa, fake_stream)
+    assert len(recorded) == 3
+
+    recorded.clear()
+    with cudagraph_capture_warmup(CUDAGraphMode.FULL):
+        k3_model._record_cross_stream(t_plain, fake_stream)
+        k3_model._record_cross_stream(qa, fake_stream)
+    assert recorded == []
+
+    # Verify zero-arg `current_stream()` call inside `_overlap_router_topk_and_down_proj_quant`.
+    stream_ref = ["main"]
+    moe, _, _ = _build_kimi_moe_harness(stream_ref=stream_ref, dispatch_dtype="bf16", dispatch_layout=None)
+    moe._down_proj_stream = fake_stream
+    called_zero_arg = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        k3_model,
+        "current_stream",
+        lambda: called_zero_arg.append(True) or fake_stream,
+    )
+    x = _as_fake_cuda(torch.randn((4, 512), dtype=torch.bfloat16))
+    with _patch_fake_cuda_runtime(monkeypatch, stream_ref):
+        monkeypatch.setenv("VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ", "1")
+        moe(x)
+    assert called_zero_arg == [True]
+
+
 def test_safety_guards_prefill_b300_compile_padding_lora_and_routing_front(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

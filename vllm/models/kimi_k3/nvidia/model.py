@@ -1498,7 +1498,7 @@ class KimiMoE(nn.Module):
         num_tokens = hidden_states.shape[0]
         event0, event1 = self._down_proj_events
         main_stream = (
-            current_stream(hidden_states.device)
+            current_stream()
             if torch.cuda.is_available()
             and isinstance(overlap_stream, torch.cuda.Stream)
             else None
