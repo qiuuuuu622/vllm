@@ -5,6 +5,7 @@
 import inspect
 import time
 import warnings
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from typing import Any, assert_never
 
@@ -434,6 +435,8 @@ def build_model_from_processed_weights(
     aliases: dict[str, str],
     attrs: dict[str, Any],
     load_config: LoadConfig,
+    *,
+    before_process_weights: Callable[[nn.Module], None] | None = None,
 ) -> nn.Module:
     """Build a model on meta and install already post-processed weights."""
     target_device, device_index = _load_device(load_config, vllm_config)
@@ -450,6 +453,8 @@ def build_model_from_processed_weights(
         # embed_tokens / lm_head); the source ran it, this process did not.
         for name, value in attrs.items():
             setattr(model, name, value)
+        if before_process_weights is not None:
+            before_process_weights(model)
         with weights_already_processed(
             w13_paired_gate_up=bool(
                 attrs.get("_humming_w13_paired_gate_up", False)

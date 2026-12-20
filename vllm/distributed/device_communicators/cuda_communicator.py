@@ -168,9 +168,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
             # Default-on backends apply where the device supports them; an
             # explicit request reaches the backend, which reports why it cannot run.
-            use_torch_symm_mem = envs.VLLM_ALLREDUCE_USE_SYMM_MEM and (
-                envs.is_set("VLLM_ALLREDUCE_USE_SYMM_MEM")
-                or symm_mem_all_reduce_supported(self.world_size)
+            use_torch_symm_mem = (
+                envs.VLLM_ALLREDUCE_USE_SYMM_MEM
+                and not envs.VLLM_BATCH_INVARIANT
+                and (
+                    envs.is_set("VLLM_ALLREDUCE_USE_SYMM_MEM")
+                    or symm_mem_all_reduce_supported(self.world_size)
+                )
             )
             # FlashInfer all-reduce does not provide a fixed reduction order.
             use_flashinfer_allreduce = (

@@ -2748,6 +2748,10 @@ def initialize_model_parallel(
                     coord_store=coord_store,
                     use_all2all=use_all2all,
                 )
+        elif not use_all2all and group_ranks == _TP.group_ranks:
+            # Same ranks as TP without an all2all manager: reuse TP's process
+            # groups and PyNcclCommunicator instead of creating a duplicate.
+            _EP = _TP
         else:
             _EP = init_model_parallel_group(
                 group_ranks,
@@ -2778,10 +2782,15 @@ def initialize_model_parallel(
                         coord_store=coord_store,
                     )
             else:
+                # Only the pynccl EPLB backend uses device_communicator.pynccl_comm;
+                # nixl/symm_mem/torch_gloo/torch_nccl/torch_xccl use cpu_group or
+                # device_group directly and do not need a redundant PyNCCL init.
+                eplb_comm_backend = config.parallel_config.eplb_config.communicator
                 _EPLB = init_model_parallel_group(
                     group_ranks,
                     get_world_group().local_rank,
                     backend,
+                    use_device_communicator=eplb_comm_backend in (None, "pynccl"),
                     group_name="eplb",
                 )
     # If no EP group needed, _EP remains None
@@ -2979,12 +2988,13 @@ def is_uniform_contiguous_node_layout(
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     global _TP, _ETP, _TPC
+    tp_group = _TP
 
     if _TPC:
         _TPC.destroy()
     _TPC = None
 
-    if _ETP and _ETP is not _TP:
+    if _ETP and _ETP is not tp_group:
         _ETP.destroy()
     _ETP = None
 
@@ -3019,7 +3029,7 @@ def destroy_model_parallel():
     _DP = None
 
     global _EP
-    if _EP:
+    if _EP and _EP is not tp_group:
         _EP.destroy()
     _EP = None
 

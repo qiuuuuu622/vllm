@@ -125,6 +125,7 @@ from vllm.preload.protocol import (
     WeightCacheKey,
     WeightCacheState,
     WeightCacheUnavailableError,
+    check_eplb_weight_cache_support,
     check_ipc_quant_support,
     ensure_private_socket_dir,
     get_current_device_uuid,
@@ -175,9 +176,8 @@ class WeightCacheDaemon:
 
         self.backend_name = weight_cache_backend
         self.backend = IPC_BACKENDS[weight_cache_backend]()
+        check_eplb_weight_cache_support(vllm_config)
         parallel_config = vllm_config.parallel_config
-        if parallel_config.enable_eplb:
-            raise ValueError("The weight cache daemon does not support EPLB.")
         self.seed_config = seed_config or SeedConfig()
         warmup_cache_stores = tuple(warmup_cache_stores)
         self.warmup_caches: list[WarmupCache] = [
@@ -194,7 +194,7 @@ class WeightCacheDaemon:
         self.world_size = parallel_config.data_parallel_size * ranks_per_dp
         dp_rank, rank_in_dp = divmod(global_rank, ranks_per_dp)
         # Per-rank caches and expert placement follow the engine worker's rank.
-        parallel_updates: dict[str, int] = {"rank": rank_in_dp}
+        parallel_updates: dict[str, object] = {"rank": rank_in_dp}
         if parallel_config.data_parallel_size > 1:
             # The engine sets these on each DP rank's workers; the MoE/EP
             # layers read them to place their expert shards.
@@ -202,6 +202,12 @@ class WeightCacheDaemon:
             parallel_updates.update(
                 data_parallel_rank=dp_rank,
                 data_parallel_rank_local=dp_rank - start_dp_rank,
+            )
+        if parallel_config.enable_eplb and parallel_config.eplb_config.rebalance:
+            # The daemon serves immutable initial-placement weights; never spawn
+            # an EPLB rebalance group or mutate expert tensors during warmup.
+            parallel_updates["eplb_config"] = replace(
+                parallel_config.eplb_config, rebalance=False
             )
         parallel_config = replace(parallel_config, **parallel_updates)
         vllm_config = copy.copy(vllm_config)

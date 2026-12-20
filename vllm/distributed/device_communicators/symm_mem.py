@@ -52,7 +52,7 @@ class SymmMemCommunicator:
     ):
         self.disabled = True
 
-        if not symm_mem_available:
+        if not symm_mem_available or envs.VLLM_BATCH_INVARIANT:
             return
 
         if not current_platform.is_cuda():
@@ -132,8 +132,6 @@ class SymmMemCommunicator:
             return
         self.force_multimem = force_multimem
         self.disabled = False
-        if envs.VLLM_BATCH_INVARIANT:
-            self.disabled = True
 
     def should_use_symm_mem(self, inp: torch.Tensor):
         if self.disabled:
