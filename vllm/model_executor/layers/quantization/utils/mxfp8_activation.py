@@ -320,7 +320,11 @@ def quantize_mxfp8_rows_swizzled(
     return codes_full, scales_u8
 
 
-def quantize_mxfp8_rows_swizzled_activation(x: torch.Tensor):
+def quantize_mxfp8_rows_swizzled_activation(
+    x: torch.Tensor,
+    *,
+    min_pad_tokens: int | None = None,
+):
     """Quantize `[m, k]` BF16 -> `QuantizedActivation` (`kMxfp8Dynamic`) with
     1D `F8_128x4` swizzled UE8M0 scales and OPT16 M16 zero-pad."""
     from vllm.model_executor.layers.fusion.quant_activation import (
@@ -331,7 +335,7 @@ def quantize_mxfp8_rows_swizzled_activation(x: torch.Tensor):
     )
 
     m, k = int(x.shape[0]), int(x.shape[1])
-    m_pad = _resolve_m16_pad(m)
+    m_pad = _resolve_m16_pad(m, min_pad_tokens=min_pad_tokens)
     codes_full, scales_u8 = quantize_mxfp8_rows_swizzled(x, m_pad=m_pad)
     if m_pad > m:
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
@@ -621,19 +625,27 @@ def silu_and_mul_mxfp8_swizzled(
     )
 
 
-def _resolve_m16_pad(num_tokens: int) -> int:
-    min_pad_tokens = 1024 if envs.VLLM_PREFILL_POST_GEMM_QUANT else 4096
+def _resolve_m16_pad(
+    num_tokens: int,
+    *,
+    min_pad_tokens: int | None = None,
+) -> int:
+    pad_floor = (
+        int(min_pad_tokens)
+        if min_pad_tokens is not None
+        else (1024 if envs.VLLM_PREFILL_POST_GEMM_QUANT else 4096)
+    )
     if (
-        num_tokens >= min_pad_tokens
+        num_tokens >= pad_floor
         and (num_tokens % 16) != 0
         and not torch.compiler.is_compiling()
-        and not torch.cuda.is_current_stream_capturing()
     ):
+        from vllm.forward_context import in_cudagraph_capture_or_warmup
         from vllm.model_executor.kernels.linear.mxfp8.b12x import (
             _m16_zeropad_enabled,
         )
 
-        if _m16_zeropad_enabled():
+        if not in_cudagraph_capture_or_warmup() and _m16_zeropad_enabled():
             return (num_tokens + 15) & ~15
     return num_tokens
 
@@ -1025,6 +1037,8 @@ def _gate_sigmoid_mul_mxfp8_swizzled_kernel(
 def gate_sigmoid_mul_mxfp8_swizzled(
     attn_out: torch.Tensor,
     gate: torch.Tensor,
+    *,
+    min_pad_tokens: int | None = None,
 ):
     """Fused `attn_out * sigmoid(gate)` + `b12x` MXFP8 quantization with 1D
     `F8_128x4` swizzled UE8M0 scales and OPT16 M16 zero-pad."""
@@ -1043,7 +1057,7 @@ def gate_sigmoid_mul_mxfp8_swizzled(
     assert k > 0 and (k % 128) == 0
     k_tiles = k // 128
     m_tiles = (num_tokens + 127) // 128 if num_tokens > 0 else 0
-    m_pad = _resolve_m16_pad(num_tokens)
+    m_pad = _resolve_m16_pad(num_tokens, min_pad_tokens=min_pad_tokens)
     codes_full = torch.empty(
         (m_pad, k), dtype=MXFP8_VALUE_DTYPE, device=attn_out.device
     )
@@ -1211,6 +1225,7 @@ def rms_norm_gated_mxfp8_swizzled(
     *,
     activation: str = "sigmoid",
     num_valid_tokens: int | None = None,
+    min_pad_tokens: int | None = None,
 ):
     """Fused per-head (`D=128`) `FusedRMSNormGated` + `b12x` MXFP8 quantization
     with 1D `F8_128x4` swizzled UE8M0 scales and OPT16 M16 zero-pad.
@@ -1241,7 +1256,7 @@ def rms_norm_gated_mxfp8_swizzled(
     k = num_heads * head_dim
     k_tiles = num_heads
     m_tiles = (num_tokens + 127) // 128 if num_tokens > 0 else 0
-    m_pad = _resolve_m16_pad(num_tokens)
+    m_pad = _resolve_m16_pad(num_tokens, min_pad_tokens=min_pad_tokens)
     codes_full = torch.empty((m_pad, k), dtype=MXFP8_VALUE_DTYPE, device=x.device)
     scales_u8 = torch.empty(
         (m_tiles * k_tiles * 512,), dtype=torch.uint8, device=x.device

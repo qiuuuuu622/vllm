@@ -460,6 +460,11 @@ def _load_ring_hop_with_ws(monkeypatch: pytest.MonkeyPatch):
         return True
 
     b12x_mod.run_b12x_mxfp8_prequantized_out = _run_prequant_out  # type: ignore[attr-defined]
+    b12x_mod.apply_cublas_mxfp8_packed_linear_out = lambda *a, **kw: False  # type: ignore[attr-defined]
+    b12x_mod._attach_m16_padded_out = lambda out_v, out_p: setattr(  # type: ignore[attr-defined]
+        out_v, "_m16_padded_out", out_p
+    )
+    b12x_mod._CUBLAS_MXFP8_MIN_M = 1024  # type: ignore[attr-defined]
     qa_mod = types.ModuleType("vllm.model_executor.layers.fusion.quant_activation")
     qa_mod.QuantizedActivation = _FakeQA  # type: ignore[attr-defined]
     lin_mod = types.ModuleType("vllm.model_executor.layers.linear")
