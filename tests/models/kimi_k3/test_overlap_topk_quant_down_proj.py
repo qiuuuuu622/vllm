@@ -38,7 +38,6 @@ from vllm.envs_compile_factors import COMPILE_FACTORS, NOT_COMPILE_FACTORS
 from vllm.forward_context import (
     ForwardContext,
     cudagraph_capture_warmup,
-    set_forward_context,
 )
 from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -560,9 +559,12 @@ def _build_kimi_moe_harness(
 
 @contextmanager
 def _patch_fake_cuda_runtime(
-    monkeypatch: pytest.MonkeyPatch, stream_ref: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    stream_ref: list[str],
+    *,
+    is_padding: torch.Tensor | None = None,
 ):
-    """Patch `torch.cuda.stream` and CPU MXFP8 row quantizer for fake-CUDA tests."""
+    """Patch `torch.cuda.stream`, `ForwardContext`, and CPU MXFP8 quantizer."""
 
     @contextmanager
     def _fake_stream_ctx(s: Any):
@@ -588,6 +590,13 @@ def _patch_fake_cuda_runtime(
             None if scales is None else scales.as_subclass(torch.Tensor),
         )
 
+    fc = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        is_padding=is_padding,
+    )
+    monkeypatch.setattr(forward_context, "_forward_context", fc)
     monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
     monkeypatch.setattr(fi_rdma, "quantize_mxfp8_rows", _cpu_quantize_rows)
     monkeypatch.setattr(
@@ -903,27 +912,13 @@ def test_router_parameters_and_padding_mask_bit_exact(
         [False, False, False, False, False, True, True, True], dtype=torch.bool
     )
 
-    with ExitStack() as stack:
-        stack.enter_context(_patch_fake_cuda_runtime(monkeypatch, stream_ref))
+    with _patch_fake_cuda_runtime(
+        monkeypatch, stream_ref, is_padding=pad_mask if with_padding_mask else None
+    ):
         if with_padding_mask:
             monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
-            fc = ForwardContext(
-                no_compile_layers={},
-                attn_metadata={},
-                slot_mapping={},
-                is_padding=pad_mask,
-            )
-            stack.enter_context(set_forward_context(None, None))
-            monkeypatch.setattr(
-                "vllm.model_executor.layers.fused_moe.router.base_router."
-                "get_forward_context",
-                lambda: fc,
-            )
-            monkeypatch.setattr(
-                "vllm.model_executor.layers.fused_moe.router.base_router."
-                "is_forward_context_available",
-                lambda: True,
-            )
+        else:
+            monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "0")
 
         monkeypatch.setenv("VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ", "0")
         out_off = moe_off(x)
