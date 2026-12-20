@@ -174,7 +174,9 @@ def test_code_identity_covers_weight_code_only(tmp_path):
 
 
 def test_env_identity_keeps_weight_switches(monkeypatch):
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", raising=False)
     monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", "1")
+    monkeypatch.setenv("VLLM_K3_SHARDED_MARKOV", "0")
     monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_DIR", "/snapshots")
     monkeypatch.setenv("VLLM_TEST_RAW_SWITCH", "1")
     monkeypatch.setenv("TRITON_CACHE_DIR", "/root/.cache/triton")
@@ -182,16 +184,28 @@ def test_env_identity_keeps_weight_switches(monkeypatch):
     names = frozenset(
         {
             "VLLM_DSV41_MXFP8_KV",
+            "VLLM_K3_SHARDED_MARKOV",
             "VLLM_WEIGHT_SNAPSHOT_DIR",
             "VLLM_TEST_RAW_SWITCH",
             "TRITON_CACHE_DIR",
             "FOO_FLAG",
         }
     )
+    # Strict allowlist keeps only documented weight-shaping switches by default.
     assert env_identity(names) == {
         "VLLM_DSV41_MXFP8_KV": True,
-        "VLLM_TEST_RAW_SWITCH": "1",
+        "VLLM_K3_SHARDED_MARKOV": "0",
+    }
+
+    # Explicit opt-in via VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS hashes extra keys.
+    monkeypatch.setenv(
+        "VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", "VLLM_TEST_RAW_SWITCH, FOO_FLAG"
+    )
+    assert env_identity(names) == {
         "FOO_FLAG": "x",
+        "VLLM_DSV41_MXFP8_KV": True,
+        "VLLM_K3_SHARDED_MARKOV": "0",
+        "VLLM_TEST_RAW_SWITCH": "1",
     }
 
 
@@ -199,11 +213,13 @@ def test_env_identity_excludes_orthogonal_transport_and_probe_envs(monkeypatch):
     """Toggling orthogonal runtime transport/NIC/platform-probe env vars
     (e.g. UCX_NET_DEVICES, VLLM_CONFIDENTIAL_COMPUTE) must preserve the exact
     weight snapshot key, while weight-shaping switches still invalidate it."""
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", raising=False)
     orthogonal = {
         "UCX_NET_DEVICES": ("mlx5_0:1", "all"),
         "UCX_MEMTYPE_CACHE": ("n", "y"),
         "NCCL_IB_HCA": ("mlx5_0", "mlx5_0,mlx5_1"),
         "NCCL_NO_CACHE": ("1", "0"),
+        "VLLM_USE_NCCL_SYMM_MEM": ("0", "1"),
         "VLLM_CONFIDENTIAL_COMPUTE": ("0", "1"),
         "VLLM_NIXL_SIDE_CHANNEL_HOST": ("10.0.0.1", "10.0.0.2"),
         "GLOO_SOCKET_IFNAME": ("eth0", "ib0"),
@@ -216,7 +232,7 @@ def test_env_identity_excludes_orthogonal_transport_and_probe_envs(monkeypatch):
     weight_switches = (
         "VLLM_DSV41_MXFP8_KV",
         "VLLM_HUMMING_MOE_PAD_N",
-        "VLLM_USE_NCCL_SYMM_MEM",
+        "VLLM_HUMMING_FUSED_W13_SILU_MXFP8",
         "VLLM_BATCH_INVARIANT",
     )
     names = frozenset({*orthogonal, *weight_switches})
@@ -225,7 +241,7 @@ def test_env_identity_excludes_orthogonal_transport_and_probe_envs(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", "1")
     monkeypatch.setenv("VLLM_HUMMING_MOE_PAD_N", "64")
-    monkeypatch.setenv("VLLM_USE_NCCL_SYMM_MEM", "0")
+    monkeypatch.setenv("VLLM_HUMMING_FUSED_W13_SILU_MXFP8", "0")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
 
     baseline_env = env_identity(names)
@@ -1204,6 +1220,170 @@ def test_weight_snapshot_key_excludes_runtime_schedule_flags(tmp_path, monkeypat
     monkeypatch.setenv("VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS", "1")
     snap_free = wsk.snapshot_identity(cfg, model, str(tmp_path), "target", "", 8)
     assert identity_key(snap_free) != identity_key(snap_2)
+
+
+def test_weight_snapshot_strict_allowlist_and_legacy_manifest_matching(
+    tmp_path, monkeypatch
+):
+    """Strict allowlist architecture:
+    1. Toggling any runtime/comm/DMA/IPC/overlap/unknown flag preserves the exact
+       snapshot key (both with explicit scanned names and IGNORE_CODE_HASH=1).
+    2. Legacy pre-allowlist manifests carrying old non-allowlisted runtime env
+       keys match cleanly via `orthogonal_env_normalized_identity` and
+       `find_compatible_snapshot`.
+    3. Toggling any genuine weight-shaping flag invalidates the snapshot key and
+       refuses to match mismatched manifests.
+    4. `VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS` provides an explicit opt-in escape
+       hatch for experimental weight-shaping flags.
+    """
+    from vllm.model_executor.model_loader import (
+        weight_snapshot as ws,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot_key as wsk,
+    )
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "model-00001-of-00001.safetensors").write_bytes(b"weights")
+    (ckpt / "config.json").write_text("{}")
+
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", raising=False)
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH", "1")
+
+    runtime_toggles = {
+        "VLLM_AG_PCIE_DMA_CODEC": ("bf16", "fp8"),
+        "VLLM_AG_RS_PCIE_DMA_MIN_KB": ("0", "256"),
+        "VLLM_KIMI_K3_DEFER_LAST_COMBINE": ("3", "2"),
+        "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE": ("0", "1"),
+        "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_MEMSET_OVERLAP": ("0", "1"),
+        "VLLM_PCIE_IPC_EAGER_MAX_ROWS": ("0", "64"),
+        "VLLM_HUMMING_FUSED_W13_AUTO_GATE": ("0", "1"),
+        "VLLM_SOME_FUTURE_SCHEDULER_FLAG": ("0", "1"),
+    }
+    weight_shaping_toggles = {
+        "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT": ("0", "1"),
+        "VLLM_HUMMING_FUSED_W13_SILU_MXFP8": ("0", "1"),
+        "VLLM_HUMMING_INDEXED_FUSED_W13_SILU_MXFP8": ("0", "1"),
+        "VLLM_HUMMING_W2_EXACT_PAD_K": ("0", "1"),
+        "VLLM_KIMI_K3_DSPARK_TP_MXFP8": ("0", "1"),
+        "VLLM_KIMI_K3_MLA_BMM_MXFP8": ("0", "1"),
+        "VLLM_SM120_BF16_LMHEAD": ("0", "1"),
+        "VLLM_SM120_BF16_LMHEAD_REPLACE_WEIGHT": ("0", "1"),
+        "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS": ("0", "1"),
+        "VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED": ("0", "1"),
+        "VLLM_DSV41_ENGRAM_SHARD_WKV": ("0", "1"),
+        "VLLM_DSPARK_MARKOV_W2_QUANT": ("bf16", "fp8"),
+        "VLLM_DSPARK_VOCAB_SHARDED_VERIFY": ("0", "1"),
+        "VLLM_REPLICATE_EMBED": ("0", "1"),
+    }
+
+    for var, (v0, _) in runtime_toggles.items():
+        monkeypatch.setenv(var, v0)
+    for var, (v0, _) in weight_shaping_toggles.items():
+        monkeypatch.setenv(var, v0)
+
+    cfg, model = _serving(PRODUCTION_MODEL)
+    base_id = wsk.snapshot_identity(cfg, model, str(ckpt), "target", "", 8)
+    base_key = identity_key(base_id)
+
+    # 1. None of the runtime/comm/DMA/IPC/overlap/unknown flags appear in env.
+    assert set(base_id["env"]) == set(wsk.WEIGHT_SHAPING_ENV_ALLOWLIST)
+    assert runtime_toggles.keys().isdisjoint(base_id["env"])
+    for var in runtime_toggles:
+        assert wsk._is_orthogonal_runtime_env(var) is True
+    for var in weight_shaping_toggles:
+        assert wsk._is_orthogonal_runtime_env(var) is False
+
+    # Toggling all runtime/DMA/IPC/overlap/future flags keeps the key identical.
+    for var, (_, v1) in runtime_toggles.items():
+        monkeypatch.setenv(var, v1)
+    toggled_id = wsk.snapshot_identity(cfg, model, str(ckpt), "target", "", 8)
+    assert toggled_id == base_id
+    assert identity_key(toggled_id) == base_key
+
+    # Also holds for code-scanned `env_identity(names)`.
+    scanned = frozenset({*runtime_toggles, *weight_shaping_toggles})
+    env_v1 = wsk.env_identity(scanned)
+    assert set(env_v1) == set(weight_shaping_toggles)
+    for var, (v0, _) in runtime_toggles.items():
+        monkeypatch.setenv(var, v0)
+    assert wsk.env_identity(scanned) == env_v1
+
+    # 2. Realistic legacy pre-allowlist manifest (with runtime keys present and
+    # VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED omitted under the old prefix filter)
+    # matches cleanly via `find_compatible_snapshot`.
+    legacy_env = {
+        **base_id["env"],
+        "VLLM_AG_PCIE_DMA_CODEC": "bf16",
+        "VLLM_AG_RS_PCIE_DMA_MIN_KB": 0,
+        "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_MEMSET_OVERLAP": False,
+        "VLLM_KIMI_K3_DEFER_LAST_COMBINE": 3,
+        "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE": True,
+        "VLLM_PCIE_IPC_EAGER_MAX_ROWS": 32,
+        "VLLM_SOME_FUTURE_SCHEDULER_FLAG": "1",
+    }
+    legacy_env.pop("VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED", None)
+    legacy_identity = {**base_id, "env": legacy_env}
+    assert wsk.orthogonal_env_normalized_identity(
+        legacy_identity
+    ) == wsk.orthogonal_env_normalized_identity(toggled_id)
+
+    snap_root = tmp_path / "snapshots"
+    layout = "deadbeef01234567"
+    legacy_key = identity_key(legacy_identity)
+    assert legacy_key != base_key
+    legacy_path = snap_root / "target" / f"{legacy_key}-{layout}-rank0.json"
+    saved = save_snapshot(
+        legacy_path,
+        _state(w=torch.arange(16, dtype=torch.float32)),
+        {},
+        legacy_identity,
+        OneRank(),
+    )
+    assert saved is not None
+
+    found = ws.find_compatible_snapshot(
+        snap_root / "target", toggled_id, rank=0, layout=layout
+    )
+    assert found is not None
+    assert found[0] == legacy_path
+
+    # 3. Toggling every genuine weight-shaping flag invalidates the key AND
+    # refuses to match the legacy manifest.
+    for var, (v0, v1) in weight_shaping_toggles.items():
+        monkeypatch.setenv(var, v1)
+        changed_id = wsk.snapshot_identity(cfg, model, str(ckpt), "target", "", 8)
+        assert identity_key(changed_id) != base_key, f"{var} must change key"
+        assert (
+            ws.find_compatible_snapshot(
+                snap_root / "target", changed_id, rank=0, layout=layout
+            )
+            is None
+        ), f"{var} must not match legacy manifest"
+        monkeypatch.setenv(var, v0)
+
+    # 4. Escape hatch: `VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS` opts in a brand-new
+    # experimental flag without code changes.
+    monkeypatch.setenv(
+        "VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", "VLLM_EXPERIMENTAL_WEIGHT_PACK"
+    )
+    monkeypatch.setenv("VLLM_EXPERIMENTAL_WEIGHT_PACK", "0")
+    extra_0 = wsk.snapshot_identity(cfg, model, str(ckpt), "target", "", 8)
+    assert extra_0["env"]["VLLM_EXPERIMENTAL_WEIGHT_PACK"] == "0"
+    assert wsk._is_orthogonal_runtime_env("VLLM_EXPERIMENTAL_WEIGHT_PACK") is False
+    # Opting into an extra weight key must not silently reuse legacy manifests
+    # that did not record it.
+    assert (
+        ws.find_compatible_snapshot(
+            snap_root / "target", extra_0, rank=0, layout=layout
+        )
+        is None
+    )
+    monkeypatch.setenv("VLLM_EXPERIMENTAL_WEIGHT_PACK", "1")
+    extra_1 = wsk.snapshot_identity(cfg, model, str(ckpt), "target", "", 8)
+    assert extra_1["env"]["VLLM_EXPERIMENTAL_WEIGHT_PACK"] == "1"
+    assert identity_key(extra_1) != identity_key(extra_0)
 
 
 def test_config_identity_ignore_limits(monkeypatch):

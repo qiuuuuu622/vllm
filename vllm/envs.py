@@ -212,6 +212,7 @@ if TYPE_CHECKING:
     VLLM_WEIGHT_SNAPSHOT_READ_CHUNK_MB: int = 32
     VLLM_WEIGHT_SNAPSHOT_PINNED_SLOTS: int = 12
     VLLM_WEIGHT_SNAPSHOT_READ_THREADS: int = 8
+    VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS: list[str] = []
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
     VLLM_MLA_DISABLE: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
@@ -2239,6 +2240,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_WEIGHT_SNAPSHOT_READ_THREADS": lambda: int(
         os.getenv("VLLM_WEIGHT_SNAPSHOT_READ_THREADS", "8")
     ),
+    # Comma-separated list of additional env var names to include in the
+    # weight snapshot identity allowlist (escape hatch for experimental
+    # weight-shaping flags without editing weight_snapshot_key.py).
+    "VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS": lambda: [
+        key.strip()
+        for key in os.getenv("VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", "").split(",")
+        if key.strip()
+    ],
     # Controls the maximum number of requests to handle in a
     # single asyncio task when processing per-token outputs in the
     # V1 AsyncLLM interface. It is applicable when handling a high

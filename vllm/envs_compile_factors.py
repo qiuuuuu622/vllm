@@ -801,6 +801,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_WEIGHT_SNAPSHOT_READ_THREADS": "Host reader thread count for weight "
     "snapshot GPU restore I/O; does not alter compiled graphs, kernels, or "
     "processed weights.",
+    "VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS": "Opt-in comma-separated list of "
+    "additional env var names to include in the weight snapshot identity "
+    "allowlist; does not alter compiled graphs, kernels, or processed weights.",
     "VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP": "Opt-in startup switch to skip "
     "TritonLaunchRecorder specialization pre-compilation during warmup; does "
     "not alter compiled graphs, kernels, or processed weights.",
