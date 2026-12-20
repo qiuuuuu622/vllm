@@ -566,13 +566,12 @@ def test_warmup_kernels_records_encoder_only_serving_warmup_before_compile(
     ]
 
 
-def test_warmup_kernels_skips_triton_specialization_when_env_set(
-    monkeypatch, caplog_vllm
-):
+def test_warmup_kernels_skips_triton_specialization_when_env_set(monkeypatch):
     """VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP=1 disables TritonLaunchRecorder
     recording and skips cross-rank specialization all_gather/compile."""
     recorded_enabled: list[bool] = []
     compile_args: list[object] = []
+    logged_info: list[str] = []
 
     class FakeRecorder:
         def __init__(self, enabled: bool = True) -> None:
@@ -592,6 +591,13 @@ def test_warmup_kernels_skips_triton_specialization_when_env_set(
     monkeypatch.setenv("VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP", "1")
     monkeypatch.setattr(warmup, "HAS_TRITON", True)
     monkeypatch.setattr(warmup, "TritonLaunchRecorder", FakeRecorder)
+    monkeypatch.setattr(
+        warmup.logger,
+        "info",
+        lambda msg, *args, **kwargs: logged_info.append(
+            msg % args if args else str(msg)
+        ),
+    )
     monkeypatch.setattr(
         warmup,
         "_tp_all_gather",
@@ -620,7 +626,9 @@ def test_warmup_kernels_skips_triton_specialization_when_env_set(
     warmup.warmup_kernels(runner, MagicMock(), MagicMock())
     assert recorded_enabled == [False]
     assert compile_args == [None]
-    assert "VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP=1" in caplog_vllm.text
+    assert any(
+        "VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP=1" in line for line in logged_info
+    )
 
 
 def _attach_mm_warmup(

@@ -378,6 +378,15 @@ class WeightCacheDaemon:
                 payload=payload,
                 transport=self.d2d,
             )
+        # Separately spawned K3.1 draft daemons never construct the target
+        # model that normally registers the TP-sharded DSpark projection.
+        if self.is_draft:
+            with contextlib.suppress(ImportError):
+                from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.model import (  # noqa: E501
+                    register as register_k3_drafter,
+                )
+
+                register_k3_drafter()
         loader = get_model_loader(load_config)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:

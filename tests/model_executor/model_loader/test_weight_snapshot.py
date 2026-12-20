@@ -845,6 +845,7 @@ def test_evict_checkpoint_uses_safetensors_index_without_safe_open(
 
 def test_load_blobs_concurrent_cpu_and_non_contiguous(tmp_path, monkeypatch):
     import hashlib
+    from pathlib import Path
 
     from vllm.model_executor.model_loader import weight_snapshot_store as store
 
@@ -1065,7 +1066,9 @@ def test_snapshot_identity_ignore_code_hash_skips_walk_and_keeps_weight_envs(
     assert base["tp_world_size"] == 8
     assert base["checkpoint"]
     assert base["platform"]
-    assert base["config"] == config_identity(cfg, model, "target", "")
+    assert base["config"] == json.loads(
+        json.dumps(config_identity(cfg, model, "target", ""), sort_keys=True)
+    )
 
     # Snapshot tuning knobs and warmup skip are orthogonal and must not bust keys.
     for var, val in (
@@ -1190,6 +1193,7 @@ def test_read_manifest_scandir_validates_missing_truncated_and_fallback(
 
 def test_load_blobs_shared_fd_reuse_no_leak_and_tunables(tmp_path, monkeypatch):
     import hashlib
+    from pathlib import Path
 
     from vllm.model_executor.model_loader import weight_snapshot_store as store
 
