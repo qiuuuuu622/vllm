@@ -3,6 +3,7 @@
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -62,10 +63,42 @@ def _pad_n(
     return padded_weight, padded_scale
 
 
+def _resolve_sm120_mxfp8_mm_backend(c: Mxfp8LinearLayerConfig) -> str:
+    """Select FlashInfer mm_mxfp8 backend once at kernel init (compile/CG-safe)."""
+    if not envs.VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID:
+        return "cutlass"
+    if envs.VLLM_BATCH_INVARIANT:
+        return "cutlass"
+    if not (
+        current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+    ):
+        return "cutlass"
+    _, K = c.weight_shape
+    if K % 128 != 0:
+        return "cutlass"
+    if not vllm_flashinfer.has_flashinfer_b12x_mxfp8_hybrid():
+        logger.warning_once(
+            "VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID=1 was requested, but the "
+            "installed FlashInfer lacks mm_mxfp8 backend='b12x_cutlass'; "
+            "falling back to backend='cutlass'."
+        )
+        return "cutlass"
+    logger.info_once(
+        "SM120 MXFP8 linear: using FlashInfer hybrid backend='b12x_cutlass' "
+        "(VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID=1)."
+    )
+    return "b12x_cutlass"
+
+
 class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
-    """MXFP8 W8A8 GEMM via FlashInfer CUTLASS (SM100+)."""
+    """MXFP8 W8A8 GEMM via FlashInfer CUTLASS (SM100+), with opt-in SM12x
+    b12x + CUTLASS hybrid dispatch (`VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID`)."""
 
     supports_pre_processed_weights = True
+
+    def __init__(self, c: Mxfp8LinearLayerConfig) -> None:
+        super().__init__(c)
+        self._mm_backend = _resolve_sm120_mxfp8_mm_backend(c)
 
     @classmethod
     def is_supported(
@@ -139,7 +172,7 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
             input_scale,
             weight_scale,
             out_dtype=out_dtype,
-            backend="cutlass",
+            backend=self._mm_backend,
         )
         if padded_n != N:
             output = output[:, :N].contiguous()

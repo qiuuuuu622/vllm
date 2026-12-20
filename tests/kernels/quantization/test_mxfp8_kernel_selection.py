@@ -445,3 +445,145 @@ def test_mxfp8_weight_only_rejects_forced_w8a8_backend(backend, kernel_cls):
         pytest.raises(ValueError, match="quantization scheme"),
     ):
         init_mxfp8_linear_kernel(weight_shape=(128, 128), activation_quant_key=None)
+
+
+def test_sm120_mxfp8_b12x_hybrid_opt_in_and_guards(monkeypatch):
+    """VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID defaults OFF and only activates
+    on SM12x with K % 128 == 0, non-batch-invariant, and FlashInfer support."""
+    # Default OFF -> stays on "cutlass" even on SM120.
+    monkeypatch.delenv("VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID", raising=False)
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    with (
+        _patch_cuda_platform(120),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.flashinfer.current_platform."
+            "is_cuda",
+            return_value=True,
+        ),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.flashinfer.vllm_flashinfer."
+            "has_flashinfer_b12x_mxfp8_hybrid",
+            return_value=True,
+        ),
+    ):
+        k_off = FlashInferCutlassMxfp8LinearKernel(
+            Mxfp8LinearLayerConfig(weight_shape=(12288, 7168))
+        )
+        assert k_off._mm_backend == "cutlass"
+
+    # Opt-in ON on SM120 with K % 128 == 0 -> selects "b12x_cutlass".
+    monkeypatch.setenv("VLLM_SM120_MXFP8_FLASHINFER_B12X_HYBRID", "1")
+    with (
+        _patch_cuda_platform(120),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.flashinfer.current_platform."
+            "is_cuda",
+            return_value=True,
+        ),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.flashinfer.vllm_flashinfer."
+            "has_flashinfer_b12x_mxfp8_hybrid",
+            return_value=True,
+        ),
+    ):
+        k_on = FlashInferCutlassMxfp8LinearKernel(
+            Mxfp8LinearLayerConfig(weight_shape=(12288, 7168))
+        )
+        assert k_on._mm_backend == "b12x_cutlass"
+        # K % 128 != 0 falls back to "cutlass".
+        k_unaligned = FlashInferCutlassMxfp8LinearKernel(
+            Mxfp8LinearLayerConfig(weight_shape=(256, 160))
+        )
+        assert k_unaligned._mm_backend == "cutlass"
+
+    # SM100 stays on "cutlass" even with env var enabled.
+    with (
+        _patch_cuda_platform(100),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.flashinfer.current_platform."
+            "is_cuda",
+            return_value=True,
+        ),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.flashinfer.vllm_flashinfer."
+            "has_flashinfer_b12x_mxfp8_hybrid",
+            return_value=True,
+        ),
+    ):
+        k_sm100 = FlashInferCutlassMxfp8LinearKernel(
+            Mxfp8LinearLayerConfig(weight_shape=(12288, 7168))
+        )
+        assert k_sm100._mm_backend == "cutlass"
+
+    # Older FlashInfer lacking b12x_cutlass falls back safely to "cutlass".
+    with (
+        _patch_cuda_platform(120),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.flashinfer.current_platform."
+            "is_cuda",
+            return_value=True,
+        ),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.flashinfer.vllm_flashinfer."
+            "has_flashinfer_b12x_mxfp8_hybrid",
+            return_value=False,
+        ),
+    ):
+        k_fallback = FlashInferCutlassMxfp8LinearKernel(
+            Mxfp8LinearLayerConfig(weight_shape=(12288, 7168))
+        )
+        assert k_fallback._mm_backend == "cutlass"
+
+    # Batch-invariant mode stays on "cutlass".
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    with (
+        _patch_cuda_platform(120),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.flashinfer.current_platform."
+            "is_cuda",
+            return_value=True,
+        ),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.flashinfer.vllm_flashinfer."
+            "has_flashinfer_b12x_mxfp8_hybrid",
+            return_value=True,
+        ),
+    ):
+        k_bi = FlashInferCutlassMxfp8LinearKernel(
+            Mxfp8LinearLayerConfig(weight_shape=(12288, 7168))
+        )
+        assert k_bi._mm_backend == "cutlass"
+
+    # apply_weights forwards backend="b12x_cutlass" to vllm_flashinfer.mm_mxfp8.
+    seen_backends: list[str] = []
+
+    def _fake_mm_mxfp8(a, b, a_sf, b_sf, *, out_dtype, backend):
+        seen_backends.append(backend)
+        return torch.zeros((a.shape[0], b.shape[1]), dtype=out_dtype)
+
+    layer = torch.nn.Module()
+    layer.params_dtype = torch.bfloat16
+    layer.output_size_per_partition = 128
+    layer.weight = torch.nn.Parameter(
+        torch.zeros((128, 256), dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    layer.weight_scale = torch.nn.Parameter(
+        torch.zeros((128 * 8,), dtype=torch.uint8), requires_grad=False
+    )
+    x = torch.zeros((16, 256), dtype=torch.bfloat16)
+    with (
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.flashinfer.mxfp8_e4m3_quantize",
+            return_value=(
+                torch.zeros((16, 256), dtype=torch.float8_e4m3fn),
+                torch.zeros((128 * 8,), dtype=torch.uint8),
+            ),
+        ),
+        patch(
+            "vllm.model_executor.kernels.linear.mxfp8.flashinfer.vllm_flashinfer.mm_mxfp8",
+            side_effect=_fake_mm_mxfp8,
+        ),
+    ):
+        out = k_on.apply_weights(layer, x)
+    assert out.shape == (16, 128)
+    assert seen_backends == ["b12x_cutlass"]

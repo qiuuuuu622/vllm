@@ -1038,6 +1038,18 @@ def has_flashinfer_b12x_gemm() -> bool:
 
 
 @functools.cache
+def has_flashinfer_b12x_mxfp8_hybrid() -> bool:
+    """Return True if FlashInfer supports mm_mxfp8(backend='b12x_cutlass')."""
+    if not has_flashinfer_b12x_gemm():
+        return False
+    gemm_base = _get_submodule("flashinfer.gemm.gemm_base")
+    if gemm_base is None:
+        return False
+    backends = getattr(gemm_base, "MM_MXFP8_BACKENDS", ())
+    return "b12x_cutlass" in backends
+
+
+@functools.cache
 def has_flashinfer_b12x_moe() -> bool:
     """Return `True` if FlashInfer CuteDSL SM12x fused MoE is available."""
     if not has_flashinfer_moe():
@@ -1748,6 +1760,7 @@ __all__ = [
     "has_flashinfer_bf16_fp4",
     "has_flashinfer_b12x_moe",
     "has_flashinfer_b12x_gemm",
+    "has_flashinfer_b12x_mxfp8_hybrid",
     "has_flashinfer_fp8_blockscale_gemm",
     "has_nvidia_artifactory",
     "supports_trtllm_attention",
