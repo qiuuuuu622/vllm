@@ -1029,9 +1029,8 @@ def test_current_stream_zero_arg_and_record_cross_stream_eager_vs_warmup(
     records in eager mode while skipping during warmup/capture (#67 Rule #3)."""
     recorded: list[tuple[int, Any]] = []
 
-    class _MockCudaStream(torch.cuda.Stream):
-        def __new__(cls):
-            return object.__new__(cls)
+    class _MockCudaStream:
+        name = "aux"
 
     class _TrackedCudaTensor(torch.Tensor):
         @property
@@ -1041,6 +1040,7 @@ def test_current_stream_zero_arg_and_record_cross_stream_eager_vs_warmup(
         def record_stream(self, stream: Any) -> None:  # type: ignore[override]
             recorded.append((self.data_ptr(), stream))
 
+    monkeypatch.setattr(torch.cuda, "Stream", _MockCudaStream)
     fake_stream = _MockCudaStream()
     t_plain = torch.zeros((4, 8), dtype=torch.bfloat16).as_subclass(_TrackedCudaTensor)
     qa = QuantizedActivation(
