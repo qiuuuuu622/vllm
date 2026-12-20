@@ -35,6 +35,7 @@ from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.weight_snapshot_key import (
     identity_differences,
     identity_key,
+    orthogonal_env_normalized_identity,
     snapshot_identity,
 )
 from vllm.model_executor.model_loader.weight_snapshot_save import save_snapshot
@@ -119,6 +120,42 @@ def _usable_manifest(path: Path) -> SnapshotManifest | None:
     except Exception as exc:
         logger.warning("Weight snapshot %s is unusable: %s", path, exc)
         return None
+
+
+def find_compatible_snapshot(
+    directory: Path,
+    identity: dict[str, Any],
+    rank: int,
+    *,
+    layout: str | None = None,
+) -> tuple[Path, SnapshotManifest] | None:
+    """Find an exact-key snapshot or (when ignoring code hash) an existing
+    snapshot differing only in orthogonal runtime env keys."""
+    key = identity_key(identity)
+    if layout is not None:
+        exact = directory / f"{key}-{layout}-rank{rank}.json"
+        if (manifest := _usable_manifest(exact)) is not None:
+            return exact, manifest
+    elif directory.is_dir():
+        for exact in sorted(directory.glob(f"{key}-*-rank{rank}.json")):
+            if (manifest := _usable_manifest(exact)) is not None:
+                return exact, manifest
+
+    if not envs.VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH or not directory.is_dir():
+        return None
+
+    target_norm = orthogonal_env_normalized_identity(identity)
+    pattern = f"*-{layout}-rank{rank}.json" if layout is not None else f"*-rank{rank}.json"
+    for candidate in sorted(directory.glob(pattern)):
+        try:
+            head = msgspec.json.decode(candidate.read_bytes(), type=_ManifestHead)
+        except Exception:
+            continue
+        if orthogonal_env_normalized_identity(head.identity) != target_norm:
+            continue
+        if (manifest := _usable_manifest(candidate)) is not None:
+            return candidate, manifest
+    return None
 
 
 def explain_miss(directory: Path, name: str, identity: dict[str, Any]) -> None:
@@ -265,9 +302,21 @@ def load_model_snapshot(
     )
     model = loader.initialize(config, model_config, prefix)
     directory = Path(root) / role
-    name = f"{identity_key(identity)}-{layout_digest(model)}-rank{world.rank}"
+    layout = layout_digest(model)
+    name = f"{identity_key(identity)}-{layout}-rank{world.rank}"
     path = directory / f"{name}.json"
-    manifest = _usable_manifest(path)
+    found = find_compatible_snapshot(directory, identity, world.rank, layout=layout)
+    if found is not None:
+        restore_path, manifest = found
+        if restore_path != path and world.rank == 0:
+            logger.info(
+                "Weight snapshot %s matched existing %s after ignoring "
+                "orthogonal runtime env keys",
+                name,
+                restore_path.stem,
+            )
+    else:
+        restore_path, manifest = path, None
     if all_reduce_int(world.cpu_group, int(manifest is not None)):
         assert manifest is not None
         start = time.perf_counter()
@@ -283,7 +332,7 @@ def load_model_snapshot(
         )
         if not is_draft:
             _prefetch_draft_shards(config, root)
-        _restore(model, path, manifest)
+        _restore(model, restore_path, manifest)
         return model
 
     if world.rank == 0 and manifest is not None:
