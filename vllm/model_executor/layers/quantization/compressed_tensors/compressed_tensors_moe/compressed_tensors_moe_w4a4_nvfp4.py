@@ -43,6 +43,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 from vllm.model_executor.utils import (
+    is_restoring_weight_snapshot,
     move_parameter,
     refill_derived,
     replace_parameter,
@@ -233,8 +234,13 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
         move_parameter(layer, "w2_weight_packed", "w2_weight")
 
         # Use a single gscale for w13.
-        if self.moe.is_act_and_mul and not torch.allclose(
-            layer.w13_weight_global_scale[:, 0], layer.w13_weight_global_scale[:, 1]
+        if (
+            self.moe.is_act_and_mul
+            and not is_restoring_weight_snapshot()
+            and not torch.allclose(
+                layer.w13_weight_global_scale[:, 0],
+                layer.w13_weight_global_scale[:, 1],
+            )
         ):
             logger.warning_once(
                 "w1_weight_global_scale must match w3_weight_global_scale. "

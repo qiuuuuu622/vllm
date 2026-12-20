@@ -10,9 +10,6 @@ GPU copies are adapted from vllm-project/vllm#65981.
 
 import hashlib
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +51,10 @@ from vllm.model_executor.model_loader.weight_utils import (
     filter_safetensors_files_by_weight_name,
     prefetch_checkpoint_files,
 )
+from vllm.model_executor.utils import (
+    is_restoring_weight_snapshot,
+    weight_snapshot_restore_context,
+)
 from vllm.models.deepseek_v41.nvidia.dspark_checkpoint import (
     is_dspark_checkpoint_weight,
     shared_dspark_checkpoint,
@@ -70,23 +71,6 @@ _SNAPSHOT_LOAD_FORMATS = {
     "fastsafetensors",
 }
 _SNAPSHOT_DRAFT_ROLES = ("dflash", "mtp", "dspark")
-_IN_WEIGHT_SNAPSHOT_RESTORE: ContextVar[bool] = ContextVar(
-    "vllm_in_weight_snapshot_restore", default=False
-)
-
-
-def is_restoring_weight_snapshot() -> bool:
-    """Whether the current thread is building a model skeleton for snapshot restore."""
-    return _IN_WEIGHT_SNAPSHOT_RESTORE.get()
-
-
-@contextmanager
-def weight_snapshot_restore_context() -> Iterator[None]:
-    token = _IN_WEIGHT_SNAPSHOT_RESTORE.set(True)
-    try:
-        yield
-    finally:
-        _IN_WEIGHT_SNAPSHOT_RESTORE.reset(token)
 
 
 class _WorldRanks:

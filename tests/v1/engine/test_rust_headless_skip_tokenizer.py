@@ -89,11 +89,68 @@ def test_structured_output_manager_eager_without_rust_frontend(monkeypatch):
 
 def test_structured_output_manager_skip_tokenizer_init_has_no_tokenizer(monkeypatch):
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
+    monkeypatch.setenv("VLLM_RUST_HEADLESS_SKIP_TOKENIZER", "0")
     mgr = StructuredOutputManager(_make_fake_vllm_config(skip_tokenizer_init=True))
     assert not hasattr(mgr, "tokenizer")
     with pytest.raises(AttributeError, match="skip_tokenizer_init=True"):
         _ = mgr.tokenizer
     mgr.clear_backend()
+
+
+def test_structured_output_manager_lazy_init_under_rust_headless_skip(monkeypatch):
+    """Under VLLM_RUST_HEADLESS_SKIP_TOKENIZER=1, StructuredOutputManager keeps
+    zero startup cost (no eager tokenizer load or executor creation) yet lazily
+    initializes and caches both tokenizer and executor on first grammar request."""
+    load_calls: list[tuple[object, bool]] = []
+    fake_tok = SimpleNamespace(name="headless_lazy_tok")
+
+    def fake_cached_tok(model_config, *, ignore_skip_tokenizer_init=False, **kwargs):
+        load_calls.append((model_config, ignore_skip_tokenizer_init))
+        return fake_tok
+
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
+    monkeypatch.setenv("VLLM_RUST_HEADLESS_SKIP_TOKENIZER", "1")
+    monkeypatch.setattr(
+        "vllm.v1.structured_output.cached_tokenizer_from_config",
+        fake_cached_tok,
+    )
+
+    mgr = StructuredOutputManager(_make_fake_vllm_config(skip_tokenizer_init=True))
+    try:
+        # Startup must not load tokenizer or create ThreadPoolExecutor.
+        assert load_calls == []
+        assert not hasattr(mgr, "executor")
+
+        # First access lazily loads with ignore_skip_tokenizer_init=True and caches.
+        assert mgr.tokenizer is fake_tok
+        assert mgr.tokenizer is fake_tok
+        assert len(load_calls) == 1
+        assert load_calls[0][1] is True
+
+        # Lazy executor creation on async grammar submission + caching.
+        exec1 = mgr._get_executor()
+        exec2 = mgr._get_executor()
+        assert exec1 is exec2
+        assert mgr.executor is exec1
+    finally:
+        mgr.clear_backend()
+
+
+def test_cached_tokenizer_from_config_ignore_skip_flag(monkeypatch):
+    """cached_tokenizer_from_config returns None when skip_tokenizer_init=True
+    unless ignore_skip_tokenizer_init=True is explicitly requested."""
+    from vllm.tokenizers import registry as tok_registry
+
+    fake_tok = SimpleNamespace(name="tok")
+    monkeypatch.setattr(
+        tok_registry, "cached_get_tokenizer", lambda *a, **kw: fake_tok
+    )
+    mc = _make_fake_vllm_config(skip_tokenizer_init=True).model_config
+    assert tok_registry.cached_tokenizer_from_config(mc) is None
+    assert (
+        tok_registry.cached_tokenizer_from_config(mc, ignore_skip_tokenizer_init=True)
+        is fake_tok
+    )
 
 
 def test_rust_headless_skip_tokenizer_block_reasons():

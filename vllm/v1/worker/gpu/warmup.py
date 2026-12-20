@@ -591,6 +591,11 @@ def run_kv_cache_sizing_warmup(
     """
     if model_runner.is_encoder_decoder:
         return
+    if envs.VLLM_FAST_TUNE_WARMUP:
+        logger.info(
+            "Skipping KV cache sizing warmup (VLLM_FAST_TUNE_WARMUP=1)"
+        )
+        return
     mixed_start = time.perf_counter()
     # Profiling skipped attention; measure it on the largest possible step,
     # split across requests when max_model_len < max_num_batched_tokens.

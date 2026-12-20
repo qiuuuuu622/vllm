@@ -2632,6 +2632,44 @@ def initialize_model_parallel(
             tensor_model_parallel_size,
         )
 
+    def _is_singleton_layout(ranks_list: list[list[int]]) -> bool:
+        return bool(ranks_list) and all(len(r) == 1 for r in ranks_list)
+
+    # Reuse one size-1 GroupCoordinator across identical singleton dimensions
+    # (e.g. PCP=1, PP=1, DP=1, and DCP=1/TP=1) to avoid creating redundant
+    # per-rank NCCL+Gloo ProcessGroups (2 * world_size collective new_group
+    # calls per dimension).
+    _singleton_group: GroupCoordinator | None = (
+        _TP
+        if _is_singleton_layout(getattr(_TP, "group_ranks", None) or [])
+        else None
+    )
+
+    def _reuse_or_init_singleton_group(
+        ranks_list: list[list[int]],
+        *,
+        group_name: str,
+        use_message_queue_broadcaster: bool = False,
+    ) -> GroupCoordinator:
+        nonlocal _singleton_group
+        if (
+            _singleton_group is not None
+            and ranks_list == getattr(_singleton_group, "group_ranks", None)
+        ):
+            return _singleton_group
+        group = init_model_parallel_group(
+            ranks_list,
+            get_world_group().local_rank,
+            backend,
+            use_message_queue_broadcaster=use_message_queue_broadcaster,
+            group_name=group_name,
+        )
+        if _singleton_group is None and _is_singleton_layout(
+            getattr(group, "group_ranks", None) or []
+        ):
+            _singleton_group = group
+        return group
+
     # Build the DCP model-parallel groups.
     global _DCP
     assert _DCP is None, "decode context model parallel group is already initialized"
@@ -2645,13 +2683,29 @@ def initialize_model_parallel(
     # full TP x PCP group's members must be listed in that order too, or
     # rank_in_group disagrees with the collectives' output order.
     group_ranks = [sorted(x.tolist()) for x in group_ranks]
-    _DCP = init_model_parallel_group(
-        group_ranks,
-        get_world_group().local_rank,
-        backend,
-        use_message_queue_broadcaster=True,
-        group_name="dcp",
-    )
+    if group_ranks == getattr(_TP, "group_ranks", None):
+        # Same ranks as TP (e.g. TP=8, DCP=8, PCP=1 or TP=1, DCP=1): reuse TP's
+        # process groups, PyNcclCommunicator, and MessageQueue instead of
+        # initializing a duplicate communicator and SHM queue.
+        _DCP = _TP
+        if dcp_size > 1:
+            tp_comm = getattr(_TP, "device_communicator", None)
+            if getattr(tp_comm, "_is_dcp", None) is False:
+                tp_comm._is_dcp = True
+    elif _is_singleton_layout(group_ranks):
+        _DCP = _reuse_or_init_singleton_group(
+            group_ranks,
+            group_name="dcp",
+            use_message_queue_broadcaster=True,
+        )
+    else:
+        _DCP = init_model_parallel_group(
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
+            use_message_queue_broadcaster=True,
+            group_name="dcp",
+        )
 
     global _PCP
     assert _PCP is None, "prefill context parallel group is already initialized"
@@ -2668,9 +2722,12 @@ def initialize_model_parallel(
             .unbind(0)
         )
         group_ranks = [x.tolist() for x in group_ranks]
-    _PCP = init_model_parallel_group(
-        group_ranks, get_world_group().local_rank, backend, group_name="pcp"
-    )
+    if _is_singleton_layout(group_ranks):
+        _PCP = _reuse_or_init_singleton_group(group_ranks, group_name="pcp")
+    else:
+        _PCP = init_model_parallel_group(
+            group_ranks, get_world_group().local_rank, backend, group_name="pcp"
+        )
 
     # Build the pipeline model-parallel groups.
     global _PP
@@ -2686,19 +2743,20 @@ def initialize_model_parallel(
             .unbind(0)
         )
         group_ranks = [x.tolist() for x in group_ranks]
-    _PP = init_model_parallel_group(
-        group_ranks, get_world_group().local_rank, backend, group_name="pp"
-    )
+    if _is_singleton_layout(group_ranks):
+        _PP = _reuse_or_init_singleton_group(group_ranks, group_name="pp")
+    else:
+        _PP = init_model_parallel_group(
+            group_ranks, get_world_group().local_rank, backend, group_name="pp"
+        )
 
     # Build one PP group per rank for `single_pp_stage()`.
     global _PP_SINGLE_STAGE
     assert _PP_SINGLE_STAGE is None, "single-stage PP group is already initialized"
     if pipeline_model_parallel_size > 1:
-        _PP_SINGLE_STAGE = init_model_parallel_group(
-            [[rank] for ranks in group_ranks for rank in ranks],
-            get_world_group().local_rank,
-            backend,
-            group_name="pp_single_stage",
+        pp_single_ranks = [[rank] for ranks in group_ranks for rank in ranks]
+        _PP_SINGLE_STAGE = _reuse_or_init_singleton_group(
+            pp_single_ranks, group_name="pp_single_stage"
         )
 
     global _DP
@@ -2714,6 +2772,8 @@ def initialize_model_parallel(
                 backend,
                 coord_store=coord_store,
             )
+    elif _is_singleton_layout(group_ranks):
+        _DP = _reuse_or_init_singleton_group(group_ranks, group_name="dp")
     else:
         _DP = init_model_parallel_group(
             group_ranks, get_world_group().local_rank, backend, group_name="dp"
@@ -2748,7 +2808,7 @@ def initialize_model_parallel(
                     coord_store=coord_store,
                     use_all2all=use_all2all,
                 )
-        elif not use_all2all and group_ranks == _TP.group_ranks:
+        elif not use_all2all and group_ranks == getattr(_TP, "group_ranks", None):
             # Same ranks as TP without an all2all manager: reuse TP's process
             # groups and PyNcclCommunicator instead of creating a duplicate.
             _EP = _TP
@@ -2987,55 +3047,61 @@ def is_uniform_contiguous_node_layout(
 
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
-    global _TP, _ETP, _TPC
-    tp_group = _TP
+    global _TP, _ETP, _TPC, _DCP, _PCP, _PP, _PP_SINGLE_STAGE, _DP, _ENGRAM_DP
+    global _EP, _EPLB
 
-    if _TPC:
-        _TPC.destroy()
+    destroyed: set[int] = set()
+
+    def _destroy_once(group: GroupCoordinator | None) -> None:
+        if group is None:
+            return
+        group_id = id(group)
+        if group_id in destroyed:
+            return
+        destroyed.add(group_id)
+        group.destroy()
+
+    tp_group = _TP
+    dp_group = _DP
+
+    # Destroy groups that may borrow TP's PCIe IPC / DMA ring / AITER
+    # workspaces before destroying TP itself.
+    if _TPC is not tp_group:
+        _destroy_once(_TPC)
     _TPC = None
 
-    if _ETP and _ETP is not tp_group:
-        _ETP.destroy()
+    if _ETP is not tp_group:
+        _destroy_once(_ETP)
     _ETP = None
 
-    if _TP:
-        _TP.destroy()
-    _TP = None
-
-    global _DCP
-    if _DCP:
-        _DCP.destroy()
+    if _DCP is not tp_group:
+        _destroy_once(_DCP)
     _DCP = None
 
-    global _PCP
-    if _PCP:
-        _PCP.destroy()
-    _PCP = None
-
-    global _PP, _PP_SINGLE_STAGE
-    if _PP:
-        _PP.destroy()
-    _PP = None
-    if _PP_SINGLE_STAGE:
-        _PP_SINGLE_STAGE.destroy()
-    _PP_SINGLE_STAGE = None
-
-    global _DP, _ENGRAM_DP
-    if _ENGRAM_DP and _ENGRAM_DP is not _DP:
-        _ENGRAM_DP.destroy()
-    _ENGRAM_DP = None
-    if _DP:
-        _DP.destroy()
-    _DP = None
-
-    global _EP
-    if _EP and _EP is not tp_group:
-        _EP.destroy()
+    if _EP is not tp_group:
+        _destroy_once(_EP)
     _EP = None
 
-    global _EPLB
-    if _EPLB:
-        _EPLB.destroy()
+    _destroy_once(tp_group)
+    _TP = None
+
+    _destroy_once(_PCP)
+    _PCP = None
+
+    _destroy_once(_PP)
+    _PP = None
+
+    _destroy_once(_PP_SINGLE_STAGE)
+    _PP_SINGLE_STAGE = None
+
+    if _ENGRAM_DP is not dp_group:
+        _destroy_once(_ENGRAM_DP)
+    _ENGRAM_DP = None
+
+    _destroy_once(dp_group)
+    _DP = None
+
+    _destroy_once(_EPLB)
     _EPLB = None
 
 
@@ -3110,6 +3176,16 @@ def in_the_same_node_as(
 
         # global ranks of the processes in the group
         ranks = torch.distributed.get_process_group_ranks(pg)
+        if _NODE_RANKS is not None and 0 <= source_rank < len(ranks):
+            src_global = ranks[source_rank]
+            src_node = next(
+                (node for node in _NODE_RANKS if src_global in node), None
+            )
+            if src_node is not None and all(
+                any(r in node for node in _NODE_RANKS) for r in ranks
+            ):
+                src_node_set = set(src_node)
+                return [r in src_node_set for r in ranks]
     else:
         rank = pg.rank
         world_size = pg.world_size

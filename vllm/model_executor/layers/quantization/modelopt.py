@@ -149,6 +149,7 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
 )
 from vllm.model_executor.utils import (
+    is_restoring_weight_snapshot,
     is_weights_pre_processed,
     refill_derived,
     replace_parameter,
@@ -1180,6 +1181,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         if (
             self.moe.is_act_and_mul
             and self.nvfp4_backend != NvFp4MoeBackend.HUMMING
+            and not is_restoring_weight_snapshot()
             and not torch.allclose(
                 layer.w13_weight_scale_2[:, 0], layer.w13_weight_scale_2[:, 1]
             )

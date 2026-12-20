@@ -5,6 +5,7 @@ import functools
 
 import torch
 
+from vllm.model_executor.utils import is_restoring_weight_snapshot
 from vllm.utils.torch_utils import direct_register_custom_op
 
 # MXFP8 constants
@@ -23,6 +24,13 @@ def swizzle_mxfp8_scale(sf: torch.Tensor, M: int, K: int) -> torch.Tensor:
 
     m_padded = num_m_tiles * 128
     k_scale_padded = num_k_tiles * 4
+
+    if is_restoring_weight_snapshot():
+        if sf.is_contiguous() and sf.shape == (m_padded, k_scale_padded):
+            return sf.view(-1)
+        return torch.empty(
+            (m_padded * k_scale_padded,), dtype=sf.dtype, device=sf.device
+        )
 
     scale_cols = K // scaling_vector_size
     sf_padded = torch.zeros(

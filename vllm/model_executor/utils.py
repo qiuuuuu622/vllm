@@ -5,6 +5,7 @@
 import copy
 import functools
 import mmap
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, overload
@@ -19,6 +20,23 @@ _weights_pre_processed: ContextVar[bool] = ContextVar(
 _weights_pre_processed_w13_paired: ContextVar[bool] = ContextVar(
     "weights_pre_processed_w13_paired", default=False
 )
+_IN_WEIGHT_SNAPSHOT_RESTORE: ContextVar[bool] = ContextVar(
+    "vllm_in_weight_snapshot_restore", default=False
+)
+
+
+def is_restoring_weight_snapshot() -> bool:
+    """Whether the current thread is building a model skeleton for snapshot restore."""
+    return _IN_WEIGHT_SNAPSHOT_RESTORE.get()
+
+
+@contextmanager
+def weight_snapshot_restore_context() -> Iterator[None]:
+    token = _IN_WEIGHT_SNAPSHOT_RESTORE.set(True)
+    try:
+        yield
+    finally:
+        _IN_WEIGHT_SNAPSHOT_RESTORE.reset(token)
 
 
 @contextmanager
