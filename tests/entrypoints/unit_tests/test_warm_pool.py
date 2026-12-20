@@ -64,7 +64,26 @@ def signal_entry():
     time.sleep(30.0)
     return 0
 
-entry = None if mode == "cli" else (signal_entry if mode == "signal" else echo_entry)
+def ignore_term_tree_entry():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child_pid = os.fork()
+    if child_pid == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(30.0)
+        os._exit(0)
+    print(f"ready:{os.getpid()}:{child_pid}:{os.getpgrp()}", flush=True)
+    time.sleep(30.0)
+    return 0
+
+entry = (
+    None
+    if mode == "cli"
+    else (
+        signal_entry
+        if mode == "signal"
+        else (ignore_term_tree_entry if mode == "ignore_term_tree" else echo_entry)
+    )
+)
 WarmPoolDaemon(
     socket_path=sock_path,
     pool_size=pool_size,
@@ -188,6 +207,63 @@ def test_e2e_handoff_stdio_env_cwd_rc_and_replenishment(tmp_path: Path) -> None:
         )
         assert res2.returncode == 42
         assert json.loads(res2.stdout.strip())["pid"] != info1["pid"]
+
+
+def test_abrupt_client_kill_sigkills_job_process_group_and_closes_stdio() -> None:
+    """When a client container vanishes via SIGKILL (`docker rm -f`), the daemon
+    must SIGKILL the adopted job's entire process group (including forked GPU
+    workers that ignore/slow-handle SIGTERM) so stdio pipes hit EOF immediately."""
+    with _running_daemon(mode="ignore_term_tree", pool_size=1, with_health=True) as (
+        sock_path,
+        health_port,
+    ):
+        assert health_port is not None
+        env = dict(os.environ, VLLM_WARM_POOL_SOCKET=sock_path)
+        client = subprocess.Popen(
+            [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve", "kill-test"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        job_pid = child_pid = -1
+        try:
+            assert client.stdout is not None
+            ready = client.stdout.readline().strip()
+            assert ready.startswith("ready:")
+            _, job_s, child_s, pgrp_s = ready.split(":")
+            job_pid, child_pid, pgrp = int(job_s), int(child_s), int(pgrp_s)
+            assert pgrp == job_pid
+
+            t0 = time.monotonic()
+            client.kill()
+            client.wait(timeout=5.0)
+            # Stdio pipe EOF only arrives once both job_pid and child_pid die.
+            rest = client.stdout.read()
+            elapsed = time.monotonic() - t0
+            assert rest == ""
+            assert elapsed < 3.0, f"stdio EOF stalled for {elapsed:.2f}s"
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                health = _fetch_health(health_port)
+                if health["active_jobs"] == 0 and health["ready_standby"] >= 1:
+                    break
+                time.sleep(0.05)
+            health = _fetch_health(health_port)
+            assert health["active_jobs"] == 0
+            assert health["ready_standby"] >= 1
+            for pid in (job_pid, child_pid):
+                with pytest.raises(ProcessLookupError):
+                    os.kill(pid, 0)
+        finally:
+            if client.poll() is None:
+                client.kill()
+                client.wait(timeout=5.0)
+            for pid in (job_pid, child_pid):
+                if pid > 0:
+                    with suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
 
 
 def test_signal_forwarding_sigterm() -> None:

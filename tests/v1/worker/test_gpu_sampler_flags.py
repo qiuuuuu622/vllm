@@ -199,3 +199,58 @@ def test_logits_processing_cache_only_checks_active_requests():
 
     assert not np.any(sampler.needs_logits_processing[sampling_only])
     assert np.any(sampler.needs_logits_processing[with_processing])
+
+
+@pytest.mark.parametrize("fast_tune_warmup", [False, True])
+def test_dummy_sampler_run_fast_tune_warmup_skips_heavy_warmup_params(
+    monkeypatch: pytest.MonkeyPatch, fast_tune_warmup: bool
+):
+    """Under VLLM_FAST_TUNE_WARMUP=1, _dummy_sampler_run uses lightweight
+    stochastic SamplingParams instead of SamplingParams.for_sampler_warmup()."""
+    from types import SimpleNamespace
+
+    import vllm.envs as envs
+    import vllm.v1.worker.gpu.model_runner as mr
+
+    monkeypatch.setattr(envs, "VLLM_FAST_TUNE_WARMUP", fast_tune_warmup)
+    monkeypatch.setattr(mr.current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(mr, "maybe_reserve_topk_topp_workspace", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        mr.InputBatch, "make_dummy", staticmethod(lambda *a, **kw: "dummy_batch")
+    )
+
+    added: list[SamplingParams] = []
+    calls: list[object] = []
+
+    class _FakeSampler:
+        def __call__(self, logits, batch):
+            calls.append(batch)
+
+        def add_request(self, req_idx: int, params: SamplingParams):
+            added.append(params)
+
+        def apply_staged_writes(self):
+            return None
+
+    runner = object.__new__(mr.GPUModelRunner)
+    runner.is_dsv41_cache_only_prefill = False
+    runner.is_dsv41_encoder_only_prefill = False
+    runner.sampler = _FakeSampler()
+    runner.model_state = SimpleNamespace(dummy_sampler_run=lambda *a, **kw: False)
+    runner.vllm_config = SimpleNamespace()
+    runner.input_buffers = SimpleNamespace()
+    runner.model = SimpleNamespace(
+        compute_logits=lambda h: torch.zeros((h.shape[0], 16), dtype=torch.bfloat16)
+    )
+
+    runner._dummy_sampler_run(torch.zeros((3, 8), dtype=torch.bfloat16))
+    assert len(calls) == 2
+    assert len(added) == 3
+    if fast_tune_warmup:
+        assert all(p.watermarking is False and p.logprobs is None for p in added)
+        assert all(p.frequency_penalty == 0.0 and p.logit_bias is None for p in added)
+    else:
+        assert all(p.watermarking is True and p.logprobs == 5 for p in added)
+        assert all(
+            p.frequency_penalty == 0.5 and p.logit_bias is not None for p in added
+        )

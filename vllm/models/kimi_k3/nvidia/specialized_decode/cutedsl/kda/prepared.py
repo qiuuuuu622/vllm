@@ -12,7 +12,7 @@ from cutlass.cute.runtime import make_fake_stream
 
 import vllm.envs as envs
 
-from ..common.host import fake, layout, stream, to_cute
+from ..common.host import cache_layout, fake, layout, stream, to_cute
 from ..common.policy import batch_table
 from . import fused_ws, specialized
 from .fused import KdaFused
@@ -342,8 +342,12 @@ class PreparedKda:
                 count = self.records[0].shape[0]  # one pending count per record slot
                 deferred = (rows, torch.empty(count, dtype=torch.int32, **meta))
             operands = self._operands(caches, projected, slots, out, accepted, deferred)
+            specs = tuple(
+                cache_layout(t) if idx in (3, 9) else layout(t)
+                for idx, t in enumerate(operands)
+            )
             self.kernels[key] = executable(
-                tuple(map(layout, operands)),
+                specs,
                 *(self.heads, mode, self.has_bias, self.device.index, tokens),
                 record,
                 fused,

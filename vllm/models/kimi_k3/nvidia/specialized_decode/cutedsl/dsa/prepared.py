@@ -40,7 +40,7 @@ from cutlass.cute.runtime import make_fake_stream
 import vllm.envs as envs
 from vllm.logger import init_logger
 
-from ..common.host import fake, layout, stream, to_cute
+from ..common.host import cache_layout, fake, layout, stream, to_cute
 from ..mla.dcp import PROJECTED
 from ..mla.prepared import pad_requests
 from ..mla.query_wide import fi_heads
@@ -651,7 +651,9 @@ class PreparedDsa:
     def prepare_cache(self, kv):
         caches = kv.view(torch.uint8), self.indexer.k_cache.kv_cache
         weights = self.query_stage.weights
-        specs = tuple(layout(w) for w in (*weights, *caches))
+        specs = tuple(layout(w) for w in weights) + tuple(
+            cache_layout(c) for c in caches
+        )
         sms = torch.cuda.get_device_properties(self.device).multi_processor_count
         unsupported = [fused_indexer_unsupported(self.indexer, *s) for s in self.shapes]
         fused = (

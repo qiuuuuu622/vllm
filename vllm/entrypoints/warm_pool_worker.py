@@ -21,6 +21,7 @@ from vllm.entrypoints.warm_pool_protocol import (
 )
 from vllm.entrypoints.warm_pool_runtime import (
     close_inherited_fds,
+    kill_process_or_group,
     redirect_stdio,
 )
 
@@ -50,6 +51,11 @@ def standby_worker_main(
         os._exit(1)
 
     redirect_stdio(fds)
+    # Isolate each adopted job and its forked GPU workers in a dedicated process
+    # group so abrupt client death (e.g. `docker rm -f`) can tear down the whole
+    # worker tree and close inherited stdio pipes immediately.
+    with contextlib.suppress(OSError):
+        os.setpgrp()
     os.environ.clear()
     for key, val in dict(req.get("env", {})).items():
         if key not in STRIPPED_CLIENT_ENV_VARS:
@@ -98,7 +104,7 @@ class ActiveJob:
 
 
 def handle_client_event(job: ActiveJob) -> None:
-    """Forward client signal frames or SIGTERM the job on client disconnect."""
+    """Forward client signal frames, or SIGKILL the job group on abrupt EOF."""
     sock = job.client_sock
     if sock is None:
         return
@@ -113,8 +119,7 @@ def handle_client_event(job: ActiveJob) -> None:
         job.client_sock = None
         with contextlib.suppress(OSError):
             sock.close()
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(job.pid, signal.SIGTERM)
+        kill_process_or_group(job.pid, signal.SIGKILL)
 
 
 def notify_job_exit(job: ActiveJob, returncode: int) -> None:
