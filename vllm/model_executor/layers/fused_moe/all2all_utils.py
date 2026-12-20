@@ -657,6 +657,7 @@ def maybe_make_prepare_finalize(
             use_ubatching=use_ubatching,
         )
         use_expert_pipeline = False
+        expert_pipeline_allow_sp_sharded_shared = False
         use_chunk_pipeline = False
         use_one_wave_split_shared = False
         one_wave_overlap_mode = resolve_1wave_shared_overlap_mode()
@@ -735,6 +736,9 @@ def maybe_make_prepare_finalize(
                 )
             else:
                 use_expert_pipeline = True
+                expert_pipeline_allow_sp_sharded_shared = bool(
+                    envs.VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SP_SHARED_OVERLAP
+                )
                 pipeline_wave_local_counts = planned_waves
                 num_expert_waves = len(planned_waves)
 
@@ -2102,6 +2106,9 @@ def maybe_make_prepare_finalize(
             one_wave_combine_green_sms=one_wave_combine_green_sms,
             one_wave_shared_overlap_mode=one_wave_shared_overlap_mode,
             one_wave_allow_sp_sharded_shared=one_wave_allow_sp_sharded_shared,
+            expert_pipeline_allow_sp_sharded_shared=(
+                expert_pipeline_allow_sp_sharded_shared
+            ),
         )
 
     elif moe.use_alltoall_batched_kernels and allow_new_interface:

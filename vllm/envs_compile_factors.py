@@ -906,4 +906,15 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "MXFP8 activation quantization (aux stream) behind routed_expert_down_proj "
     "on non-torch.compile decode batches; guarded out of torch.compile and "
     "does not alter compiled graphs, kernels, or processed weights.",
+    "VLLM_PCIE_IPC_EAGER_MAX_ROWS": "Opt-in eager-mode row cap for startup "
+    "FlashInfer PCIe IPC workspace sizing/calibration when --enforce-eager "
+    "has no CUDA Graph capture sizes; does not alter compiled graphs, kernels, "
+    "or processed weights.",
+    "VLLM_PCIE_DMA_SHARDED_CG_CALIB": "Opt-in startup calibration timing mode "
+    "for PcieDmaRing sharded all_gather/reduce_scatter curves; does not alter "
+    "compiled graphs, kernels, or processed weights.",
+    "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SP_SHARED_OVERLAP": "Opt-in runtime "
+    "stream overlap scheduling TP-sharded SP shared_experts on compute_stream "
+    "concurrently with N-wave RDMA dispatch/combine; does not alter compiled "
+    "graphs, kernels, or processed weights.",
 }

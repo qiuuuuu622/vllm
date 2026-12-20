@@ -37,10 +37,13 @@ def dcp_gather_kv_rows(
     out_buf: torch.Tensor,
 ) -> torch.Tensor:
     """All-gather this rank's KV shard and return it in global token order."""
-    gathered = gathered_buf[: get_dcp_group().world_size * local_padded.shape[0]]
-    dist.all_gather_single(
-        gathered, local_padded.contiguous(), group=get_dcp_group().device_group
-    )
+    dcp_group = get_dcp_group()
+    gathered = gathered_buf[: dcp_group.world_size * local_padded.shape[0]]
+    local_contig = local_padded.contiguous()
+    if callable(getattr(dcp_group, "all_gather_into", None)):
+        dcp_group.all_gather_into(gathered, local_contig)
+    else:
+        dist.all_gather_single(gathered, local_contig, group=dcp_group.device_group)
     return torch.index_select(
         gathered, 0, deinterleave_idx, out=out_buf[: deinterleave_idx.shape[0]]
     )

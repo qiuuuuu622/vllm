@@ -1131,8 +1131,12 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         _, _, gathered_kv_workspace, *_ = current_workspace_manager().get_simultaneous(
             *self.workspace_specs
         )
+        dcp_group = get_dcp_group()
         gathered_kv = gathered_kv_workspace[: self.dcp_world_size * shard_rows]
-        dist.all_gather_single(gathered_kv, shard, group=get_dcp_group().device_group)
+        if callable(getattr(dcp_group, "all_gather_into", None)):
+            dcp_group.all_gather_into(gathered_kv, shard.contiguous())
+        else:
+            dist.all_gather_single(gathered_kv, shard, group=dcp_group.device_group)
 
         tokens = chunk.tokens_slice
         topk_indices, topk_length = triton_convert_req_index_to_global_index(

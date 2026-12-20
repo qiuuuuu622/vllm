@@ -1077,7 +1077,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
             context = TransportContext.current()
             if not input_.is_contiguous():
                 contig_input = input_.contiguous()
-            if (gathered := self.pcie.all_gather(contig_input, context)) is not None:
+            is_dcp = self._is_dcp
+            if is_dcp is None:
+                is_dcp = getattr(self, "unique_name", "").split(":")[0] == "dcp"
+                self._is_dcp = is_dcp
+            if (
+                gathered := self.pcie.all_gather(
+                    contig_input,
+                    context,
+                    allow_subfloor=is_dcp,
+                )
+            ) is not None:
                 if dim == 0:
                     return gathered
                 input_size = contig_input.size()
