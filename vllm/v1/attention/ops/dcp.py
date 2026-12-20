@@ -1917,6 +1917,10 @@ class DCPCombine(Protocol):
 class MLADCPManager:
     """Select and own layer-level collective implementations for MLA DCP."""
 
+    # Owns process-local symmetric-memory peer pointer tables and DCP
+    # collective scratch buffers — never checkpoint weights.
+    _exclude_from_weight_snapshot = True
+
     _kv_gather: Callable[[torch.Tensor, torch.Tensor], object]
     dcp_q_replicate: bool = False
     v_head_dim: int | None = None
