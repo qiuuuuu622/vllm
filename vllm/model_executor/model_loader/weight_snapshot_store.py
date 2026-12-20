@@ -8,10 +8,12 @@ blobs of identical tensors, so a snapshot writes only tensors that changed.
 """
 
 import os
+import sys
 import threading
 from collections import deque
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +30,13 @@ CHUNK = 256 << 20
 _GPU_READ_CHUNK = 32 << 20
 _GPU_READ_CHUNK_MAX_MB = 64
 _GPU_PINNED_SLOTS = 12
+_GPU_H2D_RESERVE_SLOTS = 4
 _GPU_READ_THREADS = 8
+_SMALL_GPU_TENSOR_BYTES = 4 << 20
+_SMALL_BATCH_BYTES = 16 << 20
+_SMALL_BATCH_MAX_ITEMS = 64
+_FADVISE_MIN_BYTES = 1 << 20
+_PREFETCH_LOOKAHEAD_BYTES = 256 << 20
 _CPU_READ_CHUNK = 64 << 20
 _CPU_READ_THREADS = 2
 _MAX_SHARED_CPU_FDS = 64
@@ -201,10 +209,108 @@ def _pread_exact(fd: int, dst: memoryview, offset: int, key: str) -> None:
         pos += n
 
 
+def _is_memory_backed_fs(path: Path) -> bool:
+    """True when `path` resides on a memory-backed filesystem (`tmpfs`/`ramfs`)."""
+    if sys.platform != "linux":
+        return False
+    try:
+        resolved = os.path.realpath(path)
+        best_mount = ""
+        best_fstype = ""
+        with open("/proc/mounts", encoding="utf-8") as mounts:
+            for line in mounts:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mount = parts[1].replace("\\040", " ")
+                fstype = parts[2]
+                if (
+                    mount == "/"
+                    or resolved == mount
+                    or resolved.startswith(mount.rstrip("/") + "/")
+                ) and len(mount) > len(best_mount):
+                    best_mount = mount
+                    best_fstype = fstype
+        return best_fstype in ("tmpfs", "ramfs")
+    except OSError:
+        return False
+
+
 def _fadvise_sequential(fd: int, offset: int, length: int) -> None:
     fadvise = getattr(os, "posix_fadvise", None)
     if fadvise is not None:
-        fadvise(fd, offset, length, os.POSIX_FADV_SEQUENTIAL)
+        with suppress(OSError):
+            fadvise(fd, offset, length, os.POSIX_FADV_SEQUENTIAL)
+
+
+def _fadvise_willneed(fd: int, offset: int, length: int) -> None:
+    fadvise = getattr(os, "posix_fadvise", None)
+    if fadvise is not None:
+        with suppress(OSError):
+            fadvise(fd, offset, length, os.POSIX_FADV_WILLNEED)
+
+
+class _BlobPrefetcher:
+    """Bounded sliding-window `POSIX_FADV_WILLNEED` lookahead for disk-backed blobs.
+
+    Runs on a single background thread so cold NVMe reads stay queued ahead of
+    `gpu_pool` without blocking the H2D submission loop or exceeding the
+    bounded lookahead window on memory-constrained hosts.
+    """
+
+    def __init__(
+        self,
+        items: list[tuple[Path, int]],
+        lookahead_bytes: int = _PREFETCH_LOOKAHEAD_BYTES,
+    ) -> None:
+        self._items = items
+        self._lookahead = max(1, lookahead_bytes)
+        self._cond = threading.Condition()
+        self._consumed = 0
+        self._prefetched = 0
+        self._stopped = False
+        self._thread = threading.Thread(
+            target=self._run, name="vllm-snap-prefetch", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        idx = 0
+        items = self._items
+        n = len(items)
+        while idx < n:
+            with self._cond:
+                while (
+                    not self._stopped
+                    and self._prefetched - self._consumed >= self._lookahead
+                ):
+                    self._cond.wait()
+                if self._stopped:
+                    return
+            path, size = items[idx]
+            idx += 1
+            try:
+                fd = os.open(path, os.O_RDONLY)
+            except OSError:
+                continue
+            try:
+                _fadvise_willneed(fd, 0, size)
+            finally:
+                os.close(fd)
+            with self._cond:
+                self._prefetched += size
+
+    def advance(self, nbytes: int) -> None:
+        with self._cond:
+            self._consumed += nbytes
+            if self._prefetched - self._consumed < self._lookahead // 2:
+                self._cond.notify()
+
+    def close(self) -> None:
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+        self._thread.join()
 
 
 def _read_blob_slice(
@@ -219,6 +325,13 @@ def _read_blob_slice(
         os.close(fd)
 
 
+def _read_small_batch(
+    items: list[tuple[Path, int, int, str]], dst: memoryview
+) -> None:
+    for path, slot_off, size, key in items:
+        _read_blob_slice(path, 0, dst[slot_off : slot_off + size], key, fadvise=False)
+
+
 class _SharedBlobFd:
     """Ref-counted read-only fd shared across chunks of a multi-chunk blob.
 
@@ -229,10 +342,13 @@ class _SharedBlobFd:
 
     __slots__ = ("_fd", "_remaining", "_lock")
 
-    def __init__(self, path: Path, nbytes: int, num_chunks: int) -> None:
+    def __init__(
+        self, path: Path, nbytes: int, num_chunks: int, *, fadvise: bool = True
+    ) -> None:
         fd = os.open(path, os.O_RDONLY)
         try:
-            _fadvise_sequential(fd, 0, nbytes)
+            if fadvise:
+                _fadvise_sequential(fd, 0, nbytes)
         except Exception:
             os.close(fd)
             raise
@@ -270,8 +386,10 @@ class _SharedBlobFd:
             os.close(fd_to_close)
 
 
-def _load_cpu_tensor_chunk(path: Path, offset: int, dst: memoryview, key: str) -> None:
-    _read_blob_slice(path, offset, dst, key, fadvise=True)
+def _load_cpu_tensor_chunk(
+    path: Path, offset: int, dst: memoryview, key: str, *, fadvise: bool = True
+) -> None:
+    _read_blob_slice(path, offset, dst, key, fadvise=fadvise)
 
 
 def load_blobs(
@@ -293,10 +411,12 @@ def load_blobs(
             )
             cpu_items.append((entry, dst, target, memoryview(target.numpy())))
 
+    use_fadvise = hasattr(os, "posix_fadvise") and not _is_memory_backed_fs(root)
     cpu_futures: list[Future[None]] = []
     cpu_pool = ThreadPoolExecutor(_CPU_READ_THREADS) if cpu_items else None
     gpu_pool = ThreadPoolExecutor(_gpu_read_threads()) if gpu_items else None
     open_handles: list[_SharedBlobFd] = []
+    prefetcher: _BlobPrefetcher | None = None
     on_gpu = bool(gpu_items)
     try:
         if cpu_pool is not None:
@@ -306,7 +426,9 @@ def load_blobs(
                 nbytes = target.numel()
                 num_chunks = (nbytes + _CPU_READ_CHUNK - 1) // _CPU_READ_CHUNK
                 if num_chunks > 1 and shared_cpu_fds < _MAX_SHARED_CPU_FDS:
-                    handle = _SharedBlobFd(path, nbytes, num_chunks)
+                    handle = _SharedBlobFd(
+                        path, nbytes, num_chunks, fadvise=use_fadvise
+                    )
                     open_handles.append(handle)
                     shared_cpu_fds += 1
                     for offset in range(0, nbytes, _CPU_READ_CHUNK):
@@ -329,17 +451,72 @@ def load_blobs(
                                 offset,
                                 host_mv[offset : offset + size],
                                 entry.key,
+                                fadvise=use_fadvise,
                             )
                         )
 
         if gpu_pool is not None:
             max_gpu = max(entry.nbytes for entry, _, _ in gpu_items)
             slot_bytes = min(_gpu_read_chunk_bytes(), max(max_gpu, 1))
-            total_gpu_chunks = sum(
-                (entry.nbytes + slot_bytes - 1) // slot_bytes
-                for entry, _, _ in gpu_items
+            small_limit = min(slot_bytes // 4, _SMALL_GPU_TENSOR_BYTES)
+            small_batch_limit = min(slot_bytes, _SMALL_BATCH_BYTES)
+
+            large_indices: list[int] = []
+            small_indices: list[int] = []
+            for idx, (_entry, dst, _path) in enumerate(gpu_items):
+                if dst.is_contiguous() and dst.nbytes <= small_limit:
+                    small_indices.append(idx)
+                else:
+                    large_indices.append(idx)
+            # Schedule largest blobs first (LPT) to avoid tail stragglers.
+            large_indices.sort(key=lambda i: -gpu_items[i][1].nbytes)
+
+            # Pack tiny contiguous GPU tensors into shared pinned-buffer batches
+            # so bursts of norms/biases/scales do not starve the slot ring or
+            # issue per-tensor event syncs.
+            small_batches: list[list[tuple[int, int, int]]] = []
+            cur_batch: list[tuple[int, int, int]] = []
+            cur_bytes = 0
+            for idx in small_indices:
+                nbytes = gpu_items[idx][1].nbytes
+                if cur_batch and (
+                    cur_bytes + nbytes > small_batch_limit
+                    or len(cur_batch) >= _SMALL_BATCH_MAX_ITEMS
+                ):
+                    small_batches.append(cur_batch)
+                    cur_batch = []
+                    cur_bytes = 0
+                cur_batch.append((idx, cur_bytes, nbytes))
+                cur_bytes += nbytes
+            if cur_batch:
+                small_batches.append(cur_batch)
+
+            if use_fadvise:
+                prefetch_items: list[tuple[Path, int]] = [
+                    (gpu_items[i][2], gpu_items[i][1].nbytes)
+                    for i in large_indices
+                    if gpu_items[i][1].nbytes >= _FADVISE_MIN_BYTES
+                ]
+                for batch in small_batches:
+                    for idx, _slot_off, nbytes in batch:
+                        if nbytes >= _FADVISE_MIN_BYTES:
+                            prefetch_items.append((gpu_items[idx][2], nbytes))
+                if prefetch_items:
+                    prefetcher = _BlobPrefetcher(prefetch_items)
+
+            total_work_units = (
+                sum(
+                    (gpu_items[i][1].nbytes + slot_bytes - 1) // slot_bytes
+                    for i in large_indices
+                )
+                + len(small_batches)
             )
-            num_slots = min(_gpu_pinned_slots(), max(1, total_gpu_chunks))
+            num_slots = min(_gpu_pinned_slots(), max(1, total_work_units))
+            # Reserve slots for in-flight async H2D copies so draining a read
+            # does not immediately synchronize the same slot's just-launched H2D.
+            h2d_reserve = min(_GPU_H2D_RESERVE_SLOTS, num_slots // 2)
+            max_read_inflight = max(1, num_slots - h2d_reserve)
+
             buffers = [
                 torch.empty(slot_bytes, dtype=torch.uint8, pin_memory=True)
                 for _ in range(num_slots)
@@ -347,54 +524,94 @@ def load_blobs(
             views = [memoryview(buf.numpy()) for buf in buffers]
             accel_dev = gpu_items[0][1].device
             events = [torch.Event(device=accel_dev) for _ in range(num_slots)]
+            slot_has_event = [False] * num_slots
+            free_slots: deque[int] = deque(range(num_slots))
             torch.accelerator.synchronize()
 
             scratch: torch.Tensor | None = None
+            scratch_owner: int | None = None
             targets: list[torch.Tensor | None] = [None] * len(gpu_items)
             remaining_chunks: list[int] = [0] * len(gpu_items)
-            pending: deque[tuple[int, int, int, int, Future[None]]] = deque()
-            next_slot = 0
+            pending: list[
+                tuple[
+                    int,
+                    tuple[int, int, int] | None,
+                    list[tuple[int, int, int]] | None,
+                    Future[None],
+                ]
+            ] = []
 
             def _drain_one() -> None:
-                nonlocal scratch
-                slot, idx, offset, size, fut = pending.popleft()
+                nonlocal scratch, scratch_owner
+                pick = 0
+                for pos, (_s, _c, _b, fut) in enumerate(pending):
+                    if fut.done():
+                        pick = pos
+                        break
+                slot, chunk_info, batch_info, fut = pending.pop(pick)
                 fut.result()
-                _entry, dst, _path = gpu_items[idx]
-                target = targets[idx]
-                if target is None:
-                    if dst.is_contiguous():
-                        target = dst.view(-1).view(torch.uint8)
-                    else:
-                        if scratch is None or scratch.numel() < dst.nbytes:
-                            scratch = torch.empty(
+                if batch_info is not None:
+                    for b_idx, slot_off, size in batch_info:
+                        _entry, dst, _path = gpu_items[b_idx]
+                        dst.view(-1).view(torch.uint8).copy_(
+                            buffers[slot][slot_off : slot_off + size],
+                            non_blocking=True,
+                        )
+                else:
+                    assert chunk_info is not None
+                    idx, offset, size = chunk_info
+                    _entry, dst, _path = gpu_items[idx]
+                    target = targets[idx]
+                    if target is None:
+                        if dst.is_contiguous():
+                            target = dst.view(-1).view(torch.uint8)
+                        elif scratch_owner is None:
+                            if scratch is None or scratch.numel() < dst.nbytes:
+                                scratch = torch.empty(
+                                    dst.nbytes, dtype=torch.uint8, device=dst.device
+                                )
+                            target = scratch[: dst.nbytes]
+                            scratch_owner = idx
+                        else:
+                            target = torch.empty(
                                 dst.nbytes, dtype=torch.uint8, device=dst.device
                             )
-                        target = scratch[: dst.nbytes]
-                    targets[idx] = target
-                target[offset : offset + size].copy_(
-                    buffers[slot][:size], non_blocking=True
-                )
-                remaining_chunks[idx] -= 1
-                if remaining_chunks[idx] == 0:
-                    if not dst.is_contiguous():
-                        dst.copy_(target.view(dst.dtype).view(dst.shape))
-                    targets[idx] = None
+                        targets[idx] = target
+                    target[offset : offset + size].copy_(
+                        buffers[slot][:size], non_blocking=True
+                    )
+                    remaining_chunks[idx] -= 1
+                    if remaining_chunks[idx] == 0:
+                        if not dst.is_contiguous():
+                            dst.copy_(target.view(dst.dtype).view(dst.shape))
+                        if scratch_owner == idx:
+                            scratch_owner = None
+                        targets[idx] = None
                 events[slot].record()
+                slot_has_event[slot] = True
+                free_slots.append(slot)
 
-            for idx, (entry, dst, path) in enumerate(gpu_items):
+            def _acquire_slot() -> int:
+                while not free_slots or len(pending) >= max_read_inflight:
+                    _drain_one()
+                slot = free_slots.popleft()
+                if slot_has_event[slot]:
+                    events[slot].synchronize()
+                return slot
+
+            for idx in large_indices:
+                entry, dst, path = gpu_items[idx]
                 nbytes = dst.nbytes
                 num_chunks = (nbytes + slot_bytes - 1) // slot_bytes
                 remaining_chunks[idx] = num_chunks
                 shared_fd: _SharedBlobFd | None = None
                 if num_chunks > 1:
-                    shared_fd = _SharedBlobFd(path, nbytes, num_chunks)
+                    shared_fd = _SharedBlobFd(
+                        path, nbytes, num_chunks, fadvise=use_fadvise
+                    )
                     open_handles.append(shared_fd)
                 for offset in range(0, nbytes, slot_bytes):
-                    if len(pending) == num_slots:
-                        _drain_one()
-                    slot = next_slot
-                    next_slot = (next_slot + 1) % num_slots
-                    events[slot].synchronize()
+                    slot = _acquire_slot()
                     size = min(slot_bytes, nbytes - offset)
                     if shared_fd is not None:
                         fut = gpu_pool.submit(
@@ -410,9 +627,28 @@ def load_blobs(
                             offset,
                             views[slot][:size],
                             entry.key,
-                            fadvise=nbytes >= slot_bytes,
+                            fadvise=use_fadvise and nbytes >= _FADVISE_MIN_BYTES,
                         )
-                    pending.append((slot, idx, offset, size, fut))
+                    pending.append((slot, (idx, offset, size), None, fut))
+                    if prefetcher is not None and nbytes >= _FADVISE_MIN_BYTES:
+                        prefetcher.advance(size)
+
+            for batch in small_batches:
+                slot = _acquire_slot()
+                read_items = [
+                    (gpu_items[b_idx][2], slot_off, size, gpu_items[b_idx][0].key)
+                    for b_idx, slot_off, size in batch
+                ]
+                fut = gpu_pool.submit(_read_small_batch, read_items, views[slot])
+                pending.append((slot, None, batch, fut))
+                if prefetcher is not None:
+                    prefetched_batch_bytes = sum(
+                        size
+                        for _b_idx, _off, size in batch
+                        if size >= _FADVISE_MIN_BYTES
+                    )
+                    if prefetched_batch_bytes:
+                        prefetcher.advance(prefetched_batch_bytes)
 
             while pending:
                 _drain_one()
@@ -423,6 +659,8 @@ def load_blobs(
             if not dst.is_contiguous():
                 dst.copy_(target.view(dst.dtype).view(dst.shape))
     finally:
+        if prefetcher is not None:
+            prefetcher.close()
         if gpu_pool is not None:
             gpu_pool.shutdown(wait=True, cancel_futures=True)
         if cpu_pool is not None:

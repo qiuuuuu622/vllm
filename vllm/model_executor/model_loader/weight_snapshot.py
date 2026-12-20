@@ -107,38 +107,95 @@ def _usable_manifest(path: Path) -> SnapshotManifest | None:
         return None
 
 
+def _has_legacy_excluded_tensors(manifest: SnapshotManifest) -> bool:
+    return any(
+        any(sub in t.key for sub in _LEGACY_EXCLUDED_KEY_SUBSTRINGS)
+        for t in manifest.tensors
+    )
+
+
+def _newest_first(paths: list[Path]) -> list[Path]:
+    def _sort_key(path: Path) -> tuple[int, str]:
+        try:
+            return (-path.stat().st_mtime_ns, path.name)
+        except OSError:
+            return (0, path.name)
+
+    return sorted(paths, key=_sort_key)
+
+
 def find_compatible_snapshot(
     directory: Path,
     identity: dict[str, Any],
     rank: int,
     *,
     layout: str | None = None,
+    allow_legacy_layout: bool = False,
 ) -> tuple[Path, SnapshotManifest] | None:
     """Find an exact-key snapshot or (when ignoring code hash) an existing
-    snapshot differing only in orthogonal runtime env keys."""
+    snapshot differing only in orthogonal runtime env keys.
+
+    When `allow_legacy_layout=True` and `layout` is given, also matches an
+    existing same-identity manifest whose recorded layout only differed because
+    it predates `_LEGACY_EXCLUDED_KEY_SUBSTRINGS` exclusions; `_restore()`
+    still enforces an exact match on every remaining weight tensor.
+    """
     key = identity_key(identity)
+    exact: Path | None = None
     if layout is not None:
         exact = directory / f"{key}-{layout}-rank{rank}.json"
         if (manifest := _usable_manifest(exact)) is not None:
             return exact, manifest
+        if allow_legacy_layout and directory.is_dir():
+            for candidate in _newest_first(
+                list(directory.glob(f"{key}-*-rank{rank}.json"))
+            ):
+                if candidate == exact:
+                    continue
+                manifest = _usable_manifest(candidate)
+                if manifest is not None and _has_legacy_excluded_tensors(manifest):
+                    return candidate, manifest
     elif directory.is_dir():
-        for exact in sorted(directory.glob(f"{key}-*-rank{rank}.json")):
-            if (manifest := _usable_manifest(exact)) is not None:
-                return exact, manifest
+        for candidate in _newest_first(
+            list(directory.glob(f"{key}-*-rank{rank}.json"))
+        ):
+            if (manifest := _usable_manifest(candidate)) is not None:
+                return candidate, manifest
 
     if not envs.VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH or not directory.is_dir():
         return None
 
     target_norm = orthogonal_env_normalized_identity(identity)
-    pattern = f"*-{layout}-rank{rank}.json" if layout is not None else f"*-rank{rank}.json"
-    for candidate in sorted(directory.glob(pattern)):
+    checked: set[Path] = set()
+    if layout is not None:
+        for candidate in _newest_first(
+            list(directory.glob(f"*-{layout}-rank{rank}.json"))
+        ):
+            checked.add(candidate)
+            try:
+                head = msgspec.json.decode(candidate.read_bytes(), type=_ManifestHead)
+            except Exception:
+                continue
+            if orthogonal_env_normalized_identity(head.identity) != target_norm:
+                continue
+            if (manifest := _usable_manifest(candidate)) is not None:
+                return candidate, manifest
+        if not allow_legacy_layout:
+            return None
+
+    for candidate in _newest_first(list(directory.glob(f"*-rank{rank}.json"))):
+        if candidate in checked:
+            continue
         try:
             head = msgspec.json.decode(candidate.read_bytes(), type=_ManifestHead)
         except Exception:
             continue
         if orthogonal_env_normalized_identity(head.identity) != target_norm:
             continue
-        if (manifest := _usable_manifest(candidate)) is not None:
+        manifest = _usable_manifest(candidate)
+        if manifest is None:
+            continue
+        if layout is None or _has_legacy_excluded_tensors(manifest):
             return candidate, manifest
     return None
 
@@ -180,7 +237,20 @@ def explain_miss(directory: Path, name: str, identity: dict[str, Any]) -> None:
         )
 
 
-_LEGACY_EXCLUDED_KEY_SUBSTRINGS = (".prepare_finalize.",)
+_LEGACY_EXCLUDED_KEY_SUBSTRINGS = (
+    ".prepare_finalize.",
+    ".index_group.",
+    ".dcp_gather_workspace.",
+    ".packed_decode_scratch",
+    "/topk_indices_buffer",
+    "/_topk_indices_buffer",
+    ".topk_indices_buffer",
+    "._topk_indices_buffer",
+    "/sample_sequential.markov_embed",
+    "/sample_sequential.partial_",
+    "/sample_sequential.sm120_partial_",
+    "/sample_sequential.step_embeds",
+)
 
 
 def _without_legacy_excluded_tensors(
@@ -188,12 +258,12 @@ def _without_legacy_excluded_tensors(
 ) -> SnapshotManifest:
     """Drop runtime-only tensors recorded by pre-exclusion snapshots.
 
-    Snapshots written before `FusedMoEPrepareAndFinalize` set
-    `_exclude_from_weight_snapshot = True` may include transient all-to-all
-    buffers such as `*.prepare_finalize._combine_global_scale`. Those buffers
-    are freshly initialized by `DummyModelLoader.load_into()` on restore, so
-    dropping them from legacy manifests preserves compatibility while still
-    enforcing exact matching on every real weight tensor.
+    Snapshots written before runtime scratch objects (`FusedMoEPrepareAndFinalize`,
+    `SparseMLAIndexGroup`, `DCPGatherWorkspace`, `FusedMarkovSampler`) and
+    scratch buffers (`topk_indices_buffer`, `packed_decode_scratch`) were
+    excluded may still list those transient tensors. They are freshly allocated
+    on restore, so dropping them from legacy manifests preserves compatibility
+    while still enforcing exact matching on every real weight tensor.
     """
     absent = tuple(
         sub
@@ -328,13 +398,15 @@ def load_model_snapshot(
     layout = layout_digest(model)
     name = f"{identity_key(identity)}-{layout}-rank{world.rank}"
     path = directory / f"{name}.json"
-    found = find_compatible_snapshot(directory, identity, world.rank, layout=layout)
+    found = find_compatible_snapshot(
+        directory, identity, world.rank, layout=layout, allow_legacy_layout=True
+    )
     if found is not None:
         restore_path, manifest = found
         if restore_path != path and world.rank == 0:
             logger.info(
                 "Weight snapshot %s matched existing %s after ignoring "
-                "orthogonal runtime env keys",
+                "orthogonal runtime env keys or excluded runtime scratch buffers",
                 name,
                 restore_path.stem,
             )

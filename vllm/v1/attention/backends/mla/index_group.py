@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import Any, ClassVar, TypeVar
 
 import torch
 
@@ -31,6 +31,8 @@ _RemapT = TypeVar("_RemapT")
 @dataclass
 class SparseMLAIndexGroup:
     """Layers that consume one sparse-indexer result."""
+
+    _exclude_from_weight_snapshot: ClassVar[bool] = True
 
     logical_topk_indices: torch.Tensor
     physical_topk_indices: torch.Tensor
@@ -492,6 +494,8 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
 
 class SparseMLAIndexGroupBuilder:
     """Assign sparse MLA layers to their index-producing layer."""
+
+    _exclude_from_weight_snapshot: ClassVar[bool] = True
 
     def __init__(
         self, logical_topk_indices: torch.Tensor, max_decode_rows: int | None = None

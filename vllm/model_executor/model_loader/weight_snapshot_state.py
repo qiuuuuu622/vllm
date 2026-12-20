@@ -10,6 +10,16 @@ import torch
 from torch import nn
 
 _MISSING = object()
+# Pure uninitialized runtime scratch tensor attributes that never hold weights
+# (e.g. sized by `max_num_batched_tokens`, `max_num_seqs`, `num_speculative_tokens`,
+# or DBO microbatch count) and must never bust snapshot layout digests.
+_EXCLUDED_RUNTIME_TENSOR_ATTRS: frozenset[str] = frozenset(
+    {
+        "topk_indices_buffer",
+        "_topk_indices_buffer",
+        "packed_decode_scratch",
+    }
+)
 
 
 def _resolve_symm_mem_types() -> tuple[type, ...]:
@@ -146,6 +156,8 @@ def _walk(
         if _attrs_hold_symm_mem(attrs):
             return
         for attr, item in attrs:
+            if attr in _EXCLUDED_RUNTIME_TENSOR_ATTRS:
+                continue
             yield from _walk(item, f"{key}.{attr}", depth - 1, seen)
 
 
@@ -180,7 +192,11 @@ def collect_state(model: nn.Module) -> SnapshotState:
     seen: set[int] = set()
     for name, module in model.named_modules():
         for attr, value in _iter_attrs(module):
-            if attr == "_modules" or attr.startswith("__"):
+            if (
+                attr == "_modules"
+                or attr.startswith("__")
+                or attr in _EXCLUDED_RUNTIME_TENSOR_ATTRS
+            ):
                 continue
             if attr.endswith("_scale_float") and isinstance(value, float):
                 scales.setdefault(name, {})[attr] = value
