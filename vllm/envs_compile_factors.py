@@ -117,6 +117,10 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE": "Allows SM12x "
     "FlashInferCutlassMxfp8LinearKernel layers to consume pre-quantized "
     "F8_128x4 swizzled MXFP8 activations across Kimi-K3 and MLA fusion sites.",
+    "VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M": "Unlocks SM12x fused SituAndMul "
+    "and KimiMoE shared F8_128x4 swizzled MXFP8 quantization at small M "
+    "(<= SM12X_DECODE_GEMV.max_rows) whenever downstream linears do not "
+    "dispatch to SM12X_DECODE_GEMV.",
     "VLLM_TP8_FUSED_WO_A_MXFP8": "Fuses single-group (Pure-TP8) wo_a -> wo_b "
     "MXFP8 activation handoff in DeepSeek-V4.1 o_proj.",
     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE_SPLIT_C1": "Controls split vs "

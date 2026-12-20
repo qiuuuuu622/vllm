@@ -836,13 +836,26 @@ class KimiMLP(nn.Module):
         padded_k_mxfp8 = (
             self._down_proj_padded_k > 0 and envs.VLLM_SHARED_EXPERTS_SILU_MXFP8_PAD_K
         )
+        allow_small_m = bool(
+            getattr(envs, "VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M", False)
+        )
+        if allow_small_m and isinstance(self.act_fn, SituAndMul):
+            from vllm.model_executor.kernels.linear.decode_gemv import (
+                linear_uses_decode_gemv,
+            )
+
+            rows_eligible = num_rows > 0 and not linear_uses_decode_gemv(
+                self.down_proj, num_rows
+            )
+        else:
+            rows_eligible = num_rows > SM12X_DECODE_GEMV.max_rows
         use_fused_act_mxfp8 = (
             self._can_fuse_down_proj_mxfp8
             and envs.VLLM_PREFILL_QUANT_FUSION
             and envs.VLLM_SHARED_EXPERTS_SILU_MXFP8
             and (self._down_proj_padded_k == 0 or padded_k_mxfp8)
             and self.gemm_rs_ar is None
-            and num_rows > SM12X_DECODE_GEMV.max_rows
+            and rows_eligible
             and not torch.compiler.is_compiling()
             and not envs.VLLM_BATCH_INVARIANT
         )
@@ -903,7 +916,7 @@ class KimiMLP(nn.Module):
                 n = gate_up.shape[1] // 2
                 padded_n = fused_padded_w if fused_padded_w > 0 else n
                 if (
-                    not torch.cuda.is_current_stream_capturing()
+                    not in_cudagraph_capture_or_warmup()
                     or is_situ_and_mul_mxfp8_swizzled_warmed(
                         gate_up.device,
                         n,
@@ -2026,8 +2039,31 @@ class KimiMoE(nn.Module):
                 quantize_mxfp8_activation_swizzled,
             )
 
-            if num_tokens > SM12X_DECODE_GEMV.max_rows and (
-                not torch.cuda.is_current_stream_capturing()
+            allow_small_m = bool(
+                getattr(envs, "VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M", False)
+            )
+            if allow_small_m:
+                from vllm.model_executor.kernels.linear.decode_gemv import (
+                    linear_uses_decode_gemv,
+                )
+
+                shared_experts = getattr(self, "shared_experts", None)
+                shared_gate_up = (
+                    getattr(shared_experts, "gate_up_proj", None)
+                    if shared_experts is not None
+                    else None
+                )
+                moe_rows_eligible = (
+                    num_tokens > 0
+                    and not linear_uses_decode_gemv(
+                        getattr(self, "routed_expert_down_proj", None), num_tokens
+                    )
+                    and not linear_uses_decode_gemv(shared_gate_up, num_tokens)
+                )
+            else:
+                moe_rows_eligible = num_tokens > SM12X_DECODE_GEMV.max_rows
+            if moe_rows_eligible and (
+                not in_cudagraph_capture_or_warmup()
                 or is_quantize_mxfp8_rows_swizzled_warmed(
                     hidden_states.device, hidden_size
                 )
