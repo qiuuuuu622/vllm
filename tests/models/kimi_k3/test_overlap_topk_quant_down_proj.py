@@ -593,6 +593,60 @@ def test_env_default_off_and_not_compile_factors(
         monkeypatch.setenv(name, falsy)
         assert envs.VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ is False
 
+    # Static AST audit: zero undeclared env reads across all touched runtime files.
+    upstream = frozenset(
+        line.strip()
+        for line in (_VLLM_ROOT / "tests/upstream_env_names.txt")
+        .read_text()
+        .splitlines()
+        if line.strip() and not line.startswith("#")
+    )
+    declared = COMPILE_FACTORS.keys() | NOT_COMPILE_FACTORS.keys()
+    read_calls = (
+        "environ.get",
+        "environ.setdefault",
+        "environ.pop",
+        "getenv",
+        "is_set",
+    )
+    for rel in (
+        "vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_rdma.py",
+        "vllm/models/kimi_k3/nvidia/latent_moe_runner.py",
+        "vllm/models/kimi_k3/nvidia/model.py",
+    ):
+        tree = ast.parse((_VLLM_ROOT / rel).read_text())
+        for node in ast.walk(tree):
+            env_name: str | None = None
+            if isinstance(node, ast.Attribute) and node.attr.isupper():
+                base = node.value
+                if (
+                    isinstance(base, ast.Name)
+                    and base.id in ("envs", "_envs", "vllm_envs")
+                ) or (
+                    isinstance(base, ast.Attribute)
+                    and ast.unparse(base) == "vllm.envs"
+                ):
+                    env_name = node.attr
+            elif (
+                isinstance(node, ast.Call)
+                and ast.unparse(node.func).endswith(read_calls)
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                env_name = node.args[0].value
+            elif (
+                isinstance(node, ast.Subscript)
+                and ast.unparse(node.value).endswith("environ")
+                and isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, str)
+            ):
+                env_name = node.slice.value
+            if env_name is not None:
+                assert env_name in declared or env_name in upstream, (
+                    f"Undeclared env read {env_name!r} in {rel}"
+                )
+
 
 def test_flashinfer_rdma_supports_prequantized_input_flag_gating(
     monkeypatch: pytest.MonkeyPatch,
