@@ -898,7 +898,6 @@ def test_evict_checkpoint_uses_safetensors_index_without_safe_open(
 
 def test_load_blobs_concurrent_cpu_and_non_contiguous(tmp_path, monkeypatch):
     import hashlib
-    from pathlib import Path
 
     from vllm.model_executor.model_loader import weight_snapshot_store as store
 
@@ -1924,8 +1923,14 @@ def test_walk_excludes_distributed_symm_mem_and_marked_runtime_objects(
         ("vllm/models/kimi_k3/nvidia/ops/latent_moe_tail.py", "KimiK3LatentMoETailOp"),
         ("vllm/v1/attention/ops/dcp.py", "MLADCPManager"),
         ("vllm/v1/attention/ops/cp_common.py", "DirectCPWorkspace"),
-        ("vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py", "DrafterComm"),
-        ("vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py", "LamportRows"),
+        (
+            "vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py",
+            "DrafterComm",
+        ),
+        (
+            "vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py",
+            "LamportRows",
+        ),
         ("vllm/v1/attention/backends/mla/index_group.py", "SparseMLAIndexGroup"),
         ("vllm/v1/attention/backends/mla/index_group.py", "SparseMLAIndexGroupBuilder"),
         (
@@ -1968,7 +1973,9 @@ def test_walk_excludes_distributed_symm_mem_and_marked_runtime_objects(
                 and stmt.value.value is True
             ):
                 found = True
-        assert found, f"{rel_path}:{cls_name} must set _exclude_from_weight_snapshot = True"
+        assert found, (
+            f"{rel_path}:{cls_name} must set _exclude_from_weight_snapshot = True"
+        )
 
 
 def test_load_blobs_async_h2d_pipeline_small_batching_and_prefetch(
@@ -2438,3 +2445,279 @@ def test_save_snapshot_evicts_stale_multi_rank_preserves_peer_shared_blobs(
         load_blobs(tmp_path, manifest, restored)
         for got, want in zip(restored, new_states[rank].tensors.values()):
             assert torch.equal(got, want)
+
+
+def test_weight_snapshot_excludes_recoverssm_and_replayssm_scratch(
+    tmp_path, monkeypatch
+):
+    """Regression test for sg308-b300-75 run 7ddb5cab (toggling --use-replayssm):
+    `recoverssm_records` (`KDARecoverSSMRecords`: `correction`, `key_gate`),
+    `recoverssm_verify` (`CuteRecoverSSMVerify`: `counter`), and
+    `_replayssm_rand_seed(s)` are runtime scratch state, not trained weights.
+    Excluding them keeps layout digests identical across `--use-replayssm`
+    toggles and restores cleanly against both pre-fix legacy manifests (with or
+    without `recoverssm_*` tensors)."""
+    from vllm.model_executor.model_loader import (
+        weight_snapshot as ws,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot_state as wss,
+    )
+
+    class KDARecoverSSMRecords:
+        __slots__ = ("correction", "key_gate")
+
+        def __init__(self, max_reqs: int, window: int) -> None:
+            self.correction = torch.empty((max_reqs, 4, window, 8), dtype=torch.float32)
+            self.key_gate = torch.empty((max_reqs, 4, window, 16), dtype=torch.bfloat16)
+
+    class CuteRecoverSSMVerify:
+        def __init__(self) -> None:
+            self.counter = torch.zeros(1, dtype=torch.int32)
+
+    def _build_kda_model(*, use_replayssm: bool, weight_val: float) -> nn.Module:
+        model = nn.Module()
+        layer = nn.Module()
+        layer.weight = nn.Parameter(
+            torch.full((4, 4), weight_val, dtype=torch.float32),
+            requires_grad=False,
+        )
+        if use_replayssm:
+            layer.recoverssm_records = KDARecoverSSMRecords(max_reqs=64, window=5)
+            layer.recoverssm_verify = CuteRecoverSSMVerify()
+            # Also verify class-name exclusion when held under a custom attr.
+            layer.extra_runtime_holder = SimpleNamespace(
+                records=KDARecoverSSMRecords(max_reqs=8, window=3),
+                verify=CuteRecoverSSMVerify(),
+            )
+            layer._replayssm_rand_seed = torch.zeros(1, dtype=torch.int64)
+            layer._replayssm_rand_seeds = torch.zeros(64, dtype=torch.int64)
+        else:
+            layer.recoverssm_records = None
+            layer.recoverssm_verify = None
+            layer._replayssm_rand_seed = None
+            layer._replayssm_rand_seeds = None
+        model.self_attn = layer
+        return model
+
+    def _collect_all(model: nn.Module) -> SnapshotState:
+        tensors: dict[str, torch.Tensor] = {}
+        seen: set[int] = set()
+        for name, module in model.named_modules():
+            for attr, value in wss._iter_attrs(module):
+                if (
+                    attr == "_modules"
+                    or attr.startswith("__")
+                    or attr in wss._EXCLUDED_RUNTIME_TENSOR_ATTRS
+                ):
+                    continue
+                for key, tensor in wss._walk(value, f"{name}/{attr}", 6, seen):
+                    if tensor.numel():
+                        tensors[key] = tensor
+        return SnapshotState(dict(sorted(tensors.items())), {})
+
+    monkeypatch.setattr(ws, "collect_state", _collect_all)
+
+    model_off = _build_kda_model(use_replayssm=False, weight_val=3.25)
+    model_on = _build_kda_model(use_replayssm=True, weight_val=0.0)
+
+    state_off = _collect_all(model_off)
+    state_on = _collect_all(model_on)
+    assert list(state_off.tensors) == ["self_attn/_parameters['weight']"]
+    assert list(state_on.tensors) == ["self_attn/_parameters['weight']"]
+    assert ws.layout_digest(model_off) == ws.layout_digest(model_on)
+
+    # Direction 1 (exact sg308-b300-75 failure): pre-fix manifest saved WITHOUT
+    # --use-replayssm (and carrying legacy index_group entries) restores cleanly
+    # into a model booted WITH --use-replayssm.
+    snap_dir = tmp_path / "snap_off" / "target"
+    identity = {
+        "version": 9,
+        "config": {"role": "target"},
+        "env": {},
+        "code": "ignored",
+    }
+    key = identity_key(identity)
+    legacy_off_path = snap_dir / f"{key}-1111222233334444-rank0.json"
+    legacy_off_state = SnapshotState(
+        dict(
+            sorted(
+                {
+                    **state_off.tensors,
+                    "mla/impl.index_group.physical_topk_indices": torch.zeros(
+                        (65, 16), dtype=torch.int32
+                    ),
+                }.items()
+            )
+        ),
+        {},
+    )
+    assert save_snapshot(legacy_off_path, legacy_off_state, {}, identity, OneRank())
+    found_off = ws.find_compatible_snapshot(
+        snap_dir,
+        identity,
+        rank=0,
+        layout=ws.layout_digest(model_on),
+        allow_legacy_layout=True,
+    )
+    assert found_off is not None and found_off[0] == legacy_off_path
+    ws._restore(model_on, found_off[0], found_off[1])
+    assert torch.equal(
+        model_on.self_attn.weight, torch.full((4, 4), 3.25, dtype=torch.float32)
+    )
+
+    # Direction 2: pre-fix manifest saved WITH --use-replayssm (carrying
+    # recoverssm_records.* and recoverssm_verify.counter) matches via
+    # allow_legacy_layout=True and restores cleanly into a model booted WITHOUT
+    # --use-replayssm.
+    snap_on_dir = tmp_path / "snap_on" / "target"
+    legacy_on_path = snap_on_dir / f"{key}-5555666677778888-rank0.json"
+    legacy_on_state = SnapshotState(
+        dict(
+            sorted(
+                {
+                    "self_attn/_parameters['weight']": torch.full(
+                        (4, 4), 7.75, dtype=torch.float32
+                    ),
+                    "self_attn/recoverssm_records.correction": torch.zeros(
+                        (64, 4, 5, 8), dtype=torch.float32
+                    ),
+                    "self_attn/recoverssm_records.key_gate": torch.zeros(
+                        (64, 4, 5, 16), dtype=torch.bfloat16
+                    ),
+                    "self_attn/recoverssm_verify.counter": torch.zeros(
+                        (1,), dtype=torch.int32
+                    ),
+                }.items()
+            )
+        ),
+        {},
+    )
+    assert save_snapshot(legacy_on_path, legacy_on_state, {}, identity, OneRank())
+    model_off_target = _build_kda_model(use_replayssm=False, weight_val=0.0)
+    found_on = ws.find_compatible_snapshot(
+        snap_on_dir,
+        identity,
+        rank=0,
+        layout=ws.layout_digest(model_off_target),
+        allow_legacy_layout=True,
+    )
+    assert found_on is not None and found_on[0] == legacy_on_path
+    ws._restore(model_off_target, found_on[0], found_on[1])
+    assert torch.equal(
+        model_off_target.self_attn.weight,
+        torch.full((4, 4), 7.75, dtype=torch.float32),
+    )
+
+
+def test_weight_snapshot_key_excludes_runtime_kernel_fields(tmp_path, monkeypatch):
+    """Regression test for c33 snapshot miss on `config.kernel.pcie_ipc_rs_codec`:
+    pure-runtime comm/codec fields in `KernelConfig` (`pcie_ipc_rs_codec`,
+    `token_parallel_row_codec`, `deepep_v2_do_expand`, `deepep_v2_do_cpu_sync`)
+    do not alter weights, must be excluded from `config_identity`, and must be
+    stripped by `orthogonal_env_normalized_identity` so pre-fix snapshots match
+    on the first boot without a cold reload."""
+    from vllm.config.kernel import KernelConfig
+    from vllm.model_executor.model_loader import (
+        weight_snapshot as ws,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot_key as wsk,
+    )
+
+    def _make_cfg(kernel_cfg: KernelConfig):
+        model_cfg = SimpleNamespace(
+            compile_factors=lambda: {"dtype": "bfloat16", "max_model_len": 4096},
+            convert=None,
+        )
+        parallel_cfg = SimpleNamespace(
+            enable_eplb=False,
+            eplb_config=None,
+            compile_factors=lambda: {"tensor_parallel_size": 8},
+        )
+        return (
+            SimpleNamespace(
+                speculative_config=None,
+                scheduler_config=SimpleNamespace(
+                    max_num_batched_tokens=4096, max_num_seqs=64
+                ),
+                parallel_config=parallel_cfg,
+                kernel_config=kernel_cfg,
+                attention_config=None,
+                engram_config=None,
+                offload_config=None,
+                cache_config=SimpleNamespace(cache_dtype="auto"),
+            ),
+            model_cfg,
+        )
+
+    cfg_bf16, m_bf16 = _make_cfg(KernelConfig(pcie_ipc_rs_codec="bf16"))
+    cfg_int8, m_int8 = _make_cfg(
+        KernelConfig(
+            pcie_ipc_rs_codec="int8",
+            token_parallel_row_codec="bf16",
+            deepep_v2_do_expand=True,
+            deepep_v2_do_cpu_sync=True,
+        )
+    )
+    cfg_weight_change, m_wc = _make_cfg(KernelConfig(mla_kv_b_proj_mxfp8=True))
+
+    id_bf16 = wsk.config_identity(cfg_bf16, m_bf16, "target", "")
+    id_int8 = wsk.config_identity(cfg_int8, m_int8, "target", "")
+    id_wc = wsk.config_identity(cfg_weight_change, m_wc, "target", "")
+
+    assert id_bf16 == id_int8
+    for field_name in (
+        "pcie_ipc_rs_codec",
+        "token_parallel_row_codec",
+        "deepep_v2_do_expand",
+        "deepep_v2_do_cpu_sync",
+    ):
+        assert field_name not in id_bf16["kernel"]
+    assert id_wc != id_bf16
+
+    # A pre-fix manifest on disk that recorded `config.kernel.pcie_ipc_rs_codec`
+    # ("bf16") must match immediately when booting with the new code under
+    # VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH=1 (zero cold reload).
+    monkeypatch.setattr(ws.envs, "VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH", True)
+    layout = "abcdef0123456789"
+    current_identity = {
+        "version": wsk.VERSION,
+        "config": id_int8,
+        "env": {},
+        "code": "ignored",
+    }
+    legacy_config = {
+        **id_bf16,
+        "kernel": {
+            **id_bf16["kernel"],
+            "pcie_ipc_rs_codec": "bf16",
+            "token_parallel_row_codec": "nvfp4",
+            "deepep_v2_do_expand": False,
+            "deepep_v2_do_cpu_sync": False,
+        },
+    }
+    legacy_identity = {
+        "version": wsk.VERSION,
+        "config": legacy_config,
+        "env": {},
+        "code": "ignored",
+    }
+    assert wsk.identity_key(legacy_identity) != wsk.identity_key(current_identity)
+    assert wsk.orthogonal_env_normalized_identity(
+        legacy_identity
+    ) == wsk.orthogonal_env_normalized_identity(current_identity)
+
+    snap_dir = tmp_path / "kernel_snap" / "target"
+    legacy_path = snap_dir / f"{wsk.identity_key(legacy_identity)}-{layout}-rank0.json"
+    assert save_snapshot(
+        legacy_path,
+        _state(w=torch.ones(4, dtype=torch.float32)),
+        {},
+        legacy_identity,
+        OneRank(),
+    )
+    found = ws.find_compatible_snapshot(
+        snap_dir, current_identity, rank=0, layout=layout, allow_legacy_layout=True
+    )
+    assert found is not None and found[0] == legacy_path

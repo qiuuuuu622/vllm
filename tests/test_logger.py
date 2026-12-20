@@ -524,3 +524,48 @@ def test_caplog_mp_spawn(caplog_mp_spawn):
 
     assert "AAAA" in log_holder.text
     assert "BBBBB" in log_holder.text
+
+
+def test_log_once_handles_unhashable_args(monkeypatch):
+    """Regression test for sg308 B300 run 807dcf1e:
+    `info_once` / `warning_once` / `debug_once` / `error_once` must accept
+    unhashable arguments (lists, dicts, sets) without raising TypeError,
+    preserve original `%`-formatting semantics, and still deduplicate."""
+    monkeypatch.setattr(vllm_logger, "_should_log_with_scope", lambda _scope: True)
+    logger = init_logger(f"vllm.test_logger.unhashable.{uuid4()}")
+    logger.setLevel(logging.DEBUG)
+    records: list[str] = []
+
+    class _CaptureHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _CaptureHandler()
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        # List arg (exact sg308 split_modes pattern): logs once, dedups repeat,
+        # logs again when content changes.
+        logger.info_once("Split Query enabled: modes=%s", [1, 2])
+        logger.info_once("Split Query enabled: modes=%s", [1, 2])
+        logger.info_once("Split Query enabled: modes=%s", [1, 4])
+
+        # Dict arg with mapping formatting (`%(k)s`) + warning_once.
+        logger.warning_once("Dict arg: a=%(a)s b=%(b)d", {"a": "x", "b": 3})
+        logger.warning_once("Dict arg: a=%(a)s b=%(b)d", {"a": "x", "b": 3})
+
+        # Set arg with debug_once / error_once.
+        logger.debug_once("Set arg: %r", {1, 2})
+        logger.debug_once("Set arg: %r", {1, 2})
+        logger.error_once("Error list: %s", ["e1"])
+        logger.error_once("Error list: %s", ["e1"])
+
+        assert records == [
+            "Split Query enabled: modes=[1, 2]",
+            "Split Query enabled: modes=[1, 4]",
+            "Dict arg: a=x b=3",
+            "Set arg: {1, 2}",
+            "Error list: ['e1']",
+        ]
+    finally:
+        logger.removeHandler(handler)

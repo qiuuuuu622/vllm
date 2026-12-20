@@ -53,7 +53,9 @@ from vllm.model_executor.model_loader.weight_utils import (
     prefetch_checkpoint_files,
 )
 from vllm.model_executor.utils import (
-    is_restoring_weight_snapshot,
+    is_restoring_weight_snapshot as is_restoring_weight_snapshot,
+)
+from vllm.model_executor.utils import (
     weight_snapshot_restore_context,
 )
 from vllm.models.deepseek_v41.nvidia.dspark_checkpoint import (
@@ -250,6 +252,12 @@ _LEGACY_EXCLUDED_KEY_SUBSTRINGS = (
     "/sample_sequential.partial_",
     "/sample_sequential.sm120_partial_",
     "/sample_sequential.step_embeds",
+    "/recoverssm_records.",
+    ".recoverssm_records.",
+    "/recoverssm_verify.",
+    ".recoverssm_verify.",
+    "/_replayssm_rand_seed",
+    "._replayssm_rand_seed",
 )
 
 

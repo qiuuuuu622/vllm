@@ -57,8 +57,14 @@ _PARALLEL_FIELDS = (
     "enable_hc_sp",
 )
 # Kernel selections can change how weights are prepared; these fields only
-# tune kernels at run time.
-_KERNEL_RUNTIME_FIELDS = ("ir_op_priority",)
+# tune kernels or runtime communication wire codecs at run time.
+_KERNEL_RUNTIME_FIELDS = (
+    "ir_op_priority",
+    "pcie_ipc_rs_codec",
+    "token_parallel_row_codec",
+    "deepep_v2_do_expand",
+    "deepep_v2_do_cpu_sync",
+)
 _ATTENTION_RUNTIME_FIELDS = (
     "flash_attn_max_num_splits_for_cuda_graph",
     "tq_max_kv_splits_for_cuda_graph",
@@ -481,30 +487,48 @@ def identity_key(identity: dict[str, Any]) -> str:
 
 
 def orthogonal_env_normalized_identity(identity: dict[str, Any]) -> dict[str, Any]:
-    """Return a shallow copy of `identity` keeping only allowlisted weight-shaping envs.
+    """Return a shallow copy of `identity` keeping only weight-shaping fields.
 
-    Allows legacy snapshots written before the strict allowlist (carrying
-    runtime/comm/DMA/IPC/overlap/scheduler env vars) to match cleanly under
-    `VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH=1` without weakening any
-    weight-shaping field check.
+    Strips non-allowlisted runtime env vars and pure-runtime `config.kernel` /
+    `config.attention` fields so legacy snapshots written before those
+    exclusions match cleanly under `VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH=1`
+    without weakening any weight-shaping field check.
     """
-    env = identity.get("env")
-    if not isinstance(env, dict):
-        return identity
-    allowlist = _effective_weight_shaping_allowlist()
-    normalized_env = {
-        name: value for name, value in env.items() if name in allowlist
-    }
-    for name, default_val in _LEGACY_OMITTED_ALLOWLIST_DEFAULTS.items():
-        if (
-            name in allowlist
-            and normalized_env.get(name, default_val) == default_val
-        ):
-            normalized_env.pop(name, None)
-    return {
-        **identity,
-        "env": normalized_env,
-    }
+    result = dict(identity)
+    env = result.get("env")
+    if isinstance(env, dict):
+        allowlist = _effective_weight_shaping_allowlist()
+        normalized_env = {
+            name: value for name, value in env.items() if name in allowlist
+        }
+        for name, default_val in _LEGACY_OMITTED_ALLOWLIST_DEFAULTS.items():
+            if (
+                name in allowlist
+                and normalized_env.get(name, default_val) == default_val
+            ):
+                normalized_env.pop(name, None)
+        result["env"] = normalized_env
+
+    config = result.get("config")
+    if isinstance(config, dict):
+        normalized_config = dict(config)
+        kernel = normalized_config.get("kernel")
+        if isinstance(kernel, dict):
+            normalized_config["kernel"] = {
+                name: value
+                for name, value in kernel.items()
+                if name not in _KERNEL_RUNTIME_FIELDS
+            }
+        attention = normalized_config.get("attention")
+        if isinstance(attention, dict):
+            normalized_config["attention"] = {
+                name: value
+                for name, value in attention.items()
+                if name not in _ATTENTION_RUNTIME_FIELDS
+            }
+        result["config"] = normalized_config
+
+    return result
 
 
 def identity_differences(saved: Any, current: Any) -> list[str]:
