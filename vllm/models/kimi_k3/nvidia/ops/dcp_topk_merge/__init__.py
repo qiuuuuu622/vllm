@@ -78,6 +78,37 @@ def dcp_topk_merge_interleave_supported(
     )
 
 
+def _resolve_local_topk_override(
+    default_local_topk: int, topk: int, world_size: int
+) -> int:
+    """Apply opt-in `VLLM_KIMI_K3_B300_DCP_MERGE_LOCAL_TOPK` if valid, else
+    fail closed to `default_local_topk`."""
+    import vllm.envs as envs
+
+    override = int(getattr(envs, "VLLM_KIMI_K3_B300_DCP_MERGE_LOCAL_TOPK", 0))
+    if override <= 0:
+        return default_local_topk
+    # IndexerLocalTopk requires warp-aligned n < (1 << 10) (LOCAL_ABOVE_BITS),
+    # and #63 requires 0 < n < topk < world_size * n.
+    if (
+        override % _WARP != 0
+        or override >= topk
+        or override >= 1024
+        or topk >= world_size * override
+    ):
+        logger.warning_once(
+            "Ignoring invalid VLLM_KIMI_K3_B300_DCP_MERGE_LOCAL_TOPK=%d "
+            "(requires 32-aligned, 0 < N < min(topk=%d, 1024), and "
+            "world_size=%d * N > topk); keeping default %d.",
+            override,
+            topk,
+            world_size,
+            default_local_topk,
+        )
+        return default_local_topk
+    return override
+
+
 def dcp_topk_merge_local_topk(vllm_config: Any, topk: int) -> int:
     """N for the one-round DCP decode top-k merge, or 0 when it is unavailable
     (no DCP, more than `MAX_WORLD_SIZE` DCP ranks, PCP, a top-k backend
@@ -120,7 +151,10 @@ def dcp_topk_merge_local_topk(vllm_config: Any, topk: int) -> int:
         import vllm._deepselect_C  # noqa: F401
     except ImportError:
         return 0
-    return dcp_merge_local_topk(topk, world_size)
+    default_local_topk = dcp_merge_local_topk(topk, world_size)
+    if default_local_topk == 0:
+        return 0
+    return _resolve_local_topk_override(default_local_topk, topk, world_size)
 
 
 def rescue_slots(topk: int, local_topk: int) -> int:
