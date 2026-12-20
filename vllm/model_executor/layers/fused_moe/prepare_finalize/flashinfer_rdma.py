@@ -1628,15 +1628,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     @classmethod
     def runtime_max_rdma_top_k(cls) -> int:
-        raw = os.environ.get("VLLM_FLASHINFER_RDMA_MAX_TOP_K", "").strip()
-        if raw:
-            val = int(raw)
-            if val in (8, 16):
-                return val
-            raise ValueError(
-                f"VLLM_FLASHINFER_RDMA_MAX_TOP_K must be 8 or 16, got {raw!r}."
-            )
-        return cls.MAX_RDMA_TOP_K
+        if not envs.is_set("VLLM_FLASHINFER_RDMA_MAX_TOP_K"):
+            return cls.MAX_RDMA_TOP_K
+        val = envs.VLLM_FLASHINFER_RDMA_MAX_TOP_K
+        if val in (8, 16):
+            return val
+        raise ValueError(
+            f"VLLM_FLASHINFER_RDMA_MAX_TOP_K must be 8 or 16, got {val!r}."
+        )
 
     @staticmethod
     def runtime_supported_hidden_sizes() -> tuple[int, ...]:
@@ -4385,6 +4384,20 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or buf_last_comb_sms <= self._pipeline_moe_green_sms
             )
         )
+        non_greenctx_comm_c_last_eligible = (
+            not use_comb_stream_for_c_last
+            and not comm_c_last_eligible
+            and not c_last_split_eligible
+            and can_split_shared_experts
+            and c_last_stream_mode == "comm"
+            and use_cuda_streams
+            and num_waves >= 2
+            and not self._pipeline_comm_disjoint
+            and self._pipeline_comm_green_sms is None
+            and self._pipeline_moe_green_sms is None
+            and comb_stream is not None
+            and comb_stream is not compute_stream
+        )
         split_shared_overlap = (
             can_split_shared_experts
             and not _has_post_moe1_ovl
@@ -4392,6 +4405,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 comm_c_last_eligible
                 or use_disjoint_comm_c_last
                 or c_last_split_eligible
+                or non_greenctx_comm_c_last_eligible
             )
         )
         use_comm_stream_for_c_last = comm_c_last_eligible and unchain_active
@@ -4418,7 +4432,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 or buf_last_comb_sms <= self._pipeline_moe_green_sms
             )
         )
-        if use_comb_stream_for_c_last:
+        if use_comb_stream_for_c_last or non_greenctx_comm_c_last_eligible:
             effective_c_last_stream = comb_stream
         elif use_comm_stream_for_c_last:
             effective_c_last_stream = disp_stream
@@ -4704,7 +4718,25 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     )
                 moe_kwargs["num_sms"] = moe_sms
             else:
-                eff_overlap_sms = overlap_sms + engram_sms_reserve
+                actual_overlap_comm_sms = overlap_sms
+                if overlap_sms > 0:
+                    for w_idx, b in enumerate(active_buffers):
+                        b_cfg = getattr(b, "config", None)
+                        if w_idx > 0:
+                            b_disp = getattr(b_cfg, "dispatch_num_sms", None)
+                            if (
+                                isinstance(b_disp, int)
+                                and b_disp > actual_overlap_comm_sms
+                            ):
+                                actual_overlap_comm_sms = b_disp
+                        if w_idx < num_waves - 1:
+                            b_comb = getattr(b_cfg, "combine_num_sms", None)
+                            if (
+                                isinstance(b_comb, int)
+                                and b_comb > actual_overlap_comm_sms
+                            ):
+                                actual_overlap_comm_sms = b_comb
+                eff_overlap_sms = actual_overlap_comm_sms + engram_sms_reserve
                 resolved_moe_sms = self._resolve_expert_pipeline_moe_sms(
                     eff_overlap_sms, a1.device
                 )
@@ -4872,6 +4904,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         is_last
                         and (
                             use_comm_stream_for_c_last
+                            or non_greenctx_comm_c_last_eligible
                             or c_last_split_needs_prev_sync
                             or (
                                 use_pre_engram_comm_c_last
@@ -4897,7 +4930,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 target_c_stream = (
                     disp_stream
                     if (is_last and use_comm_stream_for_c_last_chained)
-                    else (c_last_stream if is_last else comb_stream)
+                    else (
+                        comb_stream
+                        if (is_last and non_greenctx_comm_c_last_eligible)
+                        else (c_last_stream if is_last else comb_stream)
+                    )
                 )
                 acc_w = c0_accumulate if w == 0 else True
                 assert target_c_stream is not None
@@ -4925,6 +4962,15 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     elif use_comm_stream_for_c_last_chained:
                         for prev_w in range(w):
                             target_c_stream.wait_event(self._ev_wave_c[prev_w])
+                        _combine_wave(
+                            w,
+                            expert_out_w,
+                            d_w.handle,
+                            combine_out,
+                            accumulate=True,
+                            return_recv_hook=False,
+                        )
+                    elif non_greenctx_comm_c_last_eligible:
                         _combine_wave(
                             w,
                             expert_out_w,
@@ -5077,8 +5123,14 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     and disp_stream is not compute_stream
                 )
                 or (
+                    non_greenctx_comm_c_last_eligible
+                    and comb_stream is not None
+                    and comb_stream is not compute_stream
+                )
+                or (
                     not unchain_active
                     and not use_comm_stream_for_c_last_chained
+                    and not non_greenctx_comm_c_last_eligible
                     and c_last_stream is not None
                     and c_last_stream is not compute_stream
                 )

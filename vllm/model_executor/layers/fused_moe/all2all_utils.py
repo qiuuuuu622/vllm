@@ -691,21 +691,19 @@ def maybe_make_prepare_finalize(
                 draft_mode=draft_pipe_mode,
                 allow_uneven_target=allow_uneven_target,
             )
+            max_rdma_top_k = FlashInferRdmaPrepareAndFinalize.runtime_max_rdma_top_k()
             if use_ubatching:
                 logger.warning_once(
                     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1 is incompatible "
                     "with DBO (use_ubatching=True); falling back to monolithic "
                     "FlashInfer RDMA."
                 )
-            elif (
-                moe.experts_per_token
-                > FlashInferRdmaPrepareAndFinalize.MAX_RDMA_TOP_K
-            ):
+            elif moe.experts_per_token > max_rdma_top_k:
                 logger.warning_once(
                     "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1 requires "
                     "experts_per_token <= %d (got %d); falling back from "
                     "expert pipeline.",
-                    FlashInferRdmaPrepareAndFinalize.MAX_RDMA_TOP_K,
+                    max_rdma_top_k,
                     moe.experts_per_token,
                 )
             elif planned_waves is None:
@@ -1130,42 +1128,89 @@ def maybe_make_prepare_finalize(
                             pipeline_combine_stream = pipeline_comm_stream_wave1
                             full_duplex_comm = True
                 else:
-                    can_full_duplex = (
-                        actual_disp_sms + actual_comb_sms <= ep_green_ctx.comm_sms
+                    fits_shared = (
+                        actual_disp_sms <= ep_green_ctx.comm_sms
+                        and actual_comb_sms <= ep_green_ctx.comm_sms
                     )
-                    if comm_streams is not None and len(comm_streams) == 2:
-                        pipeline_comm_stream, pipeline_comm_stream_wave1 = comm_streams
-                        if can_full_duplex:
-                            pipeline_combine_stream = comm_streams[1]
-                            full_duplex_comm = True
-                        else:
-                            if num_expert_waves >= 3:
-                                logger.warning_once(
-                                    "Post-clamp N-wave comm SMs (%d + %d > %d comm "
-                                    "GreenCtx SMs); serializing D/C onto one comm "
-                                    "GreenCtx stream to guarantee zero cooperative "
-                                    "deadlock.",
-                                    actual_disp_sms,
-                                    actual_comb_sms,
-                                    ep_green_ctx.comm_sms,
+                    if not fits_shared:
+                        logger.warning_once(
+                            "Post-clamp N-wave comm SMs (D=%d, C=%d) exceed "
+                            "shared comm GreenCtx (%d SMs); falling back to "
+                            "high-priority primary comm streams to avoid "
+                            "cudaErrorCooperativeLaunchTooLarge.",
+                            actual_disp_sms,
+                            actual_comb_sms,
+                            ep_green_ctx.comm_sms,
+                        )
+                        ep_green_ctx = None
+                        pipeline_comm_green_sms = None
+                        if callable(get_stream):
+                            try:
+                                pipeline_comm_stream = get_stream(priority=-1, slot=0)
+                                pipeline_comm_stream_wave1 = get_stream(
+                                    priority=-1, slot=1
                                 )
-                            pipeline_combine_stream = pipeline_comm_stream
+                                pipeline_combine_stream = pipeline_comm_stream_wave1
+                                if num_expert_waves >= 3 or use_c_last_split_sms:
+                                    pipeline_last_combine_stream = get_stream(
+                                        priority=-1, slot=2
+                                    )
+                                full_duplex_comm = (
+                                    pipeline_combine_stream is not pipeline_comm_stream
+                                )
+                            except TypeError:
+                                pipeline_comm_stream = get_stream()
+                                pipeline_comm_stream_wave1 = pipeline_comm_stream
+                                pipeline_combine_stream = pipeline_comm_stream
+                        else:
+                            pipeline_comm_stream = torch.cuda.Stream(priority=-1)
+                            pipeline_comm_stream_wave1 = torch.cuda.Stream(priority=-1)
+                            pipeline_combine_stream = pipeline_comm_stream_wave1
+                            full_duplex_comm = True
                     else:
-                        pipeline_comm_stream = ep_green_ctx.comm_stream
-                        pipeline_comm_stream_wave1 = ep_green_ctx.comm_stream
-                        pipeline_combine_stream = ep_green_ctx.comm_stream
-                    pipeline_disp_can_run_combine = (
-                        actual_comb_sms <= ep_green_ctx.comm_sms
-                    )
-                pipeline_moe_stream = ep_green_ctx.compute_stream
-                pipeline_moe_green_sms = ep_green_ctx.compute_sms
-                if callable(get_stream):
-                    try:
-                        pipeline_last_combine_stream = get_stream(priority=-1, slot=2)
-                    except TypeError:
+                        can_full_duplex = (
+                            actual_disp_sms + actual_comb_sms <= ep_green_ctx.comm_sms
+                        )
+                        if comm_streams is not None and len(comm_streams) == 2:
+                            pipeline_comm_stream, pipeline_comm_stream_wave1 = (
+                                comm_streams
+                            )
+                            if can_full_duplex:
+                                pipeline_combine_stream = comm_streams[1]
+                                full_duplex_comm = True
+                            else:
+                                if num_expert_waves >= 3:
+                                    logger.warning_once(
+                                        "Post-clamp N-wave comm SMs (%d + %d > %d comm "
+                                        "GreenCtx SMs); serializing D/C onto one comm "
+                                        "GreenCtx stream to guarantee zero cooperative "
+                                        "deadlock.",
+                                        actual_disp_sms,
+                                        actual_comb_sms,
+                                        ep_green_ctx.comm_sms,
+                                    )
+                                pipeline_combine_stream = pipeline_comm_stream
+                        else:
+                            pipeline_comm_stream = ep_green_ctx.comm_stream
+                            pipeline_comm_stream_wave1 = ep_green_ctx.comm_stream
+                            pipeline_combine_stream = ep_green_ctx.comm_stream
+                        pipeline_disp_can_run_combine = (
+                            actual_comb_sms <= ep_green_ctx.comm_sms
+                        )
+                if ep_green_ctx is not None:
+                    pipeline_moe_stream = ep_green_ctx.compute_stream
+                    pipeline_moe_green_sms = ep_green_ctx.compute_sms
+                    if callable(get_stream):
+                        try:
+                            pipeline_last_combine_stream = get_stream(
+                                priority=-1, slot=2
+                            )
+                        except TypeError:
+                            pipeline_last_combine_stream = torch.cuda.Stream(
+                                priority=-1
+                            )
+                    else:
                         pipeline_last_combine_stream = torch.cuda.Stream(priority=-1)
-                else:
-                    pipeline_last_combine_stream = torch.cuda.Stream(priority=-1)
             elif callable(get_stream):
                 try:
                     pipeline_comm_stream = get_stream(priority=-1, slot=0)

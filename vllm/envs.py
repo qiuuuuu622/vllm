@@ -350,6 +350,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_RDMA_TRAFFIC_CLASS: int | None = None
     VLLM_FLASHINFER_RDMA_NVFP4_GLOBAL_SCALE: float = 256.0
     VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS: int = 0
+    VLLM_FLASHINFER_RDMA_MAX_TOP_K: int = 8
     VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE: bool = False
     VLLM_FLASHINFER_RDMA_LOW_M_SINGLE_WAVE_MAX_TOKENS: int = 0
     VLLM_FLASHINFER_RDMA_LOW_M_SMS: int = 16
@@ -3047,6 +3048,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # batches (e.g. 3072-4096 tokens) fit within GPU memory without OOM.
     "VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS": lambda: int(
         os.getenv("VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS", "0")
+    ),
+    # Maximum top-k supported by FlashInfer RDMA MoE AlltoAll dispatch/combine
+    # kernels (8 or 16; e.g. 16 for Kimi-K3.1-Pro). Also sizes compact RDMA
+    # dispatch buffers during graph capture.
+    "VLLM_FLASHINFER_RDMA_MAX_TOP_K": lambda: int(
+        os.environ.get("VLLM_FLASHINFER_RDMA_MAX_TOP_K", "8").strip() or "8"
     ),
     # Enable the single-batch 2-wave expert-partitioned RDMA decode pipeline
     # (requires FlashInfer `RdmaMoeAlltoAll.combine(..., accumulate=True)`).
