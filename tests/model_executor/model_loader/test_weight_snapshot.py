@@ -174,7 +174,9 @@ def test_code_identity_covers_weight_code_only(tmp_path):
 
 
 def test_env_identity_keeps_weight_switches(monkeypatch):
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", raising=False)
     monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", "1")
+    monkeypatch.setenv("VLLM_K3_SHARDED_MARKOV", "0")
     monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_DIR", "/snapshots")
     monkeypatch.setenv("VLLM_TEST_RAW_SWITCH", "1")
     monkeypatch.setenv("TRITON_CACHE_DIR", "/root/.cache/triton")
@@ -182,16 +184,28 @@ def test_env_identity_keeps_weight_switches(monkeypatch):
     names = frozenset(
         {
             "VLLM_DSV41_MXFP8_KV",
+            "VLLM_K3_SHARDED_MARKOV",
             "VLLM_WEIGHT_SNAPSHOT_DIR",
             "VLLM_TEST_RAW_SWITCH",
             "TRITON_CACHE_DIR",
             "FOO_FLAG",
         }
     )
+    # Strict allowlist keeps only documented weight-shaping switches by default.
     assert env_identity(names) == {
         "VLLM_DSV41_MXFP8_KV": True,
-        "VLLM_TEST_RAW_SWITCH": "1",
+        "VLLM_K3_SHARDED_MARKOV": "0",
+    }
+
+    # Explicit opt-in via VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS hashes extra keys.
+    monkeypatch.setenv(
+        "VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", "VLLM_TEST_RAW_SWITCH, FOO_FLAG"
+    )
+    assert env_identity(names) == {
         "FOO_FLAG": "x",
+        "VLLM_DSV41_MXFP8_KV": True,
+        "VLLM_K3_SHARDED_MARKOV": "0",
+        "VLLM_TEST_RAW_SWITCH": "1",
     }
 
 
@@ -199,11 +213,13 @@ def test_env_identity_excludes_orthogonal_transport_and_probe_envs(monkeypatch):
     """Toggling orthogonal runtime transport/NIC/platform-probe env vars
     (e.g. UCX_NET_DEVICES, VLLM_CONFIDENTIAL_COMPUTE) must preserve the exact
     weight snapshot key, while weight-shaping switches still invalidate it."""
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", raising=False)
     orthogonal = {
         "UCX_NET_DEVICES": ("mlx5_0:1", "all"),
         "UCX_MEMTYPE_CACHE": ("n", "y"),
         "NCCL_IB_HCA": ("mlx5_0", "mlx5_0,mlx5_1"),
         "NCCL_NO_CACHE": ("1", "0"),
+        "VLLM_USE_NCCL_SYMM_MEM": ("0", "1"),
         "VLLM_CONFIDENTIAL_COMPUTE": ("0", "1"),
         "VLLM_NIXL_SIDE_CHANNEL_HOST": ("10.0.0.1", "10.0.0.2"),
         "GLOO_SOCKET_IFNAME": ("eth0", "ib0"),
@@ -216,7 +232,7 @@ def test_env_identity_excludes_orthogonal_transport_and_probe_envs(monkeypatch):
     weight_switches = (
         "VLLM_DSV41_MXFP8_KV",
         "VLLM_HUMMING_MOE_PAD_N",
-        "VLLM_USE_NCCL_SYMM_MEM",
+        "VLLM_HUMMING_FUSED_W13_SILU_MXFP8",
         "VLLM_BATCH_INVARIANT",
     )
     names = frozenset({*orthogonal, *weight_switches})
@@ -225,7 +241,7 @@ def test_env_identity_excludes_orthogonal_transport_and_probe_envs(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("VLLM_DSV41_MXFP8_KV", "1")
     monkeypatch.setenv("VLLM_HUMMING_MOE_PAD_N", "64")
-    monkeypatch.setenv("VLLM_USE_NCCL_SYMM_MEM", "0")
+    monkeypatch.setenv("VLLM_HUMMING_FUSED_W13_SILU_MXFP8", "0")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
 
     baseline_env = env_identity(names)
@@ -1206,6 +1222,352 @@ def test_weight_snapshot_key_excludes_runtime_schedule_flags(tmp_path, monkeypat
     assert identity_key(snap_free) != identity_key(snap_2)
 
 
+def test_weight_snapshot_strict_allowlist_and_legacy_manifest_matching(
+    tmp_path, monkeypatch
+):
+    """Strict allowlist architecture:
+    1. Toggling any runtime/comm/DMA/IPC/overlap/unknown flag preserves the exact
+       snapshot key (both with explicit scanned names and IGNORE_CODE_HASH=1).
+    2. Legacy pre-allowlist manifests carrying old non-allowlisted runtime env
+       keys match cleanly via `orthogonal_env_normalized_identity` and
+       `find_compatible_snapshot`.
+    3. Toggling any genuine weight-shaping flag invalidates the snapshot key and
+       refuses to match mismatched manifests.
+    4. `VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS` provides an explicit opt-in escape
+       hatch for experimental weight-shaping flags.
+    """
+    from vllm.model_executor.model_loader import (
+        weight_snapshot as ws,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot_key as wsk,
+    )
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "model-00001-of-00001.safetensors").write_bytes(b"weights")
+    (ckpt / "config.json").write_text("{}")
+
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", raising=False)
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH", "1")
+
+    runtime_toggles = {
+        "VLLM_AG_PCIE_DMA_CODEC": ("bf16", "fp8"),
+        "VLLM_AG_RS_PCIE_DMA_MIN_KB": ("0", "256"),
+        "VLLM_KIMI_K3_DEFER_LAST_COMBINE": ("3", "2"),
+        "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE": ("0", "1"),
+        "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_MEMSET_OVERLAP": ("0", "1"),
+        "VLLM_PCIE_IPC_EAGER_MAX_ROWS": ("0", "64"),
+        "VLLM_HUMMING_FUSED_W13_AUTO_GATE": ("0", "1"),
+        "VLLM_SOME_FUTURE_SCHEDULER_FLAG": ("0", "1"),
+    }
+    weight_shaping_toggles = {
+        "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT": ("0", "1"),
+        "VLLM_HUMMING_FUSED_W13_SILU_MXFP8": ("0", "1"),
+        "VLLM_HUMMING_INDEXED_FUSED_W13_SILU_MXFP8": ("0", "1"),
+        "VLLM_HUMMING_W2_EXACT_PAD_K": ("0", "1"),
+        "VLLM_KIMI_K3_DSPARK_TP_MXFP8": ("0", "1"),
+        "VLLM_KIMI_K3_MLA_BMM_MXFP8": ("0", "1"),
+        "VLLM_SM120_BF16_LMHEAD": ("0", "1"),
+        "VLLM_SM120_BF16_LMHEAD_REPLACE_WEIGHT": ("0", "1"),
+        "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS": ("0", "1"),
+        "VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED": ("0", "1"),
+        "VLLM_DSV41_ENGRAM_SHARD_WKV": ("0", "1"),
+        "VLLM_DSPARK_MARKOV_W2_QUANT": ("bf16", "fp8"),
+        "VLLM_DSPARK_VOCAB_SHARDED_VERIFY": ("0", "1"),
+        "VLLM_REPLICATE_EMBED": ("0", "1"),
+    }
+
+    for var, (v0, _) in runtime_toggles.items():
+        monkeypatch.setenv(var, v0)
+    for var, (v0, _) in weight_shaping_toggles.items():
+        monkeypatch.setenv(var, v0)
+
+    cfg, model = _serving(PRODUCTION_MODEL)
+    base_id = wsk.snapshot_identity(cfg, model, str(ckpt), "target", "", 8)
+    base_key = identity_key(base_id)
+
+    # 1. None of the runtime/comm/DMA/IPC/overlap/unknown flags appear in env.
+    assert set(base_id["env"]) == set(wsk.WEIGHT_SHAPING_ENV_ALLOWLIST)
+    assert runtime_toggles.keys().isdisjoint(base_id["env"])
+    for var in runtime_toggles:
+        assert wsk._is_orthogonal_runtime_env(var) is True
+    for var in weight_shaping_toggles:
+        assert wsk._is_orthogonal_runtime_env(var) is False
+
+    # Toggling all runtime/DMA/IPC/overlap/future flags keeps the key identical.
+    for var, (_, v1) in runtime_toggles.items():
+        monkeypatch.setenv(var, v1)
+    toggled_id = wsk.snapshot_identity(cfg, model, str(ckpt), "target", "", 8)
+    assert toggled_id == base_id
+    assert identity_key(toggled_id) == base_key
+
+    # Also holds for code-scanned `env_identity(names)`.
+    scanned = frozenset({*runtime_toggles, *weight_shaping_toggles})
+    env_v1 = wsk.env_identity(scanned)
+    assert set(env_v1) == set(weight_shaping_toggles)
+    for var, (v0, _) in runtime_toggles.items():
+        monkeypatch.setenv(var, v0)
+    assert wsk.env_identity(scanned) == env_v1
+
+    # 2. Realistic legacy pre-allowlist manifest (with runtime keys present and
+    # VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED omitted under the old prefix filter)
+    # matches cleanly via `find_compatible_snapshot`.
+    legacy_env = {
+        **base_id["env"],
+        "VLLM_AG_PCIE_DMA_CODEC": "bf16",
+        "VLLM_AG_RS_PCIE_DMA_MIN_KB": 0,
+        "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_MEMSET_OVERLAP": False,
+        "VLLM_KIMI_K3_DEFER_LAST_COMBINE": 3,
+        "VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE": True,
+        "VLLM_PCIE_IPC_EAGER_MAX_ROWS": 32,
+        "VLLM_SOME_FUTURE_SCHEDULER_FLAG": "1",
+    }
+    legacy_env.pop("VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED", None)
+    legacy_identity = {**base_id, "env": legacy_env}
+    assert wsk.orthogonal_env_normalized_identity(
+        legacy_identity
+    ) == wsk.orthogonal_env_normalized_identity(toggled_id)
+
+    snap_root = tmp_path / "snapshots"
+    layout = "deadbeef01234567"
+    legacy_key = identity_key(legacy_identity)
+    assert legacy_key != base_key
+    legacy_path = snap_root / "target" / f"{legacy_key}-{layout}-rank0.json"
+    saved = save_snapshot(
+        legacy_path,
+        _state(w=torch.arange(16, dtype=torch.float32)),
+        {},
+        legacy_identity,
+        OneRank(),
+    )
+    assert saved is not None
+
+    found = ws.find_compatible_snapshot(
+        snap_root / "target", toggled_id, rank=0, layout=layout
+    )
+    assert found is not None
+    assert found[0] == legacy_path
+
+    # 3. Toggling every genuine weight-shaping flag invalidates the key AND
+    # refuses to match the legacy manifest.
+    for var, (v0, v1) in weight_shaping_toggles.items():
+        monkeypatch.setenv(var, v1)
+        changed_id = wsk.snapshot_identity(cfg, model, str(ckpt), "target", "", 8)
+        assert identity_key(changed_id) != base_key, f"{var} must change key"
+        assert (
+            ws.find_compatible_snapshot(
+                snap_root / "target", changed_id, rank=0, layout=layout
+            )
+            is None
+        ), f"{var} must not match legacy manifest"
+        monkeypatch.setenv(var, v0)
+
+    # 4. Escape hatch: `VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS` opts in a brand-new
+    # experimental flag without code changes.
+    monkeypatch.setenv(
+        "VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", "VLLM_EXPERIMENTAL_WEIGHT_PACK"
+    )
+    monkeypatch.setenv("VLLM_EXPERIMENTAL_WEIGHT_PACK", "0")
+    extra_0 = wsk.snapshot_identity(cfg, model, str(ckpt), "target", "", 8)
+    assert extra_0["env"]["VLLM_EXPERIMENTAL_WEIGHT_PACK"] == "0"
+    assert wsk._is_orthogonal_runtime_env("VLLM_EXPERIMENTAL_WEIGHT_PACK") is False
+    # Opting into an extra weight key must not silently reuse legacy manifests
+    # that did not record it.
+    assert (
+        ws.find_compatible_snapshot(
+            snap_root / "target", extra_0, rank=0, layout=layout
+        )
+        is None
+    )
+    monkeypatch.setenv("VLLM_EXPERIMENTAL_WEIGHT_PACK", "1")
+    extra_1 = wsk.snapshot_identity(cfg, model, str(ckpt), "target", "", 8)
+    assert extra_1["env"]["VLLM_EXPERIMENTAL_WEIGHT_PACK"] == "1"
+    assert identity_key(extra_1) != identity_key(extra_0)
+
+
+def test_weight_snapshot_rdma_expert_pipeline_switch_no_prepare_finalize_collision(
+    tmp_path, monkeypatch
+):
+    """Regression test for c33 run 8aa97ef1:
+    Switching `VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE=1` -> `0` with
+    `VLLM_FLASHINFER_RDMA_COMBINE_DTYPE=nvfp4` allocates runtime
+    `prepare_finalize._combine_global_scale` buffers in 1-Wave mode while
+    2-Wave mode leaves `_combine_global_scale=None`.
+
+    Because `FusedMoEPrepareAndFinalize` sets `_exclude_from_weight_snapshot = True`,
+    both modes keep the exact same snapshot key AND tensor inventory (reusing the
+    67GB/226GB weight snapshot without collision), and legacy manifests that already
+    recorded `*.prepare_finalize._combine_global_scale` restore cleanly too.
+    """
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEPrepareAndFinalize,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot as ws,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot_key as wsk,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot_state as wss,
+    )
+    from vllm.model_executor.model_loader import (
+        weight_snapshot_store as store,
+    )
+
+    class FakeRdmaPrepareAndFinalize(FusedMoEPrepareAndFinalize):
+        def __init__(self, with_combine_global_scale: bool) -> None:
+            self._combine_global_scale = (
+                torch.full((4, 8, 1), 1.0, dtype=torch.float32)
+                if with_combine_global_scale
+                else None
+            )
+
+        @property
+        def activation_format(self):
+            return None
+
+        def topk_indices_dtype(self):
+            return None
+
+        def max_num_tokens_per_rank(self):
+            return None
+
+        def num_dispatchers(self):
+            return 1
+
+        def output_is_reduced(self):
+            return True
+
+    def _build_moe_model(
+        *, with_combine_global_scale: bool, weight_val: float
+    ) -> nn.Module:
+        model = nn.Module()
+        routed = nn.Module()
+        routed.w13_weight = nn.Parameter(
+            torch.full((4, 8), weight_val, dtype=torch.float32),
+            requires_grad=False,
+        )
+        pf = FakeRdmaPrepareAndFinalize(with_combine_global_scale)
+        routed.quant_method = SimpleNamespace(
+            moe_kernel=SimpleNamespace(impl=SimpleNamespace(prepare_finalize=pf))
+        )
+        model.routed_experts = routed
+        return model
+
+    # Make CPU tensors pass collect_state's pinned/accelerator filter for unit test.
+    orig_collect = wss.collect_state
+
+    def _collect_all_tensors(model: nn.Module) -> SnapshotState:
+        tensors: dict[str, torch.Tensor] = {}
+        seen: set[int] = set()
+        for name, module in model.named_modules():
+            for attr, value in wss._iter_attrs(module):
+                if attr == "_modules" or attr.startswith("__"):
+                    continue
+                for key, tensor in wss._walk(value, f"{name}/{attr}", 6, seen):
+                    if tensor.numel():
+                        tensors[key] = tensor
+        return SnapshotState(dict(sorted(tensors.items())), {})
+
+    assert orig_collect is not None
+    monkeypatch.setattr(ws, "collect_state", _collect_all_tensors)
+
+    # 1. Snapshot identity stays identical across 2-Wave (EP=1, bf16) vs
+    # 1-Wave (EP=0, nvfp4).
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "model-00001-of-00001.safetensors").write_bytes(b"weights")
+    (ckpt / "config.json").write_text("{}")
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH", "1")
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS", raising=False)
+
+    cfg, model_cfg = _serving(PRODUCTION_MODEL)
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_DTYPE", "bf16")
+    id_2wave = wsk.snapshot_identity(cfg, model_cfg, str(ckpt), "target", "", 8)
+
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_EXPERT_PIPELINE", "0")
+    monkeypatch.setenv("VLLM_FLASHINFER_RDMA_COMBINE_DTYPE", "nvfp4")
+    id_1wave = wsk.snapshot_identity(cfg, model_cfg, str(ckpt), "target", "", 8)
+    assert id_1wave == id_2wave
+    assert identity_key(id_1wave) == identity_key(id_2wave)
+
+    # 2. Save 2-Wave model (no _combine_global_scale), restore into 1-Wave model
+    # (has _combine_global_scale=1.0): zero collision, weight restored, runtime
+    # _combine_global_scale stays untouched.
+    model_2wave = _build_moe_model(with_combine_global_scale=False, weight_val=3.25)
+    state_2wave = _collect_all_tensors(model_2wave)
+    assert list(state_2wave.tensors) == ["routed_experts/_parameters['w13_weight']"]
+
+    snap_root = tmp_path / "snap"
+    path_2wave = snap_root / "target" / "k-rank0.json"
+    saved = save_snapshot(path_2wave, state_2wave, {}, id_2wave, OneRank())
+    assert saved is not None
+
+    model_1wave = _build_moe_model(with_combine_global_scale=True, weight_val=0.0)
+    assert list(_collect_all_tensors(model_1wave).tensors) == list(state_2wave.tensors)
+    ws._restore(model_1wave, path_2wave, read_manifest(path_2wave))
+    assert torch.equal(
+        model_1wave.routed_experts.w13_weight,
+        torch.full((4, 8), 3.25, dtype=torch.float32),
+    )
+    pf_scale = (
+        model_1wave.routed_experts.quant_method.moe_kernel.impl.prepare_finalize._combine_global_scale
+    )
+    assert pf_scale is not None and torch.equal(
+        pf_scale, torch.full((4, 8, 1), 1.0, dtype=torch.float32)
+    )
+
+    # 3. Legacy 1-Wave manifest already on disk containing a stale
+    # `*.prepare_finalize._combine_global_scale` entry restores cleanly into both
+    # 1-Wave and 2-Wave models without false collision.
+    legacy_scale = torch.full((4, 8, 1), 2.0, dtype=torch.float32)
+    legacy_state = SnapshotState(
+        dict(
+            sorted(
+                {
+                    **state_2wave.tensors,
+                    "routed_experts/quant_method.moe_kernel.impl."
+                    "prepare_finalize._combine_global_scale": legacy_scale,
+                }.items()
+            )
+        ),
+        {},
+    )
+    legacy_path = snap_root / "target" / "legacy1wave-rank0.json"
+    assert save_snapshot(legacy_path, legacy_state, {}, id_1wave, OneRank()) is not None
+    legacy_manifest = read_manifest(legacy_path)
+    assert any(".prepare_finalize." in t.key for t in legacy_manifest.tensors)
+
+    target_2wave = _build_moe_model(with_combine_global_scale=False, weight_val=0.0)
+    ws._restore(target_2wave, legacy_path, legacy_manifest)
+    assert torch.equal(
+        target_2wave.routed_experts.w13_weight,
+        torch.full((4, 8), 3.25, dtype=torch.float32),
+    )
+
+    # 4. Real weight shape mismatch is still strictly rejected.
+    bad_manifest = msgspec.structs.replace(
+        legacy_manifest,
+        tensors=[
+            *legacy_manifest.tensors,
+            store.SnapshotTensor(
+                key="routed_experts/_parameters['w2_weight']",
+                device="cpu",
+                shape=[4, 8],
+                stride=[8, 1],
+                dtype="torch.float32",
+                nbytes=128,
+                digest="0" * 64,
+            ),
+        ],
+    )
+    with pytest.raises(ValueError, match="differs from the processed model"):
+        ws._restore(target_2wave, legacy_path, bad_manifest)
+
+
 def test_config_identity_ignore_limits(monkeypatch):
     cfg_a, model_a = _serving(
         PRODUCTION_MODEL,
@@ -1460,6 +1822,10 @@ def test_walk_excludes_distributed_symm_mem_and_marked_runtime_objects(
 
     repo_root = Path(__file__).resolve().parents[3]
     for rel_path, cls_name in (
+        (
+            "vllm/model_executor/layers/fused_moe/modular_kernel.py",
+            "FusedMoEPrepareAndFinalize",
+        ),
         ("vllm/models/kimi_k3/nvidia/ops/latent_moe_tail.py", "KimiK3LatentMoETailOp"),
         ("vllm/v1/attention/ops/dcp.py", "MLADCPManager"),
         ("vllm/v1/attention/ops/cp_common.py", "DirectCPWorkspace"),

@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from math import prod
-from typing import TYPE_CHECKING, Any, final
+from typing import TYPE_CHECKING, Any, ClassVar, final
 
 import torch
 
@@ -265,6 +265,12 @@ class FusedMoEPrepareAndFinalize(ABC):
     * FusedMoEPrepareAndFinalizeModular - this operates on topk ids and weights
     * FusedMoEPrepareAndFinalizeMonolithic - the operates on router_logits
     """
+
+    # Prepare/finalize helpers hold only runtime all-to-all transport buffers,
+    # scratch workspaces, CUDA streams/events, and constant scale buffers (e.g.
+    # FlashInferRdmaPrepareAndFinalize._combine_global_scale) that are freshly
+    # initialized on every load/restore — never checkpoint weights.
+    _exclude_from_weight_snapshot: ClassVar[bool] = True
 
     def post_init_setup(self, fused_experts: "FusedMoEExperts"):
         """Initialize FusedMoEPrepareAndFinalizeModular settings that depend on

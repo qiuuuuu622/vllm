@@ -25,7 +25,7 @@ import torch
 import vllm
 import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig
-from vllm.config.utils import hash_factors
+from vllm.config.utils import hash_factors, normalize_value
 from vllm.platforms import current_platform
 
 VERSION = 9
@@ -92,79 +92,150 @@ _RAW_ENV = re.compile(
     r"""(?:environ\.get|getenv|environ\.setdefault)\(\s*["']([A-Z][A-Z0-9_]*)["']"""
     r"""|environ\[\s*["']([A-Z][A-Z0-9_]*)["']\s*\]"""
 )
-# Orthogonal runtime layers that never shape serialized weight tensors:
-# 1. Filesystem locations, endpoints, device selectors, and host threading.
-_LOCATION_ENV = re.compile(
-    r"(_DIR|_PATH|_HOME|_THREADS|_VISIBLE_DEVICES|_NET_DEVICES"
-    r"|_ADDRESS|_URL|_ENDPOINT|_IP)$"
-    r"|^(LD_PRELOAD|LOCAL_WORLD_SIZE|CUDA_DEVICE_ORDER|HIP_DEVICE_ORDER"
-    r"|ZE_AFFINITY_MASK|WINDIR"
-    r"|KMP_BLOCKTIME|KMP_TPAUSE|VLLM_OMP_NUM_THREADS_SET_BY_VLLM"
-    r"|VLLM_CPU_OMP_THREADS_BIND|VLLM_CPU_NUM_OF_RESERVED_CPU"
-    r"|VLLM_CPU_SIM_MULTI_NUMA|VLLM_PROCESS_NAME_PREFIX"
-    r"|VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER)$"
-)
-# 2. Network, RDMA, collective, and KV-transfer transport fabric namespaces.
-_TRANSPORT_ENV = re.compile(
-    r"^(UCX|NCCL|RCCL|HCCL|XCCL|NIXL|GLOO|MC|MOONCAKE|MLX5|IBV"
-    r"|VLLM_NIXL|VLLM_NCCL|VLLM_MOONCAKE|VLLM_P2P|VLLM_WEIGHT_CACHE_RDMA"
-    r"|VLLM_DISTRIBUTED|VLLM_ALLREDUCE|VLLM_PCIE_IPC|VLLM_PCIE_DMA"
-    r"|VLLM_AG_RS_PCIE_DMA|VLLM_TP_AG_RS|VLLM_FLASHINFER_RDMA)_"
-)
-# 3. Runtime-only host/platform probes, diagnostics, and loader I/O knobs.
-_RUNTIME_PROBE_ENV = re.compile(
-    r"^(VLLM_CONFIDENTIAL_COMPUTE|VLLM_WSL2_ENABLE_PIN_MEMORY"
-    r"|VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S"
-    r"|VLLM_LOG_MODEL_INSPECTION|VLLM_GC_DEBUG|VLLM_ENABLE_CUDAGRAPH_GC"
-    r"|VLLM_GPU_SYNC_CHECK|VLLM_FASTSAFETENSORS_QUEUE_SIZE"
-    r"|TRITON_PRINT_AUTOTUNING)$"
-    r"|^VLLM_WEIGHT_SNAPSHOT_"
-)
-# Explicit fallback list of weight-layout-shaping env vars checked via
-# `os.environ.get(...)` when `VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH=1` skips
-# scanning `_CODE_SCOPE` (covers any raw or unregistered switches missing from
-# `envs.compile_factors()`).
-_WEIGHT_SHAPING_ENV_FALLBACK: tuple[str, ...] = (
-    "VLLM_HUMMING_INDEXED_FUSED_W13_SILU_MXFP8",
-    "VLLM_HUMMING_W2_EXACT_PAD_K",
-    "VLLM_HUMMING_FUSED_W13_SILU_MXFP8",
-    "VLLM_HUMMING_MOE_PAD_N",
-    "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT",
-    "VLLM_KIMI_K3_DSPARK_TP_MXFP8",
-    "VLLM_KIMI_K3_MLA_BMM_MXFP8",
-    "VLLM_K3_SHARDED_MARKOV",
-    "VLLM_DSV41_ENGRAM_SHARD_WKV",
-    "VLLM_DSPARK_MARKOV_W2_QUANT",
-    "VLLM_SM120_BF16_LMHEAD_REPLACE_WEIGHT",
-)
-# Env vars inside runtime-scheduling prefixes (`VLLM_KIMI_K3_*`,
-# `VLLM_FLASHINFER_*`) that DO shape or release loaded weight tensors and must
-# remain part of the weight-snapshot identity.
-_WEIGHT_SHAPING_ENV_ALLOWLIST: frozenset[str] = frozenset(
+# Strict allowlist of environment variables that genuinely alter saved weight
+# tensors, shapes, dtypes, layouts, packing, sharding, quantization, or
+# exported model attributes.
+#
+# Everything outside this allowlist (all runtime/comm/transport/DMA/IPC/overlap/
+# scheduler/profiler/warmup/autotune/diagnostic flags, including future flags)
+# is automatically excluded from snapshot identity and stripped by
+# `orthogonal_env_normalized_identity()` when matching legacy manifests.
+#
+# Escape hatch: set `VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS=FOO,BAR` to include
+# additional experimental weight-shaping flags without editing this file.
+WEIGHT_SHAPING_ENV_ALLOWLIST: frozenset[str] = frozenset(
     {
-        *_WEIGHT_SHAPING_ENV_FALLBACK,
+        # --- Humming MoE & linear weight layout, packing, padding & quant ---
+        # Pair-interleaves gate/up w13 weights and scales for fused epilogue.
+        "VLLM_HUMMING_FUSED_W13_SILU_MXFP8",
+        "VLLM_HUMMING_INDEXED_FUSED_W13_SILU_MXFP8",
+        # Pads W2 K-dim to 32-multiple (e.g. K=288) instead of 64-multiple.
+        "VLLM_HUMMING_W2_EXACT_PAD_K",
+        # Rounds/pads Humming MoE hidden & intermediate N/K dimensions.
+        "VLLM_HUMMING_MOE_PAD_N",
+        # Overrides Humming weight/input quantization schemas at load time.
+        "VLLM_HUMMING_INPUT_QUANT_CONFIG",
+        "VLLM_HUMMING_ONLINE_QUANT_CONFIG",
+        # Disables w13 pair-interleaving and alters Humming weight prep.
+        "VLLM_HUMMING_USE_F16_ACCUM",
+        # Selects Humming MoE GEMM layout (indexed vs grouped_*), gating w13
+        # pair-interleaving and padding.
+        "VLLM_HUMMING_MOE_GEMM_TYPE",
+        # --- Kimi-K3 / DeepSeek-V4(.1) / DSpark / Step5 sharding & quant ---
+        # TP-shards vs replicates SP shared-expert weights.
+        "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT",
+        "VLLM_STEP5_SHARD_SP_SHARED_EXPERT",
+        # TP row-splits + online-MXFP8-quantizes Kimi-K3 DSpark context proj.
+        "VLLM_KIMI_K3_DSPARK_TP_MXFP8",
+        # Builds & stores MXFP8 W_UK_T_mxfp8 / W_UV_mxfp8 BMM weight tensors.
+        "VLLM_KIMI_K3_MLA_BMM_MXFP8",
+        # Raw switch toggling sharded vs replicated DSpark Markov buffers.
+        "VLLM_K3_SHARDED_MARKOV",
+        # Shards DeepSeek-V4.1 Engram wkv projection weights across TP ranks.
+        "VLLM_DSV41_ENGRAM_SHARD_WKV",
+        # Changes whether early DSV4.1 decoder layers hold full vs TP weights.
+        "VLLM_DSV41_TOKEN_PARALLEL",
+        # Selects SM12x MXFP8 KV record / sparse MLA scale setup.
+        "VLLM_DSV41_MXFP8_KV",
+        # Post-load bf16 vs per-row fp8 quantization of DSpark markov_w2.
+        "VLLM_DSPARK_MARKOV_W2_QUANT",
+        # Skips _markov_w2_fp8 creation and alters vocab-sharded DSpark state.
+        "VLLM_DSPARK_VOCAB_SHARDED_VERIFY",
+        # Merges vs separates shared-expert weights into DeepGemmMegaMoEExperts.
+        "VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION",
+        # Builds embed_tokens with disable_tp=True (full [V, H] vs [V/TP, H]).
+        "VLLM_REPLICATE_EMBED",
+        # Changes MLA Q-projection weight sharding under DCP.
+        "VLLM_DCP_Q_REPLICATE",
+        # Changes layer assignment per pipeline stage.
+        "VLLM_PP_LAYER_PARTITION",
+        # --- CUDA / SM120 / FlashInfer / DeepGEMM / Quant & Kernel selection ---
+        # Mode 1/3 allocates transposed contiguous layer._weight_t [K, N].
+        "VLLM_SM120_BF16_LMHEAD",
+        # Replaces untied lm_head.weight storage with transposed NN view.
+        "VLLM_SM120_BF16_LMHEAD_REPLACE_WEIGHT",
+        # Frees full expert weight storage after localization sharding (note:
+        # VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_MEMSET_OVERLAP only passes a
+        # runtime CUDA stream and does NOT alter saved weights).
         "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS",
+        # Preprocesses & rebinds MoE weights into TransformedCakeMegaWeights.
+        "VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED",
+        # Online-requantizes block-FP8 routed experts to MXFP4 at load time.
+        "VLLM_FP8_MOE_REQUANT",
+        "VLLM_FP8_MOE_REQUANT_ACT",
+        # Dequantizes MXFP4/MXFP8 emulation weights to BF16/FP16 at load time.
+        "VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD",
+        "VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD",
+        # Switches B12X FP4 MoE backend & weight prep to A16W4 path.
+        "VLLM_B12X_MOE_FP4_FORCE_A16",
+        # Selects FlashInfer block-scale FP8 linear kernel & scale layout.
+        "VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER",
+        # Selects DeepGEMM vs CUTLASS/Triton FP8 weight & scale layouts.
+        "VLLM_USE_DEEP_GEMM",
+        "VLLM_MOE_USE_DEEP_GEMM",
+        "VLLM_USE_DEEP_GEMM_E8M0",
+        "VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES",
+        # Selects FlashInfer MXINT4 MoE weight packing.
+        "VLLM_USE_FLASHINFER_MOE_INT4",
+        # Selects Triton vs CUDA AWQ weight layout/dequant path.
+        "VLLM_USE_TRITON_AWQ",
+        # Alters NVFP4 MoE expert prep/scale path under DeepEP LL.
+        "VLLM_DEEPEPLL_NVFP4_DISPATCH",
+        # Overrides linear/MoE/LM-head kernel selection (weight packing/layout).
+        "VLLM_BATCH_INVARIANT",
+        "VLLM_DISABLED_KERNELS",
+        "VLLM_STRICT_QUANT_SCHEME",
+        # Alters online-quantized layer construction & reload weight layout.
+        "VLLM_RELOAD_MODE",
+        # --- ROCm / CPU / XPU weight padding, preshuffling & prepacking ---
+        "VLLM_ROCM_FP8_PADDING",
+        "VLLM_ROCM_MOE_PADDING",
+        "VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM",
+        "VLLM_ROCM_MUSE_MOE_ONLINE_QUANT",
+        "VLLM_ROCM_USE_AITER",
+        "VLLM_ROCM_USE_AITER_LINEAR",
+        "VLLM_ROCM_USE_AITER_LINEAR_HIPBMM",
+        "VLLM_ROCM_USE_AITER_MOE",
+        "VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4",
+        "VLLM_ROCM_USE_AITER_MOE_SITUV2",
+        "VLLM_ROCM_USE_AITER_FP8BMM",
+        "VLLM_ROCM_USE_AITER_FP4BMM",
+        "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS",
+        "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA",
+        "VLLM_ROCM_USE_SKINNY_GEMM",
+        "AITER_SITUV2_A4W4",
+        "AITER_SITUV2_A4W4_FP8_INTER",
+        "AITER_SITUV2_A8W4",
+        "VLLM_CPU_INT4_W4A8",
+        "VLLM_XPU_INC_WNA16_BACKEND",
+        "VLLM_ZENTORCH_WEIGHT_PREPACK",
     }
 )
-# 4. Pure runtime execution, overlap, and scheduling switches that never alter
-# loaded/processed weight tensors (weight-shaping exceptions stay in
-# `_WEIGHT_SHAPING_ENV_ALLOWLIST`).
-_RUNTIME_SCHEDULE_ENV = re.compile(
-    r"^(VLLM_KIMI_K3_|VLLM_FLASHINFER_|VLLM_ASYNC_OUTPUT_"
-    r"|VLLM_UNIPROC_ASYNC_OUTPUT_|FLASHINFER_(?:RDMA_|SM120_))"
-    r"|^VLLM_MOE_SHARED_EXPERT_OVERLAP_TAIL_COMBINE$"
-)
+_WEIGHT_SHAPING_ENV_ALLOWLIST: frozenset[str] = WEIGHT_SHAPING_ENV_ALLOWLIST
+# Allowlisted keys that legacy blacklist-era manifests omitted under the old
+# `VLLM_FLASHINFER_*` prefix exclusion. Normalized when equal to their default
+# in `orthogonal_env_normalized_identity()` so existing `/dev/shm` snapshots
+# match cleanly without a cold reload while non-default values still bust.
+_LEGACY_OMITTED_ALLOWLIST_DEFAULTS: dict[str, Any] = {
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_UNIFIED": False,
+}
+
+
+def _effective_weight_shaping_allowlist() -> frozenset[str]:
+    """Allowlist of weight-shaping env vars plus operator opt-in keys."""
+    extra = envs.VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS
+    if not extra:
+        return WEIGHT_SHAPING_ENV_ALLOWLIST
+    return WEIGHT_SHAPING_ENV_ALLOWLIST | frozenset(extra)
+
+
+def _is_weight_shaping_env(name: str) -> bool:
+    return name in _effective_weight_shaping_allowlist()
 
 
 def _is_orthogonal_runtime_env(name: str) -> bool:
-    if name in _WEIGHT_SHAPING_ENV_ALLOWLIST:
-        return False
-    return bool(
-        _LOCATION_ENV.search(name)
-        or _TRANSPORT_ENV.search(name)
-        or _RUNTIME_PROBE_ENV.search(name)
-        or _RUNTIME_SCHEDULE_ENV.search(name)
-    )
+    """True for every env var outside the strict weight-shaping allowlist."""
+    return not _is_weight_shaping_env(name)
 
 
 def checkpoint_identity(src: str) -> list[tuple]:
@@ -231,41 +302,42 @@ def code_identity(package: Path) -> tuple[str, frozenset[str]]:
     return digest.hexdigest(), frozenset(names)
 
 
-def env_identity(names: frozenset[str] | None) -> dict[str, Any]:
-    """Values of the environment variables the weight code names.
+def _resolve_env_value(
+    name: str,
+    compiled: dict[str, Any],
+    known: dict[str, Any],
+) -> Any:
+    if name in compiled:
+        return compiled[name]
+    if name in known:
+        return normalize_value(known[name]())
+    return os.environ.get(name)
 
-    Drops orthogonal runtime layers (locations, transport fabrics, and
-    host/platform probes) uniformly for both registered and raw env vars, and
-    follows `envs.compile_factors()` for remaining vLLM variables.
+
+def env_identity(names: frozenset[str] | None) -> dict[str, Any]:
+    """Values of allowlisted weight-shaping environment variables.
+
+    Uses a strict allowlist (`WEIGHT_SHAPING_ENV_ALLOWLIST`, plus any explicit
+    `VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS` opt-ins) so pure runtime, comm,
+    transport, DMA, IPC, overlap, scheduler, profiler, warmup, and unknown
+    future flags never invalidate weight snapshots.
 
     When `names` is None (`VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH=1`), skips
-    the codebase scan and hashes all non-orthogonal `envs.compile_factors()`
-    entries plus `_WEIGHT_SHAPING_ENV_FALLBACK` so weight-layout changes never
-    reuse a stale snapshot.
+    the codebase scan and hashes the full allowlist. When `names` is provided,
+    hashes `names & WEIGHT_SHAPING_ENV_ALLOWLIST` plus any explicit
+    `VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS`.
     """
     compiled = envs.compile_factors()
+    known = envs.environment_variables
+    extra = frozenset(envs.VLLM_WEIGHT_SNAPSHOT_EXTRA_ENV_KEYS)
     if names is None:
-        values: dict[str, Any] = {
-            name: compiled[name]
-            for name in sorted(compiled)
-            if not _is_orthogonal_runtime_env(name)
-        }
-        for name in _WEIGHT_SHAPING_ENV_FALLBACK:
-            if name not in values and not _is_orthogonal_runtime_env(name):
-                values[name] = os.environ.get(name)
-        return values
-
-    known = set(envs.environment_variables)
-    values = {}
-    for name in sorted(names):
-        if _is_orthogonal_runtime_env(name):
-            continue
-        if name in known:
-            if name in compiled:
-                values[name] = compiled[name]
-        else:
-            values[name] = os.environ.get(name)
-    return values
+        selected = WEIGHT_SHAPING_ENV_ALLOWLIST | extra
+    else:
+        selected = (names & WEIGHT_SHAPING_ENV_ALLOWLIST) | extra
+    return {
+        name: _resolve_env_value(name, compiled, known)
+        for name in sorted(selected)
+    }
 
 
 def _select(factors: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
@@ -399,23 +471,29 @@ def identity_key(identity: dict[str, Any]) -> str:
 
 
 def orthogonal_env_normalized_identity(identity: dict[str, Any]) -> dict[str, Any]:
-    """Return a shallow copy of `identity` with orthogonal runtime env keys stripped.
+    """Return a shallow copy of `identity` keeping only allowlisted weight-shaping envs.
 
-    Allows snapshots written before new orthogonal env prefixes were excluded
-    (e.g. `VLLM_DISTRIBUTED_*`, `VLLM_ALLREDUCE_*`) to match cleanly under
+    Allows legacy snapshots written before the strict allowlist (carrying
+    runtime/comm/DMA/IPC/overlap/scheduler env vars) to match cleanly under
     `VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH=1` without weakening any
     weight-shaping field check.
     """
     env = identity.get("env")
     if not isinstance(env, dict):
         return identity
+    allowlist = _effective_weight_shaping_allowlist()
+    normalized_env = {
+        name: value for name, value in env.items() if name in allowlist
+    }
+    for name, default_val in _LEGACY_OMITTED_ALLOWLIST_DEFAULTS.items():
+        if (
+            name in allowlist
+            and normalized_env.get(name, default_val) == default_val
+        ):
+            normalized_env.pop(name, None)
     return {
         **identity,
-        "env": {
-            name: value
-            for name, value in env.items()
-            if not _is_orthogonal_runtime_env(name)
-        },
+        "env": normalized_env,
     }
 
 
