@@ -566,6 +566,63 @@ def test_warmup_kernels_records_encoder_only_serving_warmup_before_compile(
     ]
 
 
+def test_warmup_kernels_skips_triton_specialization_when_env_set(
+    monkeypatch, caplog_vllm
+):
+    """VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP=1 disables TritonLaunchRecorder
+    recording and skips cross-rank specialization all_gather/compile."""
+    recorded_enabled: list[bool] = []
+    compile_args: list[object] = []
+
+    class FakeRecorder:
+        def __init__(self, enabled: bool = True) -> None:
+            self.enabled = enabled
+            recorded_enabled.append(enabled)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+        def compile(self, all_gather=None) -> int:
+            compile_args.append(all_gather)
+            return 0
+
+    monkeypatch.setenv("VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP", "1")
+    monkeypatch.setattr(warmup, "HAS_TRITON", True)
+    monkeypatch.setattr(warmup, "TritonLaunchRecorder", FakeRecorder)
+    monkeypatch.setattr(
+        warmup,
+        "_tp_all_gather",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("_tp_all_gather must not run when recorder is disabled")
+        ),
+    )
+    monkeypatch.setattr(warmup, "_warmup_kernels", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.serving_warmup.run_serving_warmup",
+        lambda *a, **kw: True,
+    )
+
+    runner = SimpleNamespace(
+        adaptive_verification=None,
+        rejection_sampler=None,
+        speculator=None,
+        speculative_config=None,
+        is_dsv41_encoder_only_prefill=True,
+        vllm_config=SimpleNamespace(
+            is_dsv41_encoder_only_prefill=True,
+            kernel_config=SimpleNamespace(enable_jit_warmup=True),
+        ),
+    )
+
+    warmup.warmup_kernels(runner, MagicMock(), MagicMock())
+    assert recorded_enabled == [False]
+    assert compile_args == [None]
+    assert "VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP=1" in caplog_vllm.text
+
+
 def _attach_mm_warmup(
     runner: SimpleNamespace,
     *,

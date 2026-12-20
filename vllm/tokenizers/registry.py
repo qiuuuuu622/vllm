@@ -314,9 +314,16 @@ def cached_tokenizer_from_config(model_config: "ModelConfig", **kwargs):
         if code_revision is not None:
             kwargs.setdefault("code_revision", code_revision)
 
+    # `resolve_tokenizer_args` treats "draft" identically to "generate"
+    # (both set truncation_side="left"). Normalize so speculative draft
+    # ModelConfig initialization hits the target's cached tokenizer instead of
+    # loading slow tokenizers twice in MainProcess.
+    runner_type: "RunnerType" = (
+        "generate" if model_config.runner_type == "draft" else model_config.runner_type
+    )
     return cached_get_tokenizer(
         model_config.tokenizer,
-        runner_type=model_config.runner_type,
+        runner_type=runner_type,
         tokenizer_mode=model_config.tokenizer_mode,
         revision=model_config.tokenizer_revision,
         trust_remote_code=model_config.trust_remote_code,

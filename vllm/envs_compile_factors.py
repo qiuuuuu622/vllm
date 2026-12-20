@@ -781,6 +781,26 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_WARM_POOL_SOCKET": "Warm-pool control socket (unregistered).",
     # Locations and caching switches.
     "VLLM_WEIGHT_SNAPSHOT_DIR": "Where processed-weight snapshots live.",
+    "VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH": "Opt-in weight snapshot key "
+    "relaxation skipping the source code walk while retaining checkpoint, "
+    "config, platform, weight-shaping env vars, and layout digest checks; "
+    "does not alter compiled graphs, kernels, or processed weights.",
+    "VLLM_WEIGHT_SNAPSHOT_IGNORE_LIMITS": "Opt-in weight snapshot key "
+    "relaxation omitting scheduler token/sequence limits while keeping model "
+    "layout digest and tensor shape checks; does not alter compiled graphs, "
+    "kernels, or processed weights.",
+    "VLLM_WEIGHT_SNAPSHOT_READ_CHUNK_MB": "Pinned host staging chunk size in "
+    "MiB for weight snapshot GPU restore I/O; does not alter compiled graphs, "
+    "kernels, or processed weights.",
+    "VLLM_WEIGHT_SNAPSHOT_PINNED_SLOTS": "Number of pinned host ring-buffer "
+    "slots for weight snapshot GPU restore I/O; does not alter compiled "
+    "graphs, kernels, or processed weights.",
+    "VLLM_WEIGHT_SNAPSHOT_READ_THREADS": "Host reader thread count for weight "
+    "snapshot GPU restore I/O; does not alter compiled graphs, kernels, or "
+    "processed weights.",
+    "VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP": "Opt-in startup switch to skip "
+    "TritonLaunchRecorder specialization pre-compilation during warmup; does "
+    "not alter compiled graphs, kernels, or processed weights.",
     "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S": "Time budget for collapsing Engram "
     "host tables into huge pages.",
     "VLLM_ENGRAM_CUMEM_POSIX_FD": "Whether DP-shared Engram host tables use "

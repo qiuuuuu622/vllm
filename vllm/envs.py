@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     VLLM_FASTSAFETENSORS_QUEUE_SIZE: int = 0
     VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
+    VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP: bool = False
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
@@ -204,6 +205,11 @@ if TYPE_CHECKING:
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
     VLLM_WEIGHT_SNAPSHOT_DIR: str | None = None
+    VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH: bool = False
+    VLLM_WEIGHT_SNAPSHOT_IGNORE_LIMITS: bool = False
+    VLLM_WEIGHT_SNAPSHOT_READ_CHUNK_MB: int = 32
+    VLLM_WEIGHT_SNAPSHOT_PINNED_SLOTS: int = 12
+    VLLM_WEIGHT_SNAPSHOT_READ_THREADS: int = 8
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
     VLLM_MLA_DISABLE: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
@@ -1743,6 +1749,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TRITON_JIT_WARMUP_NUM_THREADS": lambda: int(
         os.getenv("VLLM_TRITON_JIT_WARMUP_NUM_THREADS", "4")
     ),
+    # Opt-in fast startup switch: skip TritonLaunchRecorder recording and
+    # cross-rank specialization pre-compilation during scheduled warmup.
+    # Kernels still JIT compile on demand if an unseen specialization hits.
+    "VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP": lambda: (
+        os.getenv("VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP", "0").strip().lower()
+        in ("1", "true")
+    ),
     # If set, allow loading or unloading lora adapters in runtime,
     "VLLM_ALLOW_RUNTIME_LORA_UPDATING": lambda: (
         os.environ.get("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "0").strip().lower()
@@ -2176,6 +2189,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Configuration-specific rank manifests share identical payloads.
     # Record with a writable mount; reuse matching snapshots from a read-only mount.
     "VLLM_WEIGHT_SNAPSHOT_DIR": lambda: os.getenv("VLLM_WEIGHT_SNAPSHOT_DIR"),
+    # Opt-in fast-restart switch: skip hashing vLLM Python/extension sources
+    # when computing the weight snapshot identity. Checkpoint, config,
+    # platform, weight-shaping env vars, layout digest, and exact tensor
+    # shape/stride/dtype checks remain enforced.
+    "VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH": lambda: (
+        os.getenv("VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH", "0").strip().lower()
+        in ("1", "true")
+    ),
+    # Opt-in fast-restart switch: omit scheduler max_num_batched_tokens and
+    # max_num_seqs from the weight snapshot identity so tuning sweeps share
+    # snapshots whenever the model tensor layout digest is unchanged.
+    "VLLM_WEIGHT_SNAPSHOT_IGNORE_LIMITS": lambda: (
+        os.getenv("VLLM_WEIGHT_SNAPSHOT_IGNORE_LIMITS", "0").strip().lower()
+        in ("1", "true")
+    ),
+    # Pinned host staging chunk size in MiB (clamped to 1..64) for weight
+    # snapshot GPU restore I/O.
+    "VLLM_WEIGHT_SNAPSHOT_READ_CHUNK_MB": lambda: int(
+        os.getenv("VLLM_WEIGHT_SNAPSHOT_READ_CHUNK_MB", "32")
+    ),
+    # Number of pinned host ring-buffer slots for weight snapshot GPU restore.
+    "VLLM_WEIGHT_SNAPSHOT_PINNED_SLOTS": lambda: int(
+        os.getenv("VLLM_WEIGHT_SNAPSHOT_PINNED_SLOTS", "12")
+    ),
+    # Host reader thread count for weight snapshot GPU restore.
+    "VLLM_WEIGHT_SNAPSHOT_READ_THREADS": lambda: int(
+        os.getenv("VLLM_WEIGHT_SNAPSHOT_READ_THREADS", "8")
+    ),
     # Controls the maximum number of requests to handle in a
     # single asyncio task when processing per-token outputs in the
     # V1 AsyncLLM interface. It is applicable when handling a high
