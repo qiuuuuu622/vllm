@@ -909,14 +909,18 @@ def test_cublas_mxfp8_cutlass_linear_zero_copy_bit_exact_and_guards(
         "test_mxfp8_swizzled_mod",
         "vllm/model_executor/layers/fusion/mxfp8_swizzled.py",
     )
-    mxfp8_utils = sys.modules.get(
-        "vllm.model_executor.layers.quantization.utils.mxfp8_utils"
-    )
-    if mxfp8_utils is None:
+    try:
+        mxfp8_utils = importlib.import_module(
+            "vllm.model_executor.layers.quantization.utils.mxfp8_utils"
+        )
+    except Exception:
         mxfp8_utils = _load_module_direct(
-            "test_mxfp8_utils_mod",
+            "vllm.model_executor.layers.quantization.utils.mxfp8_utils",
             "vllm/model_executor/layers/quantization/utils/mxfp8_utils.py",
         )
+        sys.modules[
+            "vllm.model_executor.layers.quantization.utils.mxfp8_utils"
+        ] = mxfp8_utils
 
     class _FakeKernel:
         def input_quant_key(self):
