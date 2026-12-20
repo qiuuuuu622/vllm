@@ -3354,6 +3354,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # - "split": splits shared_experts (including TP-sharded SP MLPs) into
     #   Phase 1 (sp_all_gather + w13 + act) overlapped with SM-capped dispatch
     #   and Phase 2 (w2 + sp_reduce_scatter) overlapped with SM-capped combine.
+    # - "hook_split" (aliases: "hook", "zero_sm_split"): zero-SM single-stream
+    #   hook overlap on primary compute_stream (pair with FlashInfer
+    #   FLASHINFER_RDMA_HOOK_DEFER_FLUSH=1). Runs dispatch SEND (~10-14us, exits
+    #   all SMs) -> shared_experts Phase 1 (full 188 SMs, incl. !71 SP-AG MXFP8)
+    #   -> dispatch RECV -> Humming routed experts (full 188 SMs) -> combine SEND
+    #   (~12-16us, exits all SMs) -> shared_experts Phase 2 (full 188 SMs) ->
+    #   combine RECV. Zero SM caps, zero stream fork/join, zero GreenCtx.
+    # - "hook_combine" (aliases: "hook_combine_only", "zero_sm_combine"): zero-SM
+    #   single-stream hook overlap for combine only (full-SM dispatch -> Humming
+    #   -> combine SEND -> whole shared_experts on full 188 SMs -> combine RECV).
     # Strictly 0-ULP bit-identical and FULL CUDA Graph compatible.
     "VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE": lambda: (
         os.environ.get("VLLM_FLASHINFER_RDMA_1WAVE_SHARED_OVERLAP_MODE", "")
