@@ -260,6 +260,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             quantization_config=cls.draft_quantization_config(spec),
             enforce_eager=target.enforce_eager,
             max_logprobs=target.max_logprobs,
+            skip_tokenizer_init=target.skip_tokenizer_init,
             hf_overrides=draft_hf_overrides,
             config_format=target.config_format,
         )

@@ -2355,6 +2355,8 @@ class EngineArgs:
         self,
         usage_context: UsageContext | None = None,
         headless: bool = False,
+        *,
+        rust_engine_only: bool = False,
     ) -> VllmConfig:
         """Create the VllmConfig.
 
@@ -2368,6 +2370,34 @@ class EngineArgs:
         device_config = DeviceConfig(device=cast(Device, current_platform.device_type))
 
         current_platform.validate_environ(self.fail_on_environ_validation)
+
+        # Capture whether --reasoning-config was explicitly requested before
+        # _set_default_reasoning_config_args() auto-creates one from
+        # --reasoning-parser (which vllm-rs forwards automatically).
+        explicit_reasoning_config = self.reasoning_config is not None
+        rust_headless_mode = (
+            envs.VLLM_USE_RUST_FRONTEND
+            and (headless or rust_engine_only)
+            and envs.VLLM_RUST_HEADLESS_SKIP_TOKENIZER
+        )
+        early_rust_skip_applied = False
+        if (
+            rust_headless_mode
+            and not self.skip_tokenizer_init
+            and self.language_model_only
+            and self._rust_headless_skip_tokenizer_block_reason(
+                model_config=None,
+                explicit_reasoning_config=explicit_reasoning_config,
+            )
+            is None
+        ):
+            self.skip_tokenizer_init = True
+            early_rust_skip_applied = True
+            logger.info(
+                "Skipping Python tokenizer initialization on RustFrontend "
+                "headless engine (VLLM_RUST_HEADLESS_SKIP_TOKENIZER=1, "
+                "language_model_only=True)."
+            )
 
         # Check if the model is a speculator and override model/tokenizer/config
         # BEFORE creating ModelConfig, so the config is created with the target model
@@ -2676,6 +2706,27 @@ class EngineArgs:
         if self.tokens_only and not model_config.skip_tokenizer_init:
             model_config.skip_tokenizer_init = True
             logger.info("Skipping tokenizer initialization for tokens-only mode.")
+        elif (
+            rust_headless_mode
+            and not early_rust_skip_applied
+            and not model_config.skip_tokenizer_init
+        ):
+            block_reason = self._rust_headless_skip_tokenizer_block_reason(
+                model_config=model_config,
+                explicit_reasoning_config=explicit_reasoning_config,
+            )
+            if block_reason is None:
+                model_config.skip_tokenizer_init = True
+                logger.info(
+                    "Skipping Python tokenizer initialization on RustFrontend "
+                    "headless engine (VLLM_RUST_HEADLESS_SKIP_TOKENIZER=1)."
+                )
+            else:
+                logger.info(
+                    "Keeping Python tokenizer enabled on RustFrontend "
+                    "headless engine despite VLLM_RUST_HEADLESS_SKIP_TOKENIZER=1: %s.",
+                    block_reason,
+                )
 
         parallel_config = ParallelConfig(
             pipeline_parallel_size=self.pipeline_parallel_size,
@@ -3255,6 +3306,28 @@ class EngineArgs:
                 "disabling it for V1 backend."
             )
             self.enable_prefix_caching = False
+
+    def _rust_headless_skip_tokenizer_block_reason(
+        self,
+        model_config: ModelConfig | None,
+        *,
+        explicit_reasoning_config: bool,
+    ) -> str | None:
+        """Return a reason to keep the Python tokenizer on a RustFrontend
+        headless engine, or None when skipping it is safe."""
+        if explicit_reasoning_config:
+            return "explicit reasoning_config is enabled"
+        if self.tokenizer_mode == "ergo":
+            return "tokenizer_mode='ergo' requires Python tokenizer"
+        soc = self.structured_outputs_config
+        if soc is not None and (
+            getattr(soc, "reasoning_parser", "")
+            or getattr(soc, "reasoning_parser_plugin", "")
+        ):
+            return "structured_outputs_config configures a Python reasoning parser"
+        if model_config is not None and model_config.supports_multimodal_inputs:
+            return "active multimodal inputs require Python tokenizer"
+        return None
 
     def _set_default_reasoning_config_args(self):
         if not self.reasoning_parser:

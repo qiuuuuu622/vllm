@@ -1493,6 +1493,36 @@ class Worker(WorkerBase):
     def reset_encoder_cache(self) -> None:
         self.model_runner.reset_encoder_cache()
 
+    def hot_reload_tune(
+        self,
+        env_updates: dict[str, str | None] | str | None = None,
+        reload_modules: list[str] | str | None = None,
+        recapture_cudagraphs: bool | str = False,
+        recapture_modes: list[str] | str | None = None,
+        *,
+        _skip_env_reload_pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Apply live env updates, allowlisted module reloads, and optional
+        CUDA graph recapture in-process without restarting the worker."""
+        from vllm.v1.worker.gpu.hot_reload_capture import (
+            recapture_gpu_worker_cudagraphs,
+        )
+        from vllm.v1.worker.hot_reload import apply_process_hot_reload
+
+        return apply_process_hot_reload(
+            env_updates=env_updates,
+            reload_modules=reload_modules,
+            recapture_cudagraphs=recapture_cudagraphs,
+            recapture_modes=recapture_modes,
+            recapture_fn=lambda modes: recapture_gpu_worker_cudagraphs(
+                self, modes
+            ),
+            role="gpu_worker",
+            rank=self.rank,
+            local_rank=self.local_rank,
+            skip_env_reload_pid=_skip_env_reload_pid,
+        )
+
     def get_model(self) -> nn.Module:
         return self.model_runner.get_model()
 

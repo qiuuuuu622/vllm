@@ -2498,7 +2498,11 @@ class VllmConfig:
         if not self.instance_id:
             self.instance_id = random_uuid()[:5]
 
-        if self.reasoning_config is not None and self.model_config is not None:
+        if (
+            self.reasoning_config is not None
+            and self.model_config is not None
+            and not self.model_config.skip_tokenizer_init
+        ):
             self.reasoning_config.initialize_token_ids(self.model_config)
             if not self.reasoning_config.enabled:
                 logger.warning_once(

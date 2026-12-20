@@ -138,6 +138,7 @@ if TYPE_CHECKING:
     VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
     VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP: bool = False
+    VLLM_FAST_TUNE_WARMUP: bool = False
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
@@ -201,6 +202,7 @@ if TYPE_CHECKING:
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
     VLLM_USE_RUST_FRONTEND: bool = False
+    VLLM_RUST_HEADLESS_SKIP_TOKENIZER: bool = False
     VLLM_USE_RUST_BENCH: bool = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
@@ -1758,6 +1760,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP", "0").strip().lower()
         in ("1", "true")
     ),
+    # Opt-in fast tuning startup switch: skip serving warmup, greedy rejection
+    # warmup, TritonLaunchRecorder, and extra GEMV/LMHead/SM120-Gate
+    # specialization sweeps while keeping minimal prefill+decode warmup steps
+    # required for torch.compile and CUDA graph capture.
+    "VLLM_FAST_TUNE_WARMUP": lambda: (
+        os.getenv("VLLM_FAST_TUNE_WARMUP", "0").strip().lower() in ("1", "true")
+    ),
     # If set, allow loading or unloading lora adapters in runtime,
     "VLLM_ALLOW_RUNTIME_LORA_UPDATING": lambda: (
         os.environ.get("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "0").strip().lower()
@@ -2176,6 +2185,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # process(es).
     "VLLM_USE_RUST_FRONTEND": lambda: bool(
         int(os.getenv("VLLM_USE_RUST_FRONTEND", "0"))
+    ),
+    # Opt-in fast startup switch: skip redundant slow Python tokenizer loading
+    # inside headless / Rust-frontend-managed Python EngineCore processes when
+    # no Python-side tokenizer consumer (active multimodal, explicit
+    # reasoning_config, ergo tokenizer_mode, or structured-output reasoning
+    # parser) requires it.
+    "VLLM_RUST_HEADLESS_SKIP_TOKENIZER": lambda: (
+        os.getenv("VLLM_RUST_HEADLESS_SKIP_TOKENIZER", "0").strip().lower()
+        in ("1", "true")
     ),
     # If set, use the packaged Rust client for `vllm bench serve`.
     "VLLM_USE_RUST_BENCH": lambda: bool(int(os.getenv("VLLM_USE_RUST_BENCH", "0"))),

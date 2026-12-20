@@ -804,6 +804,14 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP": "Opt-in startup switch to skip "
     "TritonLaunchRecorder specialization pre-compilation during warmup; does "
     "not alter compiled graphs, kernels, or processed weights.",
+    "VLLM_FAST_TUNE_WARMUP": "Opt-in startup switch to skip serving warmup, "
+    "greedy rejection warmup, and extra specialization sweeps while keeping "
+    "minimal prefill/decode warmup; does not alter compiled graphs, kernels, "
+    "or processed weights.",
+    "VLLM_RUST_HEADLESS_SKIP_TOKENIZER": "Opt-in startup switch to skip "
+    "redundant Python tokenizer initialization in Rust-frontend headless "
+    "EngineCore processes when no Python-side tokenizer consumer is active; "
+    "does not alter compiled graphs, kernels, or processed weights.",
     "VLLM_ENGRAM_THP_COLLAPSE_TIMEOUT_S": "Time budget for collapsing Engram "
     "host tables into huge pages.",
     "VLLM_ENGRAM_CUMEM_POSIX_FD": "Whether DP-shared Engram host tables use "

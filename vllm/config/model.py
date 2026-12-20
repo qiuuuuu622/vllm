@@ -1014,7 +1014,17 @@ class ModelConfig:
 
         mm_config = self.get_multimodal_config()
         try:
-            info = MULTIMODAL_REGISTRY.get_processing_info(self)
+            # Query supported_mm_limits without eagerly loading slow Python
+            # tokenizers; fall back to loading the tokenizer only if the
+            # model's ProcessingInfo.__init__ explicitly requires one.
+            try:
+                info = MULTIMODAL_REGISTRY.get_processing_info(
+                    self, load_tokenizer=False
+                )
+            except ValueError:
+                if self.skip_tokenizer_init:
+                    raise
+                info = MULTIMODAL_REGISTRY.get_processing_info(self)
         except ValueError:
             # Speculative drafters for multimodal targets (e.g. Qwen3_5MTP,
             # Exaone4_5_MTP, MiMoV2OmniMTP) declare `SupportsMultiModal` so

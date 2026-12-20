@@ -107,7 +107,8 @@ _LOCATION_ENV = re.compile(
 # 2. Network, RDMA, collective, and KV-transfer transport fabric namespaces.
 _TRANSPORT_ENV = re.compile(
     r"^(UCX|NCCL|RCCL|HCCL|XCCL|NIXL|GLOO|MC|MOONCAKE|MLX5|IBV"
-    r"|VLLM_NIXL|VLLM_NCCL|VLLM_MOONCAKE|VLLM_P2P|VLLM_WEIGHT_CACHE_RDMA)_"
+    r"|VLLM_NIXL|VLLM_NCCL|VLLM_MOONCAKE|VLLM_P2P|VLLM_WEIGHT_CACHE_RDMA"
+    r"|VLLM_DISTRIBUTED)_"
 )
 # 3. Runtime-only host/platform probes, diagnostics, and loader I/O knobs.
 _RUNTIME_PROBE_ENV = re.compile(

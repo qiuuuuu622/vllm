@@ -1072,19 +1072,35 @@ def test_snapshot_identity_ignore_code_hash_skips_walk_and_keeps_weight_envs(
         json.dumps(config_identity(cfg, model, "target", ""), sort_keys=True)
     )
 
-    # Snapshot tuning knobs and warmup skip are orthogonal and must not bust keys.
+    # Snapshot tuning knobs, warmup skip, rust headless tokenizer skip, and
+    # distributed split-group transport are orthogonal and must not bust keys.
     for var, val in (
         ("VLLM_WEIGHT_SNAPSHOT_DIR", "/dev/shm/snap-a"),
         ("VLLM_WEIGHT_SNAPSHOT_READ_CHUNK_MB", "64"),
         ("VLLM_WEIGHT_SNAPSHOT_PINNED_SLOTS", "16"),
         ("VLLM_WEIGHT_SNAPSHOT_READ_THREADS", "12"),
         ("VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP", "1"),
+        ("VLLM_FAST_TUNE_WARMUP", "1"),
+        ("VLLM_RUST_HEADLESS_SKIP_TOKENIZER", "1"),
+        ("VLLM_DISTRIBUTED_USE_SPLIT_GROUP", "1"),
     ):
         assert var not in base["env"]
         monkeypatch.setenv(var, val)
     toggled = wsk.snapshot_identity(cfg, model, str(tmp_path), "target", "", 8)
     assert toggled == base
     assert identity_key(toggled) == identity_key(base)
+    assert (
+        wsk.env_identity(
+            frozenset(
+                {
+                    "VLLM_FAST_TUNE_WARMUP",
+                    "VLLM_RUST_HEADLESS_SKIP_TOKENIZER",
+                    "VLLM_DISTRIBUTED_USE_SPLIT_GROUP",
+                }
+            )
+        )
+        == {}
+    )
 
     # Weight-shaping switches (both compile_factors and fallback raw env) still
     # invalidate the snapshot key.
