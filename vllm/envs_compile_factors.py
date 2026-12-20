@@ -159,6 +159,15 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_FLASHINFER_RDMA_SPLIT_SHARED_W2_ON_MOE_STREAM": "Runs split "
     "shared_experts Phase 2 (w2) on compute GreenCtx moe_stream FIFO after "
     "MoE(N-1) when C(last) executes on a comm stream.",
+    "VLLM_FLASHINFER_RDMA_1WAVE_SPLIT_SHARED_COMBINE": "Splits shared_experts "
+    "into Phase 1 (w13+act overlapped with dispatch) and Phase 2 (down_proj "
+    "overlapped with comm-stream combine) in 1-Wave monolithic FlashInfer "
+    "RDMA decode without cutting routed_experts or dense GEMM SMs.",
+    "VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_SMS": "Combine SM budget for 1-Wave "
+    "monolithic FlashInfer RDMA split-shared-combine overlap.",
+    "VLLM_FLASHINFER_RDMA_1WAVE_COMBINE_GREEN_CTX": "Routes 1-Wave monolithic "
+    "FlashInfer RDMA split-shared combine onto a comm-only hardware Green "
+    "Context while keeping dispatch and compute on full primary SMs.",
     "VLLM_FLASHINFER_RDMA_C_LAST_SPLIT_SMS": "D28-B SM budget for tail-wave C(last) RDMA "
     "combine on primary c_last_stream when overlapping shared_experts.w2 "
     "under DISJOINT_COMM_GREEN_CTX=1.",
