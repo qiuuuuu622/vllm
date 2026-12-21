@@ -154,15 +154,18 @@ def _run_step(
 
 
 class _WarmupBlockIds:
-    """Hands out block IDs within each KV block pool, from 1: block 0 is the
-    null block. IDs wrap within the blocks warmup may address, so a request
-    too large for a pool shares blocks rather than leaving it."""
+    """Hands out distinct block IDs within each KV block pool, from 1: block 0
+    is the null block. Every ID is 0 while writes go to the null block."""
 
     def __init__(self, model_runner: GPUModelRunner) -> None:
         kv_cache_config = model_runner.kv_cache_config
         self._pool_ids = kv_cache_config.block_pool_ids
         num_pools = max(self._pool_ids, default=0) + 1
         self._model_runner = model_runner
+        block_tables = getattr(model_runner, "block_tables", None)
+        self.writes_to_null_block = bool(
+            block_tables is not None and block_tables.redirect_writes_to_null_block
+        )
         # Indexed by pool id; absent pools hold no blocks.
         self._capacities = [
             num_committable_kv_blocks(model_runner),
@@ -191,7 +194,10 @@ class _WarmupBlockIds:
         )
 
     def ensure(self, num_reqs: int, block_counts: Sequence[int]) -> None:
-        """Commit the extensible KV cache blocks `num_reqs` requests address."""
+        """Commit the extensible KV cache blocks `num_reqs` requests address:
+        none while their writes go to the null block."""
+        if self.writes_to_null_block:
+            return
         per_pool = self._blocks_per_pool(block_counts)
         num_blocks = 1 + num_reqs * per_pool[0]
         ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
@@ -202,17 +208,14 @@ class _WarmupBlockIds:
             )
 
     def alloc(self, block_counts: Sequence[int]) -> tuple[list[int], ...]:
+        if self.writes_to_null_block:
+            return tuple([0] * num_blocks for num_blocks in block_counts)
         block_ids = []
         for pool_id, num_blocks in zip(self._pool_ids, block_counts):
-            num_usable = self._capacities[pool_id] - 1
             start = self._num_allocated[pool_id]
             self._num_allocated[pool_id] += num_blocks
-            block_ids.append(
-                [
-                    1 + i % num_usable if num_usable else 0
-                    for i in range(start, start + num_blocks)
-                ]
-            )
+            assert self._num_allocated[pool_id] < self._capacities[pool_id]
+            block_ids.append(list(range(1 + start, 1 + start + num_blocks)))
         return tuple(block_ids)
 
 
@@ -1155,13 +1158,22 @@ def _warmup_kernels(
         parallel_config = getattr(model_runner.vllm_config, "parallel_config", None)
         tp_size = max(1, int(getattr(parallel_config, "tensor_parallel_size", 1) or 1))
         num_reqs = min(num_reqs, max(2, tp_size))
-    block_tables = getattr(model_runner, "block_tables", None)
-    null_blocks = block_tables is not None and (
-        block_tables.redirect_writes_to_null_block
-    )
-    if any(decode_block_counts) and not null_blocks:
+    # The KV-block zeroing kernel is driven by the scheduler's
+    # new_block_ids_to_zero, so none of the steps below reach it.
+    if model_runner.kv_block_zeroer is not None:
+        model_runner.kv_block_zeroer.warmup(model_runner.kv_cache_config.num_blocks)
+
+    if any(decode_block_counts) and not blocks.writes_to_null_block:
         # Encoder-only models allocate no KV blocks, so this cap doesn't apply.
-        num_reqs = min(num_reqs, max(1, blocks.num_reqs_fitting(decode_block_counts)))
+        num_reqs = min(num_reqs, blocks.num_reqs_fitting(decode_block_counts))
+        if num_reqs < 1:
+            # The committable blocks agree across ranks, so all ranks skip.
+            logger.warning_once(
+                "Skipping kernel warmup: the KV cache blocks warmup may commit "
+                "cannot hold one request (%s blocks per KV cache group).",
+                tuple(decode_block_counts),
+            )
+            return
         blocks.ensure(num_reqs, decode_block_counts)
 
     req_ids = [f"_warmup_{i}_" for i in range(num_reqs)]
@@ -1199,11 +1211,6 @@ def _warmup_kernels(
         if sampling_params is not None and not greedy and not minimal and num_reqs > 1
         else sampling_params
     )
-
-    # The KV-block zeroing kernel is driven by the scheduler's
-    # new_block_ids_to_zero, so none of the steps below reach it.
-    if model_runner.kv_block_zeroer is not None:
-        model_runner.kv_block_zeroer.warmup(model_runner.kv_cache_config.num_blocks)
 
     # Step 1: Prefill all requests with 1 + decode_query_len prompt tokens each.
     new_reqs = [
