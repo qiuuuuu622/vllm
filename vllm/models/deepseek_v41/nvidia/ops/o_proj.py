@@ -100,7 +100,7 @@ def _can_fuse_b12x_wo_a_to_wo_b(layer: nn.Module, num_tokens: int) -> bool:
     single-group Pure-TP8 `MXFP8LinearWeight`) can hand pre-swizzled MXFP8
     activations directly to `wo_b`, skipping BF16 materialization and `wo_b`'s
     separate MXFP8 row-quantization launch."""
-    _B12X_WO_B_PREQUANT_MAX_UNFUSED_ROWS = max(SM12X_DECODE_GEMV.max_rows, 32)
+    _B12X_WO_B_PREQUANT_MAX_UNFUSED_ROWS = SM12X_DECODE_GEMV.max_rows
     if num_tokens <= _B12X_WO_B_PREQUANT_MAX_UNFUSED_ROWS:
         return False
     if getattr(layer, "gemm_rs", None) is not None:
@@ -239,8 +239,8 @@ def dsv41_o_proj(
         mxfp8_rows: Any = attn_out
         rows_values: torch.Tensor = mxfp8_rows.values
         packed_a = attn_layer.wo_a.b12x_mxfp8_packed_weight
-        # VLLM_MXFP8_CUBLAS_M16_ZEROPAD: recover logical token count when OPT14-B allocated
-        # m_pad rows.
+        # VLLM_MXFP8_CUBLAS_M16_ZEROPAD: recover logical token count when
+        # OPT14-B allocated m_pad rows.
         tokens = int(getattr(rows_values, "_m16_logical_m", rows_values.shape[0]))
         if tokens == 0:
             out_width = (

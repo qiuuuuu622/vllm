@@ -82,8 +82,8 @@ _NVFP4_LOCAL_PARTIAL_REDUCTIONS = (
     _NVFP4_LOCAL_PARTIAL_REDUCTION,
     _NVFP4_LOCAL_PARTIAL_PLANNED_REDUCTION,
 )
-# Shared-expert prequantized MXFP8 handoff threshold (matches SM12X_DECODE_GEMV).
-_SHARED_EXPERT_PREQUANT_MIN_ROWS = 32
+# Shared-expert prequantized MXFP8 threshold (matches SM12X_DECODE_GEMV.max_rows=24).
+_SHARED_EXPERT_PREQUANT_MIN_ROWS = 24
 _ADAPTIVE_CHUNK_ALIGNMENT = 128
 # Maximum CTA grid size of FlashInfer PCIe IPC AG/RS (`ipc::kMaxBlocks = 64`).
 # Overlapping cooperative RDMA comm with an intra-node TP collective requires

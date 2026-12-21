@@ -1672,9 +1672,10 @@ def test_dsv41_o_proj_fuses_b12x_grouped_wo_a_to_wo_b(monkeypatch) -> None:
     assert len(inv_rope_calls) == 1
     assert inv_rope_calls[0]["return_mxfp8_mma"] is True
     assert len(received) == 1 and received[0] is fake_qa
-    # M <= 32 stays unfused (W8A16); M > 32 fuses pre-swizzled MXFP8 into wo_b.
-    assert o_proj_mod._can_fuse_b12x_wo_a_to_wo_b(layer, 32) is False
-    assert o_proj_mod._can_fuse_b12x_wo_a_to_wo_b(layer, 33) is True
+    # M <= 24 stays unfused (SM12X_DECODE_GEMV); M > 24 fuses MXFP8 into wo_b.
+    assert o_proj_mod._can_fuse_b12x_wo_a_to_wo_b(layer, 24) is False
+    assert o_proj_mod._can_fuse_b12x_wo_a_to_wo_b(layer, 25) is True
+    assert o_proj_mod._can_fuse_b12x_wo_a_to_wo_b(layer, 32) is True
     assert o_proj_mod._can_fuse_b12x_wo_a_to_wo_b(layer, 64) is True
 
 
