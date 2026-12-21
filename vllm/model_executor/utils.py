@@ -330,7 +330,8 @@ def refill_derived(
     must own its storage. Returns the tensor now held under `name`."""
     old = getattr(obj, name, None)
     if (
-        isinstance(old, torch.Tensor)
+        not is_weights_pre_processed()
+        and isinstance(old, torch.Tensor)
         and new is not None
         and (old.shape, old.dtype, old.device) == (new.shape, new.dtype, new.device)
     ):

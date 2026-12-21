@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import glob
 import os
+import uuid
 from collections.abc import Iterable
 from contextlib import suppress
 from functools import cache
@@ -19,11 +20,13 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _SUCCESS = 0
+_ERROR_INVALID_CONTEXT = 201
 _ERROR_NOT_PERMITTED = 800
 _ERROR_NOT_SUPPORTED = 801
 _MEM_ALLOCATION_TYPE_PINNED = 1
 _MEM_LOCATION_TYPE_DEVICE = 1
 _MEM_ALLOC_GRANULARITY_MINIMUM = 0
+_MEM_ACCESS_FLAGS_PROT_READ = 1
 _MEM_ACCESS_FLAGS_PROT_READWRITE = 3
 _MEM_ALLOCATION_COMP_NONE = 0
 MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR = 1
@@ -256,11 +259,22 @@ class VmmDriver:
     def map(self, ptr: int, size: int, handle: int) -> None:
         self._check(self._fns["map"](ptr, size, 0, handle, 0))
 
-    def set_access(self, ptr: int, size: int, device_index: int) -> None:
+    def set_access(
+        self,
+        ptr: int,
+        size: int,
+        device_index: int,
+        *,
+        read_only: bool = False,
+    ) -> None:
         desc = _MemAccessDesc()
         desc.location.type = _MEM_LOCATION_TYPE_DEVICE
         desc.location.id = device_index
-        desc.flags = _MEM_ACCESS_FLAGS_PROT_READWRITE
+        desc.flags = (
+            _MEM_ACCESS_FLAGS_PROT_READ
+            if read_only
+            else _MEM_ACCESS_FLAGS_PROT_READWRITE
+        )
         self._check(self._fns["set_access"](ptr, size, ctypes.byref(desc), 1))
 
     def unmap(self, ptr: int, size: int) -> None:
@@ -341,8 +355,42 @@ class CudaVmmDriver(VmmDriver):
             ctypes.c_int,
         ]
         lib.cuDeviceGetAttribute.restype = ctypes.c_int
+        lib.cuDeviceGetCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        lib.cuDeviceGetCount.restype = ctypes.c_int
+        lib.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        lib.cuDeviceGet.restype = ctypes.c_int
+        self._cu_device_get_uuid: Any = getattr(
+            lib, "cuDeviceGetUuid_v2", getattr(lib, "cuDeviceGetUuid", None)
+        )
+        if self._cu_device_get_uuid is not None:
+            self._cu_device_get_uuid.argtypes = [
+                ctypes.POINTER(ctypes.c_ubyte * 16),
+                ctypes.c_int,
+            ]
+            self._cu_device_get_uuid.restype = ctypes.c_int
         self._rdma_capable: dict[int, bool] = {}
         self._fabric_capable: dict[int, bool] = {}
+
+    def init_driver(self) -> None:
+        """Initialize the CUDA driver without creating a device context."""
+        self._check(self._lib.cuInit(0))
+
+    def device_count(self) -> int:
+        self.init_driver()
+        count = ctypes.c_int()
+        self._check(self._lib.cuDeviceGetCount(ctypes.byref(count)))
+        return count.value
+
+    def device_uuid(self, device_index: int) -> str:
+        """Return NVML-formatted `GPU-<uuid>` for `device_index` via libcuda."""
+        self.init_driver()
+        if self._cu_device_get_uuid is None:
+            raise RuntimeError("libcuda does not export cuDeviceGetUuid")
+        dev = ctypes.c_int()
+        self._check(self._lib.cuDeviceGet(ctypes.byref(dev), device_index))
+        raw = (ctypes.c_ubyte * 16)()
+        self._check(self._cu_device_get_uuid(ctypes.byref(raw), dev))
+        return f"GPU-{uuid.UUID(bytes=bytes(raw))}"
 
     def _device_attribute(self, attribute: int, device_index: int) -> bool:
         flag = ctypes.c_int()
@@ -398,6 +446,11 @@ class CudaVmmDriver(VmmDriver):
         prop = self._make_alloc_prop(device_index, export_handle_types)
         handle = MemHandle()
         result = self._fns["create"](ctypes.byref(handle), size, ctypes.byref(prop), 0)
+        if result == _ERROR_INVALID_CONTEXT:
+            self.ensure_context(device_index)
+            result = self._fns["create"](
+                ctypes.byref(handle), size, ctypes.byref(prop), 0
+            )
         # Device support and an open channel do not guarantee a FABRIC allocation.
         if prop.requestedHandleTypes == MEM_HANDLE_TYPE_FABRIC and result in (
             _ERROR_NOT_PERMITTED,

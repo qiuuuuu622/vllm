@@ -1067,7 +1067,16 @@ class EplbState:
             )
             expert_buffer = communicator.owned_expert_buffer or expert_buffer
             # Compile the copy-back kernels now rather than mid-serving.
-            copy_rows(model.expert_weights[0], [0], model.expert_weights[0], [0])
+            # Write into the scratch `expert_buffer` when available so read-only
+            # CUDA VMM weight slabs (`PROT_READ`) are never mutated during
+            # kernel warmup; fall back to self-copy only for `symm_mem` (where
+            # `expert_buffer is None` and weights are writable).
+            warmup_dst = (
+                expert_buffer
+                if expert_buffer is not None
+                else model.expert_weights[0]
+            )
+            copy_rows(warmup_dst, [0], model.expert_weights[0], [0])
         assert expert_buffer is not None
 
         model_state = self.model_state_cls(
