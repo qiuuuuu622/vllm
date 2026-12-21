@@ -1054,6 +1054,20 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def process_weights_after_loading(self) -> None:
         """Build fused decode's conv and norm weights from the loaded weights;
         reloads refill them in place."""
+        if (
+            self.recoverssm_records is not None
+            and self.conv1d.weight.device.type != "meta"
+            and self.recoverssm_records.correction.device != self.conv1d.weight.device
+        ):
+            rows, heads, window, head_dim = self.recoverssm_records.correction.shape
+            self.recoverssm_records = KDARecoverSSMRecords.allocate(
+                rows,
+                heads,
+                window,
+                head_dim,
+                self.recoverssm_records.key_gate.dtype,
+                self.conv1d.weight.device,
+            )
         if not self._norm_in_forward:
             return
         conv_weight = self.conv1d.weight.view(

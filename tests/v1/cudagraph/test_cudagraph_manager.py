@@ -2551,3 +2551,224 @@ def test_full_decode_only_spec_ladder_varlen_and_gdn_capture(monkeypatch):
     )
     _split_capture_sizes(vllm_config, legacy_sizes=False)
     assert vllm_config.get_varlen_decode_cudagraph_token_sizes(5) == []
+
+
+def test_full_decode_only_c33_ladder_tiers_only_and_explicit_varlen_sizes(
+    monkeypatch,
+):
+    """Regression test for c33 DSpark + FULL_DECODE_ONLY capture explosion:
+    With `max_num_seqs=64`, `spec_tokens=4`,
+    `ladder=[[1,8,4],[9,18,3],[19,48,2],[49,64,1]]`, and
+    `decode_cudagraph_capture_request_sizes=[1,8,32,64]`:
+    - Default behavior keeps 13 uniform + 21 varlen = 34 FULL graphs.
+    - Enabling `decode_cudagraph_ladder_tiers_only=True` and explicit
+      `varlen_decode_cudagraph_capture_token_sizes=[40, 160]` limits capture to
+      8 FULL graphs (6 reachable uniform shapes + 2 varlen shapes) with zero
+      eager fallback for every uniform batch 1..64, out-of-tier DP uniform
+      batches, 1-token newly admitted PD requests, and mixed-query varlen
+      decode batches up to 160 tokens / 64 requests."""
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+    from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: object(),
+    )
+
+    ladder = [(1, 8, 4), (9, 18, 3), (19, 48, 2), (49, 64, 1)]
+    decode_sizes = [1, 8, 32, 64]
+
+    def _build_manager(
+        *,
+        ladder_tiers_only: bool,
+        varlen_token_sizes: list[int] | None,
+    ) -> tuple[VllmConfig, gpu_cudagraph_utils.CudaGraphManager]:
+        compilation_config = CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            decode_cudagraph_capture_request_sizes=list(decode_sizes),
+            decode_cudagraph_ladder_tiers_only=ladder_tiers_only,
+            varlen_decode_cudagraph_capture_token_sizes=varlen_token_sizes,
+        )
+        vllm_config = MagicMock(spec=VllmConfig)
+        vllm_config.compilation_config = compilation_config
+        vllm_config.model_config.max_model_len = 8192
+        vllm_config.model_config.enforce_eager = False
+        vllm_config.scheduler_config = SchedulerConfig.default_factory(
+            max_num_seqs=64,
+            max_num_batched_tokens=8192,
+        )
+        vllm_config.parallel_config = ParallelConfig()
+        vllm_config.cache_config = SimpleNamespace(use_kda_recoverssm=False)
+        vllm_config.performance_mode = "balanced"
+        vllm_config.num_speculative_tokens = 4
+        vllm_config.num_spec_tokens_for_verification = 4
+        vllm_config.uniform_decode_query_len = 5
+        speculative_config = MagicMock()
+        speculative_config.uses_dynamic_speculative_decoding.return_value = True
+        speculative_config.dynamic_speculative_tokens = False
+        speculative_config.num_speculative_tokens_per_batch_size = ladder
+        speculative_config.enable_adaptive_verification = False
+        vllm_config.speculative_config = speculative_config
+        vllm_config.get_draft_decode_cudagraph_request_sizes.return_value = []
+        vllm_config.get_decode_cudagraph_query_lens = lambda decode_query_len: (
+            VllmConfig.get_decode_cudagraph_query_lens(vllm_config, decode_query_len)
+        )
+        vllm_config.get_decode_cudagraph_min_query_reqs = lambda decode_query_len: (
+            VllmConfig.get_decode_cudagraph_min_query_reqs(
+                vllm_config, decode_query_len
+            )
+        )
+        vllm_config.get_varlen_decode_cudagraph_token_sizes = lambda decode_query_len: (
+            VllmConfig.get_varlen_decode_cudagraph_token_sizes(
+                vllm_config, decode_query_len
+            )
+        )
+        vllm_config._split_cudagraph_capture_sizes = lambda *args: (
+            VllmConfig._split_cudagraph_capture_sizes(vllm_config, *args)
+        )
+        VllmConfig._set_cudagraph_sizes(vllm_config)
+        manager = gpu_cudagraph_utils.CudaGraphManager(
+            vllm_config=vllm_config,
+            device=torch.device("cpu"),
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            decode_query_lens=vllm_config.get_decode_cudagraph_query_lens(5),
+            varlen_decode=True,
+        )
+        manager._graphs_captured = True
+        return vllm_config, manager
+
+    _, default_mgr = _build_manager(ladder_tiers_only=False, varlen_token_sizes=None)
+    assert len(default_mgr._capture_descs[CUDAGraphMode.FULL]) == 34
+
+    cfg, slim_mgr = _build_manager(ladder_tiers_only=True, varlen_token_sizes=[40, 160])
+    full_descs = slim_mgr._capture_descs[CUDAGraphMode.FULL]
+    assert len(full_descs) == 8
+    assert cfg.compilation_config.max_cudagraph_capture_size == 160
+
+    uniform_shapes = sorted(
+        (d.num_reqs, d.uniform_token_count)
+        for d in full_descs
+        if d.uniform_token_count is not None
+    )
+    assert uniform_shapes == [
+        (1, 5),
+        (8, 5),
+        (18, 4),
+        (32, 3),
+        (48, 3),
+        (64, 2),
+    ]
+    varlen_shapes = sorted(
+        (d.num_tokens, d.num_reqs, d.max_query_len)
+        for d in full_descs
+        if d.uniform_token_count is None
+    )
+    assert varlen_shapes == [(40, 40, 5), (160, 64, 5)]
+
+    # GDN metadata capture guard passes for every captured descriptor.
+    gdn_builder = object.__new__(GDNAttentionMetadataBuilder)
+    gdn_builder.decode_cudagraph_max_bs = min(
+        cfg.scheduler_config.max_num_seqs * (4 + 1),
+        cfg.compilation_config.max_cudagraph_capture_size,
+    )
+    assert gdn_builder.decode_cudagraph_max_bs == 160
+    for desc in full_descs:
+        num_reqs = desc.dummy_num_reqs(64)
+        num_tokens = desc.num_tokens
+        qsl = torch.zeros(num_reqs + 1, dtype=torch.int32)
+        qsl[1:] = torch.linspace(1, num_tokens, steps=num_reqs).to(torch.int32)
+        qsl[-1] = num_tokens
+        common = SimpleNamespace(
+            num_reqs=num_reqs,
+            num_actual_tokens=num_tokens,
+            query_start_loc=qsl,
+            query_start_loc_cpu=qsl,
+        )
+        gdn_builder.build = lambda *_a, **_kw: None
+        gdn_builder.build_for_cudagraph_capture(common)
+
+    # Every ladder uniform batch 1..64 hits an exact tier FULL graph.
+    dense_schedule = build_dynamic_sd_schedule_lookup(ladder, 64, 4)
+    for batch_size in range(1, 65):
+        q = 1 + dense_schedule[batch_size]
+        desc = slim_mgr.dispatch(
+            num_reqs=batch_size,
+            num_tokens=batch_size * q,
+            uniform_token_count=q,
+            num_active_loras=0,
+            max_query_len=q,
+        )
+        assert desc.cg_mode == CUDAGraphMode.FULL
+        assert desc.uniform_token_count == q
+
+    # Out-of-tier smaller uniform batches (e.g. DP peer sync or max_tokens cap)
+    # and 1-token newly admitted PD decode requests never fall back to eager.
+    for n, q in [(1, 4), (4, 3), (8, 2), (1, 1), (64, 1)]:
+        desc = slim_mgr.dispatch(
+            num_reqs=n,
+            num_tokens=n * q,
+            uniform_token_count=q,
+            num_active_loras=0,
+            max_query_len=q,
+        )
+        assert desc.cg_mode == CUDAGraphMode.FULL
+
+    # Mixed-query varlen decode batches (e.g. 16 new q=1 joiners + 48 q=3
+    # running requests = 160 tokens, 64 reqs) hit FULL varlen decode graphs.
+    for num_reqs, num_tokens, max_q in [(2, 6, 5), (9, 41, 5), (64, 160, 3)]:
+        desc = slim_mgr.dispatch(
+            num_reqs=num_reqs,
+            num_tokens=num_tokens,
+            uniform_token_count=None,
+            num_active_loras=0,
+            max_query_len=max_q,
+        )
+        assert desc.cg_mode == CUDAGraphMode.FULL
+        assert desc.uniform_token_count is None
+        assert desc.num_tokens in (40, 160)
+
+    # Re-resolving `VllmConfig._set_cudagraph_sizes` is idempotent.
+    snapshot_sizes = list(cfg.compilation_config.cudagraph_capture_sizes)
+    snapshot_varlen = list(
+        cfg.compilation_config.varlen_decode_cudagraph_capture_token_sizes or ()
+    )
+    VllmConfig._set_cudagraph_sizes(cfg)
+    assert cfg.compilation_config.cudagraph_capture_sizes == snapshot_sizes
+    assert (
+        cfg.compilation_config.varlen_decode_cudagraph_capture_token_sizes
+        == snapshot_varlen
+    )
+
+    # Narrowed DSpark drafter (`{4: 8, 3: 18, 2: 48, 1: 64}`) also prunes from
+    # 13 down to the 6 reachable tier shapes.
+    narrowed_dspark_mgr = gpu_cudagraph_utils.CudaGraphManager(
+        vllm_config=cfg,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens={4: 8, 3: 18, 2: 48, 1: 64},
+        varlen_decode=False,
+    )
+    assert sorted(
+        (d.num_reqs, d.uniform_token_count)
+        for d in narrowed_dspark_mgr._capture_descs[CUDAGraphMode.FULL]
+    ) == [(1, 4), (8, 4), (18, 3), (32, 2), (48, 2), (64, 1)]
+
+    # Single-tier DSpark drafter (`{4: 64}`) is not filtered by multi-tier
+    # floors and respects `max_cudagraph_capture_size // 4 = 40`.
+    dspark_mgr = gpu_cudagraph_utils.CudaGraphManager(
+        vllm_config=cfg,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens={4: 64},
+        varlen_decode=False,
+    )
+    assert sorted(
+        (d.num_reqs, d.uniform_token_count)
+        for d in dspark_mgr._capture_descs[CUDAGraphMode.FULL]
+    ) == [(1, 4), (8, 4), (32, 4), (40, 4)]

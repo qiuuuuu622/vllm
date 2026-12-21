@@ -186,10 +186,17 @@ class AttnMetadataCudaGraphs:
         config = self._vllm_config.compilation_config
         query_len = self._decode_query_len
         query_lens = self._vllm_config.get_decode_cudagraph_query_lens(query_len)
+        min_query_reqs = (
+            self._vllm_config.get_decode_cudagraph_min_query_reqs(query_len)
+            if getattr(config, "decode_cudagraph_ladder_tiers_only", False) is True
+            and len(query_lens) > 1
+            else None
+        )
         shapes = decode_cudagraph_capture_shapes(
             config.decode_cudagraph_capture_request_sizes or (),
             query_lens,
             decode_cudagraph_capture_max_tokens(config),
+            min_query_reqs=min_query_reqs,
         )
         reqs_by_query_len: dict[int, list[int]] = {}
         for padded, q in shapes:

@@ -885,30 +885,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         self.recoverssm_backend: Literal["cute", "triton"] | None = None
         self.recoverssm_records: KDARecoverSSMRecords | None = None
         self.recoverssm_verify: CuteRecoverSSMVerify | None = None
+        self._recoverssm_max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        self._recoverssm_num_kda_layers = len(kda_config["kda_layers"])
+        self._recoverssm_activation_dtype = vllm_config.model_config.dtype
         if self.use_recoverssm:
-            self.recoverssm_records = KDARecoverSSMRecords.allocate(
-                vllm_config.scheduler_config.max_num_seqs,
-                self.local_num_heads,
-                self.spec_query_len,
-                self.head_dim,
-                vllm_config.model_config.dtype,
-                self.conv1d.weight.device,
-            )
-            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-            records_bytes = len(kda_config["kda_layers"]) * sum(
-                t.numel() * t.element_size()
-                for t in (
-                    self.recoverssm_records.correction,
-                    self.recoverssm_records.key_gate,
-                )
-            )
-            logger.info_once(
-                "Allocated the KDA RecoverSSM verify records: %.2f GiB in total "
-                "for %d requests (%.2f MiB per request).",
-                records_bytes / 2**30,
-                max_num_seqs,
-                records_bytes / max_num_seqs / 2**20,
-            )
             supported, reason = can_use_cute_recoverssm(
                 head_dim=self.head_dim,
                 window=self.spec_query_len,
@@ -929,20 +909,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 )
             else:
                 logger.info_once("Using the CuTe KDA RecoverSSM verify and commit.")
-                self.recoverssm_verify = CuteRecoverSSMVerify(
-                    num_heads=self.local_num_heads,
-                    window=self.spec_query_len,
-                    conv_dim_first=is_conv_state_dim_first(),
-                    conv_weight_dtype=self.conv1d.weight.dtype,
-                    device=self.conv1d.weight.device,
-                )
-                self.recoverssm_verify.compile()
-                compile_state_commit(
-                    self.local_num_heads,
-                    self.spec_query_len,
-                    self.conv1d.weight.device,
-                    align=self.cache_config.enable_prefix_caching,
-                )
+            self._init_recoverssm_device_state(self.conv1d.weight.device)
         decode_conv1d_weight = None
         if (
             self.kda_decode_backend != "triton"
@@ -1112,7 +1079,59 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
+    def _init_recoverssm_device_state(self, device: torch.device) -> None:
+        if not self.use_recoverssm or device.type == "meta":
+            return
+        if (
+            self.recoverssm_records is None
+            or self.recoverssm_records.correction.device != device
+            or self.recoverssm_records.key_gate.device != device
+        ):
+            max_num_seqs = self._recoverssm_max_num_seqs
+            self.recoverssm_records = KDARecoverSSMRecords.allocate(
+                max_num_seqs,
+                self.local_num_heads,
+                self.spec_query_len,
+                self.head_dim,
+                self._recoverssm_activation_dtype,
+                device,
+            )
+            records_bytes = self._recoverssm_num_kda_layers * sum(
+                t.numel() * t.element_size()
+                for t in (
+                    self.recoverssm_records.correction,
+                    self.recoverssm_records.key_gate,
+                )
+            )
+            logger.info_once(
+                "Allocated the KDA RecoverSSM verify records: %.2f GiB in total "
+                "for %d requests (%.2f MiB per request).",
+                records_bytes / 2**30,
+                max_num_seqs,
+                records_bytes / max_num_seqs / 2**20,
+            )
+        if self.recoverssm_backend == "cute" and (
+            self.recoverssm_verify is None
+            or self.recoverssm_verify.device != device
+            or self.recoverssm_verify.counter.device != device
+        ):
+            self.recoverssm_verify = CuteRecoverSSMVerify(
+                num_heads=self.local_num_heads,
+                window=self.spec_query_len,
+                conv_dim_first=is_conv_state_dim_first(),
+                conv_weight_dtype=self.conv1d.weight.dtype,
+                device=device,
+            )
+            self.recoverssm_verify.compile()
+            compile_state_commit(
+                self.local_num_heads,
+                self.spec_query_len,
+                device,
+                align=self.cache_config.enable_prefix_caching,
+            )
+
     def process_weights_after_loading(self) -> None:
+        self._init_recoverssm_device_state(self.conv1d.weight.device)
         self._can_fuse_o_norm_o_proj_mxfp8 = False
         self._can_fuse_in_proj_mxfp8 = False
         decode_attn_res_fuse = getattr(

@@ -59,11 +59,19 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     decode_req_sizes = compilation.decode_cudagraph_capture_request_sizes or ()
     decode_shapes: tuple[tuple[int, int], ...] = ()
     if decode_req_sizes:
+        query_lens = vllm_config.get_decode_cudagraph_query_lens(q)
+        min_query_reqs = (
+            vllm_config.get_decode_cudagraph_min_query_reqs(q)
+            if getattr(compilation, "decode_cudagraph_ladder_tiers_only", False) is True
+            and len(query_lens) > 1
+            else None
+        )
         decode_shapes = tuple(
             decode_cudagraph_capture_shapes(
                 decode_req_sizes,
-                vllm_config.get_decode_cudagraph_query_lens(q),
+                query_lens,
                 decode_cudagraph_capture_max_tokens(compilation),
+                min_query_reqs=min_query_reqs,
             )
         )
     return DecodeConfig(

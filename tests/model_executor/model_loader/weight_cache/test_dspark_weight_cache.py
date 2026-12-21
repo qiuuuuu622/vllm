@@ -377,6 +377,149 @@ def test_materialize_remaining_meta_tensors_handles_plain_attributes() -> None:
     assert model.child_b.shared_buf is model.shared_buf
 
 
+def test_materialize_remaining_meta_tensors_handles_recoverssm_containers(
+    monkeypatch,
+) -> None:
+    """Regression test for B300 VMM weight snapshot + KDA RecoverSSM:
+    `build_model_from_processed_weights` builds on `meta`, so runtime scratch
+    containers excluded from the weight snapshot (`KDARecoverSSMRecords`,
+    nested tuples/dicts, and deferred `CuteRecoverSSMVerify`) must materialize
+    onto the worker's target device instead of failing `kda_recoverssm_verify`
+    with `KDA RecoverSSM inputs must be on the same device`."""
+    from types import SimpleNamespace
+
+    import vllm.models.kimi_k3.nvidia.kda as k3_kda_mod
+    from vllm.model_executor.model_loader.utils import (
+        _materialize_remaining_meta_tensors,
+    )
+    from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
+        KDARecoverSSMRecords,
+        kda_recoverssm_verify,
+    )
+    from vllm.models.kimi_k3.nvidia.specialized_decode.recoverssm.state import (
+        install_layers,
+    )
+
+    class _FakeKdaLayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.recoverssm_records = KDARecoverSSMRecords.allocate(
+                max_num_reqs=4,
+                num_heads=2,
+                spec_query_len=5,
+                head_dim=8,
+                dtype=torch.bfloat16,
+                device=torch.device("meta"),
+            )
+            self.packed_decode_scratch = (
+                (torch.empty((4, 8), dtype=torch.float32), torch.empty((4,))),
+            )
+            self.extra_map = {"seed": torch.empty((2,), dtype=torch.int64)}
+
+    with torch.device("meta"):
+        layer = _FakeKdaLayer()
+
+    assert layer.recoverssm_records.correction.is_meta
+    assert layer.recoverssm_records.key_gate.is_meta
+    assert layer.packed_decode_scratch[0][0].is_meta
+    assert layer.extra_map["seed"].is_meta
+
+    _materialize_remaining_meta_tensors(layer, torch.device("cpu"))
+
+    assert layer.recoverssm_records.correction.device == torch.device("cpu")
+    assert layer.recoverssm_records.key_gate.device == torch.device("cpu")
+    assert layer.packed_decode_scratch[0][0].device == torch.device("cpu")
+    assert layer.packed_decode_scratch[0][1].device == torch.device("cpu")
+    assert layer.extra_map["seed"].device == torch.device("cpu")
+
+    # Verify `kda_recoverssm_verify` device validation passes (total_tokens=0
+    # runs all shape/stride/device checks before returning on CPU).
+    q = torch.empty((1, 0, 2, 8), dtype=torch.bfloat16)
+    kda_recoverssm_verify(
+        q=q,
+        k=q,
+        v=q,
+        raw_g=q,
+        raw_beta=torch.empty((1, 0, 2), dtype=torch.bfloat16),
+        A_log=torch.zeros((2,), dtype=torch.float32),
+        dt_bias=torch.zeros((16,), dtype=torch.float32),
+        lower_bound=-5.0,
+        checkpoint_state=torch.zeros((4, 2, 8, 8), dtype=torch.float32),
+        records=layer.recoverssm_records,
+        query_start_loc=torch.zeros((5,), dtype=torch.int32),
+        state_indices=torch.zeros((4,), dtype=torch.int32),
+        spec_query_len=5,
+    )
+
+    # Verify `KimiK3DeltaAttention._init_recoverssm_device_state` defers CuTe
+    # compilation and allocates zeroed device state once weights leave `meta`.
+    compiled_devices: list[torch.device] = []
+
+    class _FakeCuteVerify:
+        def __init__(self, *, device: torch.device, **_kwargs: Any) -> None:
+            self.device = device
+            self.counter = torch.zeros(1, dtype=torch.int32, device=device)
+            self.compiled = False
+
+        def compile(self) -> None:
+            assert self.device.type != "meta"
+            self.compiled = True
+
+    monkeypatch.setattr(k3_kda_mod, "CuteRecoverSSMVerify", _FakeCuteVerify)
+    monkeypatch.setattr(
+        k3_kda_mod,
+        "compile_state_commit",
+        lambda _h, _w, dev, **_kw: compiled_devices.append(dev),
+    )
+
+    attn = object.__new__(k3_kda_mod.KimiK3DeltaAttention)
+    nn.Module.__init__(attn)
+    attn.use_recoverssm = True
+    attn.recoverssm_backend = "cute"
+    attn.recoverssm_records = None
+    attn.recoverssm_verify = None
+    attn._recoverssm_max_num_seqs = 4
+    attn._recoverssm_num_kda_layers = 1
+    attn._recoverssm_activation_dtype = torch.bfloat16
+    attn.local_num_heads = 2
+    attn.spec_query_len = 5
+    attn.head_dim = 8
+    attn.cache_config = SimpleNamespace(enable_prefix_caching=False)
+    attn.conv1d = SimpleNamespace(
+        weight=torch.empty((48, 1, 4), dtype=torch.float32, device="meta")
+    )
+
+    attn._init_recoverssm_device_state(attn.conv1d.weight.device)
+    assert attn.recoverssm_records is None
+    assert attn.recoverssm_verify is None
+    assert compiled_devices == []
+
+    attn.conv1d.weight = torch.empty((48, 1, 4), dtype=torch.float32, device="cpu")
+    attn._init_recoverssm_device_state(attn.conv1d.weight.device)
+    assert attn.recoverssm_records is not None
+    assert attn.recoverssm_records.correction.device == torch.device("cpu")
+    assert attn.recoverssm_verify is not None
+    assert attn.recoverssm_verify.device == torch.device("cpu")
+    assert attn.recoverssm_verify.counter.device == torch.device("cpu")
+    assert int(attn.recoverssm_verify.counter.item()) == 0
+    assert attn.recoverssm_verify.compiled is True
+    assert compiled_devices == [torch.device("cpu")]
+
+    # Verify specialized_decode `install_layers` resolves `conv1d.weight.device`
+    # even if `recoverssm_records` is still on `meta`.
+    triton_attn = SimpleNamespace(
+        recoverssm_backend="triton",
+        recoverssm_records=KDARecoverSSMRecords.allocate(
+            4, 2, 5, 8, torch.bfloat16, torch.device("meta")
+        ),
+        conv1d=SimpleNamespace(weight=torch.empty((48, 1, 4), device="cpu")),
+        deferred_recoverssm=False,
+    )
+    install_layers([SimpleNamespace(self_attn=triton_attn)])
+    assert triton_attn.recoverssm_records.correction.device == torch.device("cpu")
+    assert triton_attn.recoverssm_records.key_gate.device == torch.device("cpu")
+
+
 def test_daemon_prune_watchers_uses_poll_for_high_fds(monkeypatch) -> None:
     import select
 

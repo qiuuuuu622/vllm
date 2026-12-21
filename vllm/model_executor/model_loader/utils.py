@@ -4,6 +4,7 @@
 
 import inspect
 import time
+import types
 import warnings
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
@@ -26,6 +27,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+from vllm.model_executor.model_loader.weight_snapshot_state import _iter_attrs
 from vllm.model_executor.model_loader.weight_tying import maybe_retie_word_embeddings
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces import SupportsQuant
@@ -531,15 +533,74 @@ def _register_processed_tensors(
         _register(alias_name, obj, isinstance(obj, nn.Parameter))
 
 
+def _materialize_meta_value(
+    value: Any,
+    device: torch.device,
+    materialized_ids: set[int],
+    visited_objs: set[int],
+    depth: int,
+) -> None:
+    if isinstance(value, torch.Tensor):
+        if (
+            not isinstance(value, nn.Parameter)
+            and value.device.type == "meta"
+            and id(value) not in materialized_ids
+        ):
+            torch.utils.swap_tensors(value, torch.empty_like(value, device=device))
+            materialized_ids.add(id(value))
+        return
+    if depth <= 0 or isinstance(
+        value,
+        (
+            nn.Module,
+            type,
+            str,
+            bytes,
+            int,
+            float,
+            bool,
+            types.ModuleType,
+            types.FunctionType,
+            types.MethodType,
+            types.BuiltinFunctionType,
+        ),
+    ):
+        return
+    obj_id = id(value)
+    if obj_id in visited_objs:
+        return
+    visited_objs.add(obj_id)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            _materialize_meta_value(
+                item, device, materialized_ids, visited_objs, depth - 1
+            )
+    elif isinstance(value, dict):
+        for item in value.values():
+            _materialize_meta_value(
+                item, device, materialized_ids, visited_objs, depth - 1
+            )
+    else:
+        for attr_name, item in _iter_attrs(value):
+            if attr_name == "_modules" or attr_name.startswith("__"):
+                continue
+            _materialize_meta_value(
+                item, device, materialized_ids, visited_objs, depth - 1
+            )
+
+
 def _materialize_remaining_meta_tensors(model: nn.Module, device: torch.device) -> None:
     """Allocate tensors the daemon did not provide (left uninitialized).
 
     Also materializes plain meta `torch.Tensor` attributes (such as unbound
     `self.kv_cache = torch.tensor([])` placeholders on attention/indexer layers)
-    in place via `swap_tensors` so shared references stay aliased and custom
-    ops during `profile_run()` dispatch to the target device instead of meta.
+    and tensors nested inside runtime scratch containers (such as frozen/slotted
+    `KDARecoverSSMRecords` dataclasses or scratch tuples) in place via
+    `swap_tensors` so shared references stay aliased and custom ops during
+    `profile_run()` or warmup dispatch to the target device instead of meta.
     """
     materialized_ids: set[int] = set()
+    visited_objs: set[int] = set()
     for module_name, module in model.named_modules():
         for leaf, param in list(module._parameters.items()):
             if param is not None and param.device.type == "meta":
@@ -554,12 +615,11 @@ def _materialize_remaining_meta_tensors(model: nn.Module, device: torch.device) 
         for leaf, buffer in list(module._buffers.items()):
             if buffer is not None and buffer.device.type == "meta":
                 module._buffers[leaf] = torch.empty_like(buffer, device=device)
-        for attr in module.__dict__.values():
-            if (
-                isinstance(attr, torch.Tensor)
-                and not isinstance(attr, nn.Parameter)
-                and attr.device.type == "meta"
-                and id(attr) not in materialized_ids
-            ):
-                torch.utils.swap_tensors(attr, torch.empty_like(attr, device=device))
-                materialized_ids.add(id(attr))
+        for attr_name, attr in _iter_attrs(module):
+            if attr_name in (
+                "_parameters",
+                "_buffers",
+                "_modules",
+            ) or attr_name.startswith("__"):
+                continue
+            _materialize_meta_value(attr, device, materialized_ids, visited_objs, 6)
