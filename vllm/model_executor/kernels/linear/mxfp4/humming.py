@@ -100,6 +100,7 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
 
     def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
         from vllm.model_executor.layers.quantization.utils.humming.linear import (
+            HummingLinearForward,
             retire_unused_humming_params,
         )
         from vllm.model_executor.layers.quantization.utils.humming.schema import (
@@ -126,7 +127,7 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
             if hasattr(layer, "input_size_per_partition")
             else layer.input_size
         )
-        self.layer_config = prepare_layer_config(
+        layer_config = prepare_layer_config(
             shape_n=sum(layer.output_partition_sizes),
             shape_k=in_features,
             weight_schema=weight_schema,
@@ -138,10 +139,11 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
             device=layer.weight.device,
         )
         retire_unused_humming_params(
-            layer, weight_schema, input_schema, layer_config=self.layer_config
+            layer, weight_schema, input_schema, layer_config=layer_config
         )
-        self.compute_config = get_humming_linear_compute_config()
-        self.locks = create_humming_locks(layer.weight.device)
+        self.humming = HummingLinearForward.from_layer(
+            layer, layer_config, weight_schema.hadamard_block_size
+        )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.weight_scale.data = layer.weight_scale.data.view(torch.float8_e8m0fnu)
