@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -464,6 +465,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         index_q_out_slice: torch.Tensor | None = None,
         index_rel_range: tuple[int, int] | None = None,
         prefer_cublas_mxfp8: bool = False,
+        deferred_q_b: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> None:
         """Run ``q_a/kv_a`` RMSNorm, ``q_b_proj``, and optional
         ``indexer.wq_index`` on a contiguous token slice into pre-allocated
@@ -502,7 +504,8 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         # Share one swizzled MXFP8 quantization across q_b_proj and wq_index
         # when both project the exact same slice via cuBLASLt MXFP8.
         if (
-            wq_index is not None
+            deferred_q_b is None
+            and wq_index is not None
             and index_rel_range == (0, num_rows)
             and _mla_linear_supports_cublas_mxfp8(
                 self.q_b_proj, prefer_cublas_mxfp8=prefer_cublas_mxfp8
@@ -568,12 +571,15 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                 _mla_linear_direct_out(wq_index, qr_s, index_q_out_slice)
             return
 
-        _mla_linear_direct_out(
-            self.q_b_proj,
-            qr_s,
-            q_out_slice,
-            prefer_cublas_mxfp8=prefer_cublas_mxfp8,
-        )
+        if deferred_q_b is not None:
+            deferred_q_b.append((qr_s, q_out_slice))
+        else:
+            _mla_linear_direct_out(
+                self.q_b_proj,
+                qr_s,
+                q_out_slice,
+                prefer_cublas_mxfp8=prefer_cublas_mxfp8,
+            )
         if wq_index is not None:
             assert index_q_out_slice is not None and index_rel_range is not None
             rel0, rel1 = index_rel_range
@@ -606,6 +612,21 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         q_c = None
         kv_lora = None
+        pending_mla_kv = None
+        deferred_q_b: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+        deferred_q_input: torch.Tensor | QuantizedActivation | None = None
+        can_overlap_mla_kv = (
+            envs.VLLM_SM120_DSA_OVERLAP_MLA_KV_GATHER
+            and self.is_sparse
+            and not self.skip_topk
+            and self.indexer is not None
+            and self.rotary_emb is None
+            and not self.dcp_q_replicate
+            and hidden_states.shape[0] > 0
+            and not in_cudagraph_capture_or_warmup()
+            and not torch.compiler.is_compiling()
+            and hasattr(self.mla_attn.impl, "prepare_overlapped_dcp_kv_gather")
+        )
 
         if precomputed_row_range is not None:
             assert self.q_lora_rank is not None
@@ -618,6 +639,9 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             k_pe = precomputed_qkv_lora[
                 :, self.q_lora_rank + self.kv_lora_rank :
             ].unsqueeze(1)
+            impl: Any = self.mla_attn.impl
+            if can_overlap_mla_kv and impl.can_overlap_dcp_kv_gather(self.mla_attn):
+                deferred_q_b = []
             for s, e in ((0, r_start), (r_end, num_tokens)):
                 if e <= s:
                     continue
@@ -641,11 +665,16 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                     ),
                     index_q_out_slice=idx_dst,
                     index_rel_range=idx_rel,
+                    deferred_q_b=deferred_q_b,
                 )
             q_proj_layer = self.q_b_proj
             q = precomputed_q
             kv_c_normed = precomputed_kv_c_normed
             q_c = precomputed_q_c
+            if deferred_q_b is not None:
+                pending_mla_kv = impl.prepare_overlapped_dcp_kv_gather(
+                    self.mla_attn, kv_c_normed, k_pe
+                )
         else:
             if self.q_lora_rank is not None:
                 assert self.fused_qkv_a_proj is not None, (
@@ -797,47 +826,81 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             # Add head dim of 1 to k_pe
             k_pe = k_pe.unsqueeze(1)
 
-            q = q_proj_layer(q_proj_input)[0]
+            if can_overlap_mla_kv:
+                impl_obj: Any = self.mla_attn.impl
+                pending_mla_kv = impl_obj.prepare_overlapped_dcp_kv_gather(
+                    self.mla_attn, kv_c_normed, k_pe
+                )
+            if pending_mla_kv is not None:
+                deferred_q_input = q_proj_input
+                q = None
+            else:
+                q = q_proj_layer(q_proj_input)[0]
         heads = self.num_heads
         if self.dcp_q_replicate:
             heads *= q_proj_layer.group_size
-        q = q.view(-1, heads, self.qk_head_dim)
+        if q is not None:
+            q = q.view(-1, heads, self.qk_head_dim)
+            if self.rotary_emb is not None:
+                q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
+                    positions, q[..., self.qk_nope_head_dim :], k_pe
+                )
 
-        if self.rotary_emb is not None:
-            q[..., self.qk_nope_head_dim :], k_pe = self.rotary_emb(
-                positions, q[..., self.qk_nope_head_dim :], k_pe
+        try:
+            if self.indexer and self.is_sparse and not self.skip_topk:
+                indexer_kwargs: dict[str, torch.Tensor] = {}
+                if precomputed_wkv is not None:
+                    indexer_kwargs["precomputed_wkv"] = precomputed_wkv
+                if precomputed_index_q is not None:
+                    indexer_kwargs["precomputed_index_q"] = precomputed_index_q
+                if pending_mla_kv is not None:
+                    from vllm.v1.attention.backends.mla import (
+                        flashinfer_mla_sparse_sm120 as _fi_sm120,
+                    )
+
+                    scope = _fi_sm120.sm120_mla_kv_gather_scope(pending_mla_kv)
+                else:
+                    scope = nullcontext()
+                with scope:
+                    self.indexer(
+                        hidden_states,
+                        q_c,
+                        positions,
+                        self.indexer_rope_emb,
+                        **indexer_kwargs,
+                    )
+            if self.is_sparse:
+                mla_impl: Any = self.mla_attn.impl
+                mla_impl.record_logical_topk_ready()
+
+            if pending_mla_kv is not None and not pending_mla_kv.started:
+                pending_mla_kv.start()
+            if deferred_q_b is not None:
+                assert self.q_b_proj is not None
+                for qr_s, q_out_slice in deferred_q_b:
+                    _mla_linear_direct_out(self.q_b_proj, qr_s, q_out_slice)
+            elif deferred_q_input is not None:
+                q = q_proj_layer(deferred_q_input)[0].view(-1, heads, self.qk_head_dim)
+            assert q is not None
+
+            if llama_4_scaling is not None:
+                q *= llama_4_scaling
+
+            q_dcp_replicated = None
+            if self.dcp_q_replicate:
+                q_dcp_replicated, q = q, q_proj_layer._local_view(q)
+
+            attn_out = self.mla_attn(
+                q,
+                kv_c_normed,
+                k_pe,
+                output_shape=(hidden_states.shape[0], self.num_heads * self.v_head_dim),
+                q_dcp_replicated=q_dcp_replicated,
+                skip_kv_cache_update=pending_mla_kv is not None,
             )
-
-        if self.indexer and self.is_sparse and not self.skip_topk:
-            indexer_kwargs: dict[str, torch.Tensor] = {}
-            if precomputed_wkv is not None:
-                indexer_kwargs["precomputed_wkv"] = precomputed_wkv
-            if precomputed_index_q is not None:
-                indexer_kwargs["precomputed_index_q"] = precomputed_index_q
-            self.indexer(
-                hidden_states,
-                q_c,
-                positions,
-                self.indexer_rope_emb,
-                **indexer_kwargs,
-            )
-        if self.is_sparse:
-            self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
-
-        if llama_4_scaling is not None:
-            q *= llama_4_scaling
-
-        q_dcp_replicated = None
-        if self.dcp_q_replicate:
-            q_dcp_replicated, q = q, q_proj_layer._local_view(q)
-
-        attn_out = self.mla_attn(
-            q,
-            kv_c_normed,
-            k_pe,
-            output_shape=(hidden_states.shape[0], self.num_heads * self.v_head_dim),
-            q_dcp_replicated=q_dcp_replicated,
-        )
+        finally:
+            if pending_mla_kv is not None:
+                pending_mla_kv.cleanup()
 
         if self.g_proj is not None:
             gate = (
