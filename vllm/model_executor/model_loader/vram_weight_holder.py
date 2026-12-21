@@ -39,7 +39,8 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 DEFAULT_VRAM_HOLDER_SOCKET = "/run/vllm-warm-pool/vram-weights.sock"
-DEFAULT_CHUNK_BYTES = 256 << 20  # 256 MiB chunks -> <= ~0.5 GiB peak overhead
+DEFAULT_CHUNK_MB = 2048
+DEFAULT_CHUNK_BYTES = DEFAULT_CHUNK_MB << 20  # 2 GiB chunks -> ~8x fewer VMM ioctls
 MIN_CHUNK_BYTES = 16 << 20
 MAX_CHUNK_BYTES = 2 << 30
 MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR = 1
@@ -58,6 +59,19 @@ _TARGET_NOFILE = 65536
 def _log(msg: str) -> None:
     sys.stderr.write(f"[vram-weight-holder pid={os.getpid()}] {msg}\n")
     sys.stderr.flush()
+
+
+def resolve_default_chunk_bytes() -> int:
+    """Resolve default VMM chunk size in bytes, honoring
+    `VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB` (default 2048 MiB = 2 GiB)."""
+    raw = os.environ.get("VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB")
+    if raw is None or not raw.strip():
+        return DEFAULT_CHUNK_BYTES
+    try:
+        mb = int(raw.strip())
+    except ValueError:
+        return DEFAULT_CHUNK_BYTES
+    return max(MIN_CHUNK_BYTES, min(mb << 20, MAX_CHUNK_BYTES))
 
 
 def round_up(value: int, multiple: int) -> int:
@@ -896,7 +910,12 @@ class VramWeightHolder:
             cache_key = str(req.get("cache_key", ""))
             norm_identity = req.get("norm_identity")
             total_bytes = int(req.get("total_bytes", 0))
-            chunk_bytes = int(req.get("chunk_bytes", DEFAULT_CHUNK_BYTES))
+            raw_chunk_bytes = req.get("chunk_bytes")
+            chunk_bytes = (
+                resolve_default_chunk_bytes()
+                if raw_chunk_bytes is None
+                else int(raw_chunk_bytes)
+            )
             chunk_bytes = max(self._min_chunk_bytes, min(chunk_bytes, MAX_CHUNK_BYTES))
             with self._gpu_lock(gpu_key):
                 _, evicted_bytes = self._evict_slot_locked(gpu_key, role)
@@ -1025,9 +1044,7 @@ class VramWeightHolder:
                         cur = self._sessions.get(session_id)
                     if cur is not session:
                         raise ValueError(f"Write session {session_id!r} was aborted")
-                    missing = [
-                        i for i, c in enumerate(session.chunks) if c is None
-                    ]
+                    missing = [i for i, c in enumerate(session.chunks) if c is None]
                     if missing:
                         raise ValueError(
                             f"Cannot commit session {session_id!r}: "
@@ -1084,9 +1101,11 @@ class VramWeightHolder:
                 with self._gpu_lock(session.gpu_key):
                     with self._meta_lock:
                         cur = self._sessions.pop(session_id, None)
-                        if cur is session and self._writing.get(
-                            (session.gpu_key, session.role)
-                        ) is session:
+                        if (
+                            cur is session
+                            and self._writing.get((session.gpu_key, session.role))
+                            is session
+                        ):
                             self._writing.pop((session.gpu_key, session.role), None)
                     if cur is session:
                         freed = self._release_chunks(session.chunks)
@@ -1323,9 +1342,7 @@ class VramHolderClient:
         resp, resp_fds = recv_frame(self._sock)
         if resp.get("status") != "ok":
             close_fds_quietly(resp_fds)
-            raise RuntimeError(
-                f"VRAM weight holder error: {resp.get('message', resp)}"
-            )
+            raise RuntimeError(f"VRAM weight holder error: {resp.get('message', resp)}")
         return resp, resp_fds
 
     def status(self) -> dict[str, Any]:

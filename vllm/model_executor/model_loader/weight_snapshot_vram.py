@@ -8,10 +8,12 @@ Works alongside the standalone `vram_weight_holder` daemon:
   (`PROT_READ` by default) and builds the model on `meta` (<0.2s, 0 extra VRAM).
 - Cold miss: evicts any stale slab for `(gpu, role)` *before* loading from disk,
   drops temporary model wrappers once post-processed, streams unique storages in
-  ascending `data_ptr` order into incremental 256 MiB VMM chunks while releasing
-  each freed PyTorch/CuMem segment immediately (bounding peak overhead to
-  ~chunk_size instead of 2x model weights), commits the slab, flips access to
-  `PROT_READ`, and rebuilds the model through the exact warm-hit path.
+  ascending `data_ptr` order into incremental 2 GiB VMM chunks (configurable via
+  `VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB`) while releasing each freed PyTorch/CuMem
+  segment immediately (bounding peak overhead to ~chunk_size instead of 2x model
+  weights), commits the slab, flips access to `PROT_READ`, and rebuilds the
+  model through the exact warm-hit path (dynamically restoring any `chunk_sizes`
+  list, including legacy 256 MiB slabs already held by a running daemon).
 """
 
 from __future__ import annotations
@@ -581,7 +583,7 @@ def _stream_storages_into_vram_slab(
         next_chunk = 0
         freed_since_reclaim = 0
         reclaim_threshold = min(
-            chunk_sizes[0] if chunk_sizes else (256 << 20), 64 << 20
+            chunk_sizes[0] if chunk_sizes else MAX_CHUNK_BYTES, 64 << 20
         )
 
         def _alloc_chunk_with_reclaim(chunk_idx: int) -> tuple[int, int]:
@@ -928,9 +930,7 @@ def load_model_vram_snapshot(
 
     unsupported_reason = _can_use_vram_pre_processed(model)
     all_supported = (
-        all_reduce_int(
-            world.cpu_group, int(unsupported_reason is None), ReduceOp.MIN
-        )
+        all_reduce_int(world.cpu_group, int(unsupported_reason is None), ReduceOp.MIN)
         == 1
     )
     if not all_supported:
@@ -1077,9 +1077,7 @@ def load_model_vram_snapshot(
         s.get("device") == "cpu" and s.get("pinned")
         for s in manifest_payload["storages"]
     )
-    cpu_base_u8 = _map_cpu_memfd(
-        local_cpu_memfd, plan.total_cpu_bytes, pin=any_pinned
-    )
+    cpu_base_u8 = _map_cpu_memfd(local_cpu_memfd, plan.total_cpu_bytes, pin=any_pinned)
     local_cpu_memfd = None
     rebuilt = _build_model_from_vram_slab(
         config,

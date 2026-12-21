@@ -18,6 +18,8 @@ at offset 0, so its rank alone never sees those views move.
 """
 
 import itertools
+import os
+import re
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -33,6 +35,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.model_executor.warmup.scheduler import (
     estimate_shape_compile_weight,
+    get_local_rank_and_world_size,
     schedule_warmup_items_for_rank,
 )
 from vllm.platforms import current_platform
@@ -45,6 +48,10 @@ logger = init_logger(__name__)
 _MAX_COMBINATIONS = 256
 _I32_REPS = (1, 16, 2)
 _I64_REPS = (1 << 31, (1 << 31) + 1)
+_PER_RANK_CACHE_SEGMENT_RE = re.compile(
+    r"(?:^|[._-])(?:local_?rank|rank|rk|gpu|tp|dp|ep|pp|worker)[._-]?\d+(?:$|[._-])",
+    re.IGNORECASE,
+)
 
 
 class _FloatSentinel:
@@ -221,7 +228,9 @@ def specialization_jobs(
     arguments, once per launch that differs elsewhere. `varying_by_name`
     replaces what the launches show vary, per kernel name."""
     jobs: list[tuple[Any, dict[str, Any]]] = []
-    for fn, launches in launches_by_fn.items():
+    for fn, launches in sorted(
+        launches_by_fn.items(), key=lambda item: _kernel_name(item[0])
+    ):
         varying = (varying_by_name or {}).get(_kernel_name(fn)) or _varying_args(
             fn, launches
         )
@@ -239,6 +248,177 @@ def specialization_jobs(
                 for combination in _combinations(varying)
             )
     return jobs
+
+
+def _resolve_triton_cache_dir() -> str:
+    raw = os.environ.get("TRITON_CACHE_DIR")
+    if not raw:
+        try:
+            from triton import knobs
+
+            raw = getattr(getattr(knobs, "cache", None), "dir", None)
+        except Exception:
+            raw = None
+    return raw or "~/.triton/cache"
+
+
+def _is_shared_triton_cache_dir(cache_dir: str | None = None) -> bool:
+    """True when `TRITON_CACHE_DIR` points to a host-shared path rather than a
+    per-rank isolated directory."""
+    raw = (_resolve_triton_cache_dir() if cache_dir is None else str(cache_dir)).strip()
+    if not raw or "{rank}" in raw or "%d" in raw:
+        return False
+    normalized = os.path.normpath(os.path.expanduser(raw))
+    return not any(
+        _PER_RANK_CACHE_SEGMENT_RE.search(part)
+        for part in normalized.split(os.sep)
+        if part
+    )
+
+
+def _job_specialization_key(
+    fn: Any, kwargs: dict[str, Any]
+) -> tuple[str, tuple[tuple[Any, ...], ...]]:
+    """Deterministic cross-process specialization key for deduplicating and
+    canonically ordering Triton warmup compile jobs."""
+    params = {p.name: p for p in getattr(fn, "params", ())}
+    arg_keys: list[tuple[Any, ...]] = []
+    for name, val in kwargs.items():
+        param = params.get(name)
+        if param is not None and not param.is_constexpr:
+            if param.do_not_specialize:
+                if _is_int(val):
+                    arg_keys.append((name, "dns_int", _is_i32(val)))
+                elif type(val) is float:
+                    arg_keys.append((name, "dns_float"))
+                elif isinstance(val, TritonWarmupTensor):
+                    arg_keys.append(
+                        (name, "dns_ptr", str(val.dtype), val.ptr_range_bytes)
+                    )
+                else:
+                    arg_keys.append((name, "dns_val", repr(val)))
+            elif _is_int(val):
+                int_cls = 1 if val == 1 else (16 if val % 16 == 0 else 2)
+                arg_keys.append((name, "int", _is_i32(val), int_cls))
+            elif type(val) is float:
+                arg_keys.append((name, "float"))
+            elif isinstance(val, TritonWarmupTensor):
+                aligned = True if param.do_not_specialize_on_alignment else val.aligned
+                arg_keys.append(
+                    (name, "ptr", str(val.dtype), aligned, val.ptr_range_bytes)
+                )
+            else:
+                arg_keys.append((name, "val", repr(val)))
+        else:
+            arg_keys.append((name, "opt", repr(val)))
+    return (_kernel_name(fn), tuple(arg_keys))
+
+
+def _dedupe_and_sort_jobs(
+    jobs: list[tuple[Any, dict[str, Any]]],
+) -> list[tuple[Any, dict[str, Any]]]:
+    """Deduplicate identical Triton specialization classes and sort by a
+    deterministic cross-process key."""
+    by_key: dict[
+        tuple[str, tuple[tuple[Any, ...], ...]], tuple[Any, dict[str, Any]]
+    ] = {}
+    for fn, kwargs in jobs:
+        key = _job_specialization_key(fn, kwargs)
+        if key not in by_key:
+            by_key[key] = (fn, kwargs)
+    return [by_key[k] for k in sorted(by_key)]
+
+
+def _group_barrier_fn(group: Any) -> Callable[[], None] | None:
+    if group is None:
+        return None
+    cpu_group = getattr(group, "cpu_group", None)
+    if cpu_group is not None:
+        return lambda: torch.distributed.barrier(group=cpu_group)
+    barrier = getattr(group, "barrier", None)
+    if callable(barrier):
+        return barrier
+    return None
+
+
+def _resolve_local_shard_plan() -> tuple[int, int, Callable[[], None] | None]:
+    """Return `(shard_rank, shard_size, barrier_fn)` for co-located ranks that
+    share `TRITON_CACHE_DIR` and run identical warmup stages, or `(0, 1, None)`."""
+    if not _is_shared_triton_cache_dir():
+        return 0, 1, None
+    try:
+        from vllm.distributed import parallel_state
+
+        try:
+            world = parallel_state.get_world_group()
+        except AssertionError:
+            world = None
+        try:
+            tp_group = parallel_state.get_tp_group()
+        except AssertionError:
+            tp_group = None
+        try:
+            pp_size = parallel_state.get_pp_group().world_size
+        except AssertionError:
+            pp_size = 1
+
+        group: Any = None
+        if tp_group is not None and int(getattr(tp_group, "world_size", 1)) > 1:
+            group = tp_group
+        elif (
+            world is not None
+            and pp_size <= 1
+            and int(getattr(world, "world_size", 1)) > 1
+        ):
+            group = world
+        if group is None:
+            return 0, 1, None
+
+        barrier_fn = _group_barrier_fn(group)
+        if barrier_fn is None:
+            return 0, 1, None
+
+        node_ranks = parallel_state.get_node_ranks()
+        group_ranks = getattr(group, "ranks", None)
+        global_rank = getattr(world, "rank", None)
+        if node_ranks is not None and group_ranks and global_rank is not None:
+            my_node = next((nr for nr in node_ranks if global_rank in nr), None)
+            if my_node is None:
+                return 0, 1, None
+            co_located = sorted(r for r in group_ranks if r in my_node)
+            if len(co_located) <= 1 or global_rank not in co_located:
+                return 0, 1, None
+            return co_located.index(global_rank), len(co_located), barrier_fn
+
+        local_rank, local_world_size = get_local_rank_and_world_size()
+        if local_world_size <= 1:
+            return 0, 1, None
+
+        group_ws = int(getattr(group, "world_size", 1))
+        if group_ranks:
+            rig = getattr(group, "rank_in_group", None)
+            if rig is None:
+                if global_rank is None or global_rank not in group_ranks:
+                    return 0, 1, None
+                my_global = int(global_rank)
+            else:
+                my_global = int(group_ranks[int(rig)])
+            my_node_id = my_global // local_world_size
+            co_located = sorted(
+                r for r in group_ranks if (int(r) // local_world_size) == my_node_id
+            )
+            if len(co_located) <= 1 or my_global not in co_located:
+                return 0, 1, None
+            return co_located.index(my_global), len(co_located), barrier_fn
+
+        shard_size = min(group_ws, local_world_size)
+        if shard_size <= 1:
+            return 0, 1, None
+        rig = getattr(group, "rank_in_group", None)
+        eff_rank = local_rank if rig is None else int(rig)
+        return eff_rank % shard_size, shard_size, barrier_fn
+    except Exception:
+        return 0, 1, None
 
 
 class TritonLaunchRecorder:
@@ -298,16 +478,55 @@ class TritonLaunchRecorder:
         object from every rank that ran the same steps."""
         if not self.enabled:
             return 0
-        varying = self.varying()
+        local_varying = self.varying()
+        per_rank_varying: list[dict[str, Varying]] | None = None
         if all_gather is not None:
-            varying = merge_varying(all_gather(varying))
-        jobs = specialization_jobs(self._launches, varying)
-        if not jobs:
+            per_rank_varying = all_gather(local_varying)
+            varying = merge_varying(per_rank_varying)
+        else:
+            varying = local_varying
+
+        shard_rank, shard_size, barrier_fn = _resolve_local_shard_plan()
+        raw_jobs = specialization_jobs(self._launches, varying)
+        unique_jobs = _dedupe_and_sort_jobs(raw_jobs)
+        total_unique = len(unique_jobs)
+        if not unique_jobs:
+            if shard_size > 1 and barrier_fn is not None:
+                barrier_fn()
             return 0
-        jobs = schedule_warmup_items_for_rank(
-            jobs,
-            weight_fn=lambda job: estimate_shape_compile_weight(job[1]),
-        )
+
+        if shard_size > 1 and barrier_fn is not None:
+            # Any kernel recorded by every peer rank is sharded 1/N across
+            # local ranks into the shared TRITON_CACHE_DIR; asymmetric rank-only
+            # kernels (if any) stay local so nothing is ever skipped.
+            universal_kernels = (
+                {
+                    name
+                    for name in varying
+                    if all(name in rank_map for rank_map in per_rank_varying)
+                }
+                if per_rank_varying
+                else {_kernel_name(fn) for fn, _ in unique_jobs}
+            )
+            sharded_pool = [
+                job for job in unique_jobs if _kernel_name(job[0]) in universal_kernels
+            ]
+            local_only = [
+                job
+                for job in unique_jobs
+                if _kernel_name(job[0]) not in universal_kernels
+            ]
+            jobs = [
+                job
+                for idx, job in enumerate(sharded_pool)
+                if idx % shard_size == shard_rank
+            ] + local_only
+        else:
+            jobs = schedule_warmup_items_for_rank(
+                unique_jobs,
+                weight_fn=lambda job: estimate_shape_compile_weight(job[1]),
+            )
+
         from triton.runtime.driver import driver
 
         device = driver.active.get_current_device()
@@ -326,12 +545,15 @@ class TritonLaunchRecorder:
                     failures.append(e)
 
         start, before = time.perf_counter(), compiled()
-        try:
-            compile_triton_warmup(compile_all, len(jobs))
-        except Exception as e:
-            failures.append(e)
-        failures.extend(_settle(fns, device))
-        retain_b12x_triton_kernels(fns, device)
+        if jobs:
+            try:
+                compile_triton_warmup(compile_all, len(jobs))
+            except Exception as e:
+                failures.append(e)
+            failures.extend(_settle(fns, device))
+            retain_b12x_triton_kernels(fns, device)
+        if shard_size > 1 and barrier_fn is not None:
+            barrier_fn()
         if failures:
             # E.g. a stride specialized to 1 that the kernel casts: no launch
             # takes such a specialization.
@@ -345,12 +567,18 @@ class TritonLaunchRecorder:
             reverse=True,
         )
         num_added = sum(count for count, _ in added)
+        shard_desc = (
+            f"{len(jobs)}/{total_unique} shard checked on local_rank "
+            f"{shard_rank}/{shard_size}"
+            if shard_size > 1 and barrier_fn is not None
+            else f"{len(jobs)} checked"
+        )
         logger.info(
             "Compiled %d Triton specializations of %d warmup-launched kernels "
-            "(%d checked, %d rejected by the kernels) in %.2f s; most: %s",
+            "(%s, %d rejected by the kernels) in %.2f s; most: %s",
             num_added,
-            len(fns),
-            len(jobs),
+            len(self._launches),
+            shard_desc,
             len(failures),
             time.perf_counter() - start,
             ", ".join(f"{name}={count}" for count, name in added[:8]),

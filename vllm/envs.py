@@ -208,7 +208,7 @@ if TYPE_CHECKING:
     VLLM_SERVER_DEV_MODE: bool = False
     VLLM_WEIGHT_SNAPSHOT_DIR: str | None = None
     VLLM_WEIGHT_SNAPSHOT_VRAM_SOCKET: str | None = None
-    VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB: int = 256
+    VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB: int = 2048
     VLLM_WEIGHT_SNAPSHOT_VRAM_READONLY: bool = True
     VLLM_WEIGHT_SNAPSHOT_VRAM_FALLBACK: bool = True
     VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH: bool = False
@@ -2230,10 +2230,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_WEIGHT_SNAPSHOT_VRAM_SOCKET": lambda: (
         os.getenv("VLLM_WEIGHT_SNAPSHOT_VRAM_SOCKET", "").strip() or None
     ),
-    # Physical VMM slab chunk size in MiB (clamped to 16..2048) used during
-    # incremental cold population to bound peak VRAM overhead well below 2x.
+    # Physical VMM slab chunk size in MiB (clamped to 16..2048, default 2048 =
+    # 2 GiB) to minimize NVIDIA UVM/RM lock contention across 8-GPU imports
+    # while bounding cold-population peak VRAM overhead well below 2x.
     "VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB": lambda: int(
-        os.getenv("VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB", "256")
+        os.getenv("VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB", "2048")
     ),
     # Map committed VRAM weight slabs read-only (CU_MEM_ACCESS_FLAGS_PROT_READ)
     # on warm hits and after cold population so accidental in-place writes fail
@@ -2623,9 +2624,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # num_tokens <= 256) with Split-D Gram-matrix parallelism and fused
     # F8_128x4 swizzled MXFP8 quantization (plus optional Humming scales).
     "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE": lambda: (
-        os.getenv("VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", "0")
-        .strip()
-        .lower()
+        os.getenv("VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Opt-in SM120 CUDA-Graph-safe decode MXFP8-packed sequence-parallel
@@ -2643,9 +2642,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # routed_expert_down_proj (+ packed Humming MXFP8 quantization when raw
     # MXFP8 RDMA dispatch is active) on the auxiliary down-proj stream.
     "VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ": lambda: (
-        os.getenv("VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ", "0")
-        .strip()
-        .lower()
+        os.getenv("VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Opt-in FlashKDA K1 inline width-4 causal conv1d + SiLU (eliminates
@@ -2757,17 +2754,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ("" keeps default "65-320:spec,321-1024:trtllm"; engines: spec (8-tok
     # tcgen05), spec16 (16-tok tcgen05), trtllm; e.g.
     # "65-256:spec,257-640:spec16,641-1024:trtllm").
-    "VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES": lambda: (
-        os.getenv("VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES", "").strip()
-    ),
+    "VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES": lambda: os.getenv(
+        "VLLM_KIMI_K3_B300_WIDE_MOE_ENGINES", ""
+    ).strip(),
     # Opt-in B300 (SM100/103) K3.1 DSpark ShardedMarkov fast wide path:
     # (1) fused all_gather_into_tensor + sharded cache scatter eliminating the
     # [TP, M, V/TP] -> [M, V] transpose copy past ROWS_CAP=64; (2) wide
     # Lamport top-1 Gather mailboxes up to max_rows (<=256, 64 KiB symm mem).
     "VLLM_KIMI_K3_B300_SHARDED_MARKOV_FUSED_SCATTER": lambda: (
-        os.getenv("VLLM_KIMI_K3_B300_SHARDED_MARKOV_FUSED_SCATTER", "0")
-        .strip()
-        .lower()
+        os.getenv("VLLM_KIMI_K3_B300_SHARDED_MARKOV_FUSED_SCATTER", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Opt-in B300 K3.1 dynamic spec ladder guard for pad_spec_decode: defer
@@ -2799,9 +2794,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # with early exit and flattened peer stores, plus active-lane bit-plane
     # polling and parallel post-plane key-pair reload in `exchange_merge_digits`.
     "VLLM_KIMI_K3_B300_TOPK_EXCHANGE_FAST_RESCUE": lambda: (
-        os.getenv("VLLM_KIMI_K3_B300_TOPK_EXCHANGE_FAST_RESCUE", "0")
-        .strip()
-        .lower()
+        os.getenv("VLLM_KIMI_K3_B300_TOPK_EXCHANGE_FAST_RESCUE", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Opt-in B300 (SM100/103) K3.1 DCP=8 mid-batch 2-CTA/row `IndexerLocalTopk`
@@ -2824,9 +2817,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # eliminating all 92 LamportCopyKernel launches and 1.27 GB/step intermediate
     # hidden copies when VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSION_MAX > 0.
     "VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES": lambda: (
-        os.getenv("VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES", "0")
-        .strip()
-        .lower()
+        os.getenv("VLLM_KIMI_K3_B300_WIDE_MOE_TAIL_FUSE_ATTN_RES", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Optional schedule override for wide KimiK3LatentMoETailOp (max_m > 128):
@@ -2867,9 +2858,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # PDL predecessor SMEM headroom (ClusterAttnRes ~3 KB) on 1-CTA/SM launches
     # and enables 2-CTA/SM residency on compact split-K tactics (<= 112 KiB).
     "VLLM_KIMI_K3_B300_PROJ_SPLITK_EXACT_SMEM": lambda: (
-        os.getenv("VLLM_KIMI_K3_B300_PROJ_SPLITK_EXACT_SMEM", "0")
-        .strip()
-        .lower()
+        os.getenv("VLLM_KIMI_K3_B300_PROJ_SPLITK_EXACT_SMEM", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Opt-in B300 (SM100/103) DecodeProjection SplitKGemm tactic policy for
@@ -3191,20 +3180,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Return-path codec for the `cake` base kernel in unified hybrid mode
     # ("bf16" or "int8").
-    "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_RETURN_CODEC": lambda: os.getenv(
-        "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_RETURN_CODEC", "bf16"
-    )
-    .strip()
-    .lower(),
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_RETURN_CODEC": lambda: (
+        os.getenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_RETURN_CODEC", "bf16")
+        .strip()
+        .lower()
+    ),
     # Optional override for `cake` `transport_table` in unified hybrid mode
     # (empty derives from `flashinfer_moe_ep_nosync_transport`: auto->auto,
     # nic->all_gin, p2p->all_lsa; accepts auto, tuned, all_gin, all_lsa,
     # lsa_where_reachable).
-    "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_TRANSPORT_TABLE": lambda: os.getenv(
-        "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_TRANSPORT_TABLE", ""
-    )
-    .strip()
-    .lower(),
+    "VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_TRANSPORT_TABLE": lambda: (
+        os.getenv("VLLM_FLASHINFER_MOE_EP_NOSYNC_CAKE_TRANSPORT_TABLE", "")
+        .strip()
+        .lower()
+    ),
     # Wire codec for FlashInfer SM120 pure-RDMA MoE AlltoAll dispatch
     # ("auto", "fp8", "nvfp4", or "bf16"). "auto" keeps the experts' input
     # precision: FP8 for FP8 block-128 experts, BF16 otherwise. "fp8" and
@@ -3532,10 +3521,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Ignored in "combine" mode where dispatch runs uncontended on full SMs.
     "VLLM_FLASHINFER_RDMA_1WAVE_DISPATCH_SMS": lambda: max(
         0,
-        int(
-            os.getenv("VLLM_FLASHINFER_RDMA_1WAVE_DISPATCH_SMS", "0").strip()
-            or "0"
-        ),
+        int(os.getenv("VLLM_FLASHINFER_RDMA_1WAVE_DISPATCH_SMS", "0").strip() or "0"),
     ),
     # Optional combine SM budget for 1-Wave split-shared-combine (default 0 =
     # leave FlashInfer default / VLLM_FLASHINFER_RDMA_COMBINE_NUM_SMS intact).
@@ -3953,8 +3939,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SM120 `CoefficientsMmaP2` to overlap static `fn` weight loads with the
     # preceding `PostCollapse` kernel on the main stream.
     "VLLM_DSV41_MHC_COEFF_PDL": lambda: (
-        os.environ.get("VLLM_DSV41_MHC_COEFF_PDL", "0").strip().lower()
-        in ("true", "1")
+        os.environ.get("VLLM_DSV41_MHC_COEFF_PDL", "0").strip().lower() in ("true", "1")
     ),
     # SM120 Humming GROUPED_MASKED Track 1A + 1P/5P Prefill tuning
     # refinement (raises prefill_cut to 128*E+1, fixes E<=18 sawtooth 48->64,
@@ -4008,9 +3993,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 1-thread Triton device-side assert on the current stream (trapping before
     # OOB expert writes on overflow instead of dynamically reallocating).
     "VLLM_HUMMING_COMPACT_ROW_CAP_DEVICE_GUARD": lambda: (
-        os.environ.get("VLLM_HUMMING_COMPACT_ROW_CAP_DEVICE_GUARD", "0")
-        .strip()
-        .lower()
+        os.environ.get("VLLM_HUMMING_COMPACT_ROW_CAP_DEVICE_GUARD", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # SM120 mHC PostCollapseV2Prefetch (REG:78, 2 CTA/SM, M<=256 or
@@ -4131,25 +4114,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of 2x1024 (4 kernels), cutting launches & fn weight reads by 50%
     # (0-ULP bit-exact). Valid range: 1024..2048 in 128-row steps.
     "VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS": lambda: (
-        (
-            lambda raw: (
-                1536
-                if not raw
-                else (
-                    lambda val: (
-                        val
-                        if (1024 <= val <= 2048 and val % 128 == 0)
-                        else (_ for _ in ()).throw(
-                            ValueError(
-                                "VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS must be a "
-                                f"multiple of 128 in [1024, 2048], got {raw!r}"
-                            )
+        lambda raw: (
+            1536
+            if not raw
+            else (
+                lambda val: (
+                    val
+                    if (1024 <= val <= 2048 and val % 128 == 0)
+                    else (_ for _ in ()).throw(
+                        ValueError(
+                            "VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS must be a "
+                            f"multiple of 128 in [1024, 2048], got {raw!r}"
                         )
                     )
-                )(int(raw))
-            )
-        )(os.environ.get("VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS", "").strip())
-    ),
+                )
+            )(int(raw))
+        )
+    )(os.environ.get("VLLM_DSV41_PREFILL_MHC_FUSED_MAX_ROWS", "").strip()),
     # Direct in-place scatter into DecoderReplayLayers._break_outputs with
     # previous-row zeroing instead of per-step full-batch new_zeros + DtoD
     # copy_ bursts inside PIECEWISE graph breaks (0-ULP bit-exact). Default OFF.
@@ -4522,7 +4503,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         .lower()
         in ("true", "1", "yes", "on")
     ),
-    # Target minimum chunk count when VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS=1.
+    # Target minimum chunk count when
+    # VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS=1.
     "VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_TARGET_CHUNKS": lambda: max(
         2, int(os.getenv("VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_TARGET_CHUNKS", "3"))
     ),
@@ -4668,9 +4650,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in SM12x pre-quantized F8_128x4 swizzled MXFP8 fusion enablement for
     # FlashInferCutlassMxfp8LinearKernel across Kimi-K3/MLA linear consumers.
     "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE": lambda: (
-        os.environ.get("VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", "0")
-        .strip()
-        .lower()
+        os.environ.get("VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", "0").strip().lower()
         in ("1", "true", "yes", "on")
     ),
     # Opt-in SM12x non-persistent cuBLASLt (`aten._scaled_mm_v2.out`,
@@ -4681,9 +4661,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # head GEMMs co-reside on the 156 free SMs alongside 32-SM GreenCtx C(last)
     # while leaving non-overlapped GEMMs on full-SM CUTLASS. Default OFF.
     "VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8": lambda: (
-        os.environ.get("VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8", "0")
-        .strip()
-        .lower()
+        os.environ.get("VLLM_SM120_DEFER_COMBINE_CUBLAS_MXFP8", "0").strip().lower()
         in ("1", "true", "yes", "on")
     ),
     # Opt-in SM12x small-M unlock (M <= SM12X_DECODE_GEMV.max_rows) for fused
@@ -4691,9 +4669,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shared swizzled MXFP8 quantization whenever downstream linears do not
     # dispatch to SM12X_DECODE_GEMV (e.g. FlashInferCutlassMxfp8LinearKernel).
     "VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M": lambda: (
-        os.environ.get("VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M", "0")
-        .strip()
-        .lower()
+        os.environ.get("VLLM_SM120_SITU_MXFP8_ALLOW_SMALL_M", "0").strip().lower()
         in ("1", "true", "yes", "on")
     ),
     # Fuse single-group (Pure-TP8, num_groups == 1) DeepSeek-V4.1 o_proj
@@ -5093,16 +5069,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED": lambda: (
         "off"
         if (
-            raw := os.getenv(
-                "VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED", "auto"
-            ).strip().lower()
+            raw := os.getenv("VLLM_AGRS_ASYNC_PIPELINE_SPLIT_SHARED", "auto")
+            .strip()
+            .lower()
         )
         in ("0", "false", "no", "off")
-        else (
-            "always"
-            if raw in ("1", "true", "yes", "on", "always")
-            else "auto"
-        )
+        else ("always" if raw in ("1", "true", "yes", "on", "always") else "auto")
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(
