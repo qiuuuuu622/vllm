@@ -316,9 +316,20 @@ class BreakableCUDAGraphWrapper:
     )
 
     @classmethod
-    def clear_all_graphs(cls) -> None:
+    def clear_all_graphs(cls, *, defer_capture_once: bool = False) -> None:
         for instance in list(cls._all_instances):
-            instance.clear_graphs()
+            instance.clear_graphs(defer_capture_once=defer_capture_once)
+
+    @classmethod
+    def clear_graphs_for_sizes(
+        cls, token_sizes: set[int], *, defer_capture_once: bool = False
+    ) -> int:
+        removed = 0
+        for instance in list(cls._all_instances):
+            removed += instance.clear_matching_sizes(
+                token_sizes, defer_capture_once=defer_capture_once
+            )
+        return removed
 
     def __init__(
         self,
@@ -339,6 +350,9 @@ class BreakableCUDAGraphWrapper:
         self.is_debugging_mode = logger.isEnabledFor(logging.DEBUG)
 
         self.entries: dict[Hashable, _BreakableEntry] = {}
+        self._defer_all_once = False
+        self._deferred_keys: set[Hashable] = set()
+        self._eager_warmed_after_defer: set[Hashable] = set()
         BreakableCUDAGraphWrapper._all_instances.add(self)
 
         logger.info_once("Breakable CUDA graph enabled")
@@ -360,8 +374,26 @@ class BreakableCUDAGraphWrapper:
     def cudagraph_wrapper(self) -> BreakableCUDAGraphWrapper:
         return self
 
-    def clear_graphs(self) -> None:
+    def clear_graphs(self, *, defer_capture_once: bool = False) -> None:
         self.entries.clear()
+        self._deferred_keys.clear()
+        self._eager_warmed_after_defer.clear()
+        self._defer_all_once = defer_capture_once
+
+    def clear_matching_sizes(
+        self, token_sizes: set[int], *, defer_capture_once: bool = False
+    ) -> int:
+        keys = [
+            k
+            for k, entry in self.entries.items()
+            if getattr(entry.batch_descriptor, "num_tokens", None) in token_sizes
+        ]
+        for k in keys:
+            self.entries.pop(k, None)
+            if defer_capture_once:
+                self._deferred_keys.add(k)
+                self._eager_warmed_after_defer.discard(k)
+        return len(keys)
 
     # --- dispatch --------------------------------------------------------
 
@@ -389,6 +421,12 @@ class BreakableCUDAGraphWrapper:
             key = (batch_descriptor, self.key_fn(*args, **kwargs))
         entry = self.entries.get(key)
         if entry is None:
+            if (
+                self._defer_all_once and key not in self._eager_warmed_after_defer
+            ) or key in self._deferred_keys:
+                self._deferred_keys.discard(key)
+                self._eager_warmed_after_defer.add(key)
+                return self.runnable(*args, **kwargs)
             entry = _BreakableEntry(batch_descriptor=batch_descriptor)
             self.entries[key] = entry
 

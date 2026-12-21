@@ -5,16 +5,16 @@ and `/dev/hot_reload` FastAPI dev endpoint)."""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import vllm.envs as envs
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-
-import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.entrypoints.serve.dev.hot_reload.api_router import (
     attach_router as attach_hot_reload_router,
@@ -117,9 +117,7 @@ def test_hot_reload_reloads_overlay_module_on_disk(tmp_path: Path, monkeypatch):
         assert sys.modules[mod_name].get_val() == 1
 
         # Rewrite module source on disk with different size + content.
-        mod_file.write_text(
-            "VALUE = 42\ndef get_val():\n    return VALUE + 100\n"
-        )
+        mod_file.write_text("VALUE = 42\ndef get_val():\n    return VALUE + 100\n")
         res2 = apply_process_hot_reload(reload_modules=[mod_name])
         assert res2["ok"] is True
         assert res2["reloaded_modules"] == [mod_name]
@@ -182,7 +180,6 @@ def test_gpu_worker_recapture_full_and_selective(monkeypatch):
     """Verify full and selective CUDA graph recapture release, pool swap,
     workspace unlock/lock, and eager-mode no-op."""
     import torch
-
     from vllm.v1.worker.gpu import hot_reload_capture as hrc
 
     events: list[str] = []
@@ -199,30 +196,28 @@ def test_gpu_worker_recapture_full_and_selective(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(hrc, "unlock_workspace", lambda: events.append("unlock"))
     monkeypatch.setattr(hrc, "lock_workspace", lambda: events.append("lock"))
+
+    @contextlib.contextmanager
+    def _preserve(_runner):
+        events.append("preserve_enter")
+        try:
+            yield
+        finally:
+            events.append("preserve_exit")
+
     monkeypatch.setattr(
-        hrc,
-        "set_current_vllm_config",
-        lambda cfg: SimpleNamespace(
-            __enter__=lambda s: None, __exit__=lambda s, *a: None
-        ),
+        hrc, "set_current_vllm_config", lambda _cfg: contextlib.nullcontext()
     )
-    monkeypatch.setattr(
-        hrc,
-        "preserve_serving_state",
-        lambda runner: SimpleNamespace(
-            __enter__=lambda s: events.append("preserve_enter"),
-            __exit__=lambda s, *a: events.append("preserve_exit"),
-        ),
-    )
+    monkeypatch.setattr(hrc, "preserve_serving_state", _preserve)
     monkeypatch.setattr(
         hrc.CUDAGraphWrapper,
         "clear_all_graphs",
-        classmethod(lambda cls: events.append("clear_cg_wrappers")),
+        classmethod(lambda cls, **kw: events.append("clear_cg_wrappers")),
     )
     monkeypatch.setattr(
         hrc.BreakableCUDAGraphWrapper,
         "clear_all_graphs",
-        classmethod(lambda cls: events.append("clear_breakable_wrappers")),
+        classmethod(lambda cls, **kw: events.append("clear_breakable_wrappers")),
     )
     monkeypatch.setattr(hrc, "create_lora_capture_hook", lambda *a, **kw: None)
 
@@ -266,11 +261,7 @@ def test_gpu_worker_recapture_full_and_selective(monkeypatch):
             self.vocab_sharded_verifier = None
             self.is_dsv41_cache_only_prefill = False
             self.is_dsv41_encoder_only_prefill = False
-            self.eplb = SimpleNamespace(
-                suppress=lambda: SimpleNamespace(
-                    __enter__=lambda s: None, __exit__=lambda s, *a: None
-                )
-            )
+            self.eplb = SimpleNamespace(suppress=contextlib.nullcontext)
             self.kv_connector = SimpleNamespace(
                 reset_capture_state=lambda: events.append("reset_kv_conn")
             )
@@ -284,9 +275,7 @@ def test_gpu_worker_recapture_full_and_selective(monkeypatch):
             return True
 
         def maybe_setup_dummy_loras(self, cfg):
-            return SimpleNamespace(
-                __enter__=lambda s: None, __exit__=lambda s, *a: None
-            )
+            return contextlib.nullcontext()
 
         def capture_model(self):
             events.append("capture_model")
@@ -298,9 +287,7 @@ def test_gpu_worker_recapture_full_and_selective(monkeypatch):
         vllm_config=SimpleNamespace(),
         model_config=SimpleNamespace(enforce_eager=False),
         model_runner=runner,
-        _get_cudagraph_capture_context=lambda: SimpleNamespace(
-            __enter__=lambda s: None, __exit__=lambda s, *a: None
-        ),
+        _get_cudagraph_capture_context=contextlib.nullcontext,
     )
 
     # 1. Full recapture
@@ -663,9 +650,12 @@ def test_hot_reload_validates_sm120_dsa_sample_tiles(monkeypatch):
 
     # Legal values ('12', '32', '64', ints normalized to strings, and None) succeed.
     for ok_val, expected in (("12", "12"), (64, "64"), ("32", "32")):
-        assert validate_hot_reload_env_updates(
-            {"FLASHINFER_SM120_DSA_SAMPLE_TILES": expected}
-        ) is None
+        assert (
+            validate_hot_reload_env_updates(
+                {"FLASHINFER_SM120_DSA_SAMPLE_TILES": expected}
+            )
+            is None
+        )
         res = apply_process_hot_reload(
             env_updates={"FLASHINFER_SM120_DSA_SAMPLE_TILES": ok_val}
         )
@@ -677,3 +667,251 @@ def test_hot_reload_validates_sm120_dsa_sample_tiles(monkeypatch):
     )
     assert res_unset["ok"] is True
     assert "FLASHINFER_SM120_DSA_SAMPLE_TILES" not in os.environ
+
+
+def test_recapture_sizes_and_lazy_recapture_safety(monkeypatch):
+    """`recapture_sizes` surgically evicts and recaptures only matching buckets
+    (keeping untouched buckets intact), while `lazy_recapture=True` invalidates
+    in <10ms, makes `CudaGraphManager.dispatch()` safely fall back to eager for
+    uncaptured FULL buckets, and defers `CUDAGraphWrapper` capture by 1 eager hit."""
+    import torch
+    from vllm.compilation.cuda_graph import CUDAGraphEntry, CUDAGraphWrapper
+    from vllm.forward_context import BatchDescriptor, override_forward_context
+    from vllm.v1.worker.gpu import hot_reload_capture as hrc
+    from vllm.v1.worker.gpu.cudagraph_utils import (
+        BatchExecutionDescriptor,
+        CudaGraphManager,
+        _is_compatible,
+    )
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(hrc, "unlock_workspace", lambda: None)
+    monkeypatch.setattr(hrc, "lock_workspace", lambda: None)
+    monkeypatch.setattr(
+        hrc, "set_current_vllm_config", lambda _cfg: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        hrc, "preserve_serving_state", lambda _r: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(hrc, "create_lora_capture_hook", lambda *_a, **_kw: None)
+
+    d4 = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=12, num_reqs=4, uniform_token_count=3
+    )
+    d16 = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=48, num_reqs=16, uniform_token_count=3
+    )
+    d32 = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=96, num_reqs=32, uniform_token_count=3
+    )
+
+    recaptured_descs: list[list[BatchExecutionDescriptor]] = []
+
+    class BucketManager:
+        def __init__(self):
+            self.pool = "p0"
+            self.capture_stream = None
+            self._graphs_captured = True
+            self.graphs = {d4: "g4_old", d16: "g16_old", d32: "g32_old"}
+            self._warmed_full_regimes = {("r", 4), ("r", 16), ("r", 32)}
+            self.logits_descs = {d4, d16, d32}
+            self._capture_descs = {CUDAGraphMode.FULL: [d32, d16, d4]}
+            self._candidates = {}
+            self._decode_descs = {(3, 0, 1): [d4] * 5 + [d16] * 12 + [d32] * 16}
+            self._lora_dispatch_map = {}
+            self._max_lora_case = 0
+
+        _resolve_effective_loras = CudaGraphManager._resolve_effective_loras
+        dispatch = CudaGraphManager.dispatch
+
+        def _warmup_regime_key(self, desc):
+            return ("r", desc.num_reqs)
+
+        def capture(self, *_a, **_kw):
+            descs = list(self._capture_descs.get(CUDAGraphMode.FULL, ()))
+            recaptured_descs.append(descs)
+            for d in descs:
+                self.graphs[d] = f"g{d.num_reqs}_new"
+
+    mgr = BucketManager()
+    assert _is_compatible(d16, 16, 48, 3, 0, None, 1)
+    runner = SimpleNamespace(
+        cudagraph_manager=mgr,
+        speculator=None,
+        pcp_manager=None,
+        input_buffers=object(),
+        model=object(),
+        intermediate_tensors=None,
+        block_tables=object(),
+        attn_groups=[],
+        kv_cache_config=object(),
+        use_aux_hidden_state_outputs=False,
+        lora_config=None,
+        pp_handler=None,
+        batch_sharder=None,
+        vocab_sharded_verifier=None,
+        is_dsv41_cache_only_prefill=False,
+        is_dsv41_encoder_only_prefill=False,
+        needs_cudagraph_capture=lambda: True,
+        maybe_setup_dummy_loras=lambda _c: contextlib.nullcontext(),
+        eplb=SimpleNamespace(suppress=contextlib.nullcontext),
+        kv_connector=SimpleNamespace(reset_capture_state=lambda: None),
+        model_state=SimpleNamespace(
+            supports_mm_inputs=False, has_inner_cudagraphs=lambda: False
+        ),
+    )
+    worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(),
+        model_config=SimpleNamespace(enforce_eager=False),
+        model_runner=runner,
+        _get_cudagraph_capture_context=contextlib.nullcontext,
+    )
+
+    # 1. Surgical recapture_sizes=[16] (by num_reqs) and [48] (by spec-decode tokens):
+    # only d16 is recaptured; d4 & d32 remain untouched.
+    assert (
+        hrc.recapture_gpu_worker_cudagraphs(worker, ["full"], recapture_sizes=[16])
+        is True
+    )
+    assert recaptured_descs == [[d16]]
+    assert mgr.graphs == {d4: "g4_old", d16: "g16_new", d32: "g32_old"}
+    assert ("r", 16) not in mgr._warmed_full_regimes
+    assert {("r", 4), ("r", 32)}.issubset(mgr._warmed_full_regimes)
+
+    recaptured_descs.clear()
+    assert (
+        hrc.recapture_gpu_worker_cudagraphs(worker, ["full"], recapture_sizes=[48])
+        is True
+    )
+    assert recaptured_descs == [[d16]]
+
+    # 2. lazy_recapture=True on bucket 16: drops d16 in O(1) without capturing;
+    # dispatch(16, 48, 3, 0) safely falls back to NONE (eager) while 32 still hits d32!
+    recaptured_descs.clear()
+    assert (
+        hrc.recapture_gpu_worker_cudagraphs(
+            worker, ["full"], recapture_sizes=[16], lazy_recapture=True
+        )
+        is True
+    )
+    assert recaptured_descs == []
+    assert d16 not in mgr.graphs
+    fallback_desc = mgr.dispatch(16, 48, 3, 0)
+    assert fallback_desc.cg_mode == CUDAGraphMode.NONE
+    assert mgr.dispatch(32, 96, 3, 0) == d32
+
+    # 3. CUDAGraphWrapper lazy invalidation runs 1st hit eagerly (no capture).
+    monkeypatch.setattr(
+        type(hrc.current_platform), "get_global_graph_pool", lambda self: "p0"
+    )
+    calls: list[str] = []
+    fake_vllm_cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(),
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+    )
+    wrapper = CUDAGraphWrapper(
+        lambda x: (calls.append("eager_run"), x + 1)[1],
+        fake_vllm_cfg,
+        runtime_mode=CUDAGraphMode.PIECEWISE,
+    )
+    bd16 = BatchDescriptor(num_tokens=16)
+    bd32 = BatchDescriptor(num_tokens=32)
+    wrapper.concrete_cudagraph_entries[bd16] = CUDAGraphEntry(
+        batch_descriptor=bd16,
+        cudagraph=SimpleNamespace(replay=lambda: calls.append("replay16")),
+        output=17,
+    )
+    wrapper.concrete_cudagraph_entries[bd32] = CUDAGraphEntry(
+        batch_descriptor=bd32,
+        cudagraph=SimpleNamespace(replay=lambda: calls.append("replay32")),
+        output=33,
+    )
+    assert CUDAGraphWrapper.clear_graphs_for_sizes({16}, defer_capture_once=True) >= 1
+    assert bd16 not in wrapper.concrete_cudagraph_entries
+    assert bd32 in wrapper.concrete_cudagraph_entries
+    with override_forward_context(
+        SimpleNamespace(
+            batch_descriptor=bd16, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
+        )
+    ):
+        out1 = wrapper(16)
+    assert out1 == 17
+    assert calls == ["eager_run"]
+    assert bd16 not in wrapper.concrete_cudagraph_entries  # 2nd hit will capture!
+
+    # 4. Pre-capture CPU monitored_barrier fires on EP cpu_group when dist initialized.
+    import torch.distributed as dist
+    from vllm.distributed import parallel_state
+
+    barrier_calls: list[tuple[object, bool]] = []
+    fake_ep_cpu_group = SimpleNamespace(size=lambda: 32)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        dist,
+        "monitored_barrier",
+        lambda group=None, timeout=None, wait_all_ranks=False: barrier_calls.append(
+            (group, wait_all_ranks)
+        ),
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "_EP",
+        SimpleNamespace(world_size=32, cpu_group=fake_ep_cpu_group),
+    )
+    monkeypatch.setattr(parallel_state, "_WORLD", None)
+    assert (
+        hrc.recapture_gpu_worker_cudagraphs(worker, ["full"], recapture_sizes=[16])
+        is True
+    )
+    assert barrier_calls == [(fake_ep_cpu_group, True)]
+
+
+def test_engine_core_quiesces_batch_queue_and_refuses_inflight_recapture():
+    """EngineCore.hot_reload_tune drains async `batch_queue` futures before
+    broadcasting RPCs, allows env-only reloads once `batch_queue` drains, and
+    cleanly refuses CG recapture / AOT swaps when requests remain unfinished."""
+    from collections import deque
+    from concurrent.futures import Future
+
+    dispatched: list[dict] = []
+
+    class FakeExecutor:
+        def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
+            # batch_queue must already be empty before RPC broadcasts!
+            assert len(core.batch_queue) == 0
+            dispatched.append({"method": method, "kwargs": kwargs})
+            return [{"ok": True, "rank": 0, "elapsed_ms": 1.0}]
+
+    fut = Future()
+    fut.set_result("done")
+    core = object.__new__(EngineCore)
+    core.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_rank=0)
+    )
+    core.model_executor = FakeExecutor()
+    core.batch_queue = deque([(fut, SimpleNamespace(), fut)])
+    core.deferred_step = None
+    core.scheduler = SimpleNamespace(has_unfinished_requests=lambda: True)
+
+    # 1. Env-only reload drains batch_queue and succeeds when inflight allowed.
+    ok_res = core.hot_reload_tune(
+        env_updates={"VLLM_FAST_TUNE_WARMUP": "1"},
+        quiesce_timeout_s=0.05,
+    )
+    assert ok_res["ok"] is True
+    assert len(core.batch_queue) == 0
+    assert len(dispatched) == 1
+
+    # 2. Recapture or AOT reload while scheduler has unfinished requests refuses.
+    dispatched.clear()
+    for bad_kw in (
+        {"recapture_cudagraphs": True},
+        {"aot_patterns": ["auto"]},
+        {"env_updates": {}, "allow_inflight_env_reload": False},
+    ):
+        refused = core.hot_reload_tune(quiesce_timeout_s=0.02, **bad_kw)
+        assert refused["ok"] is False
+        assert refused["status"] == "error"
+        assert "in-flight requests remain active" in refused["error"]
+        assert dispatched == []

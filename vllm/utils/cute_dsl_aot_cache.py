@@ -81,8 +81,9 @@ import tempfile
 import threading
 import time
 import types
+import weakref
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import vllm.envs as envs
@@ -229,6 +230,8 @@ def _is_vllm_cute_relpath(rel_path: str) -> bool:
         return True
     lower = normalized.lower()
     return "cute" in lower or "quack" in lower
+
+
 # Identified by their distribution version rather than their content.
 _VERSIONED_MODULES = frozenset({"torch"})
 _KEY_DISTRIBUTIONS = (
@@ -410,11 +413,7 @@ def _code_identity() -> str:
     file_entries: list[tuple[str, str, int, int]] = []
     for package in _SOURCE_PACKAGES + _BINARY_PACKAGES:
         roots = _hashed_roots(package)
-        path_filter = (
-            None
-            if package != "vllm" or full_vllm
-            else _is_vllm_cute_relpath
-        )
+        path_filter = None if package != "vllm" or full_vllm else _is_vllm_cute_relpath
         file_entries += scan_package_files(
             package,
             roots,
@@ -570,9 +569,7 @@ def _is_under(path: str, roots: Iterable[str]) -> bool:
     return any(real.startswith(os.path.join(os.path.realpath(r), "")) for r in roots)
 
 
-def _is_covered_by_code_identity(
-    package: str, path: str, *, full_vllm: bool
-) -> bool:
+def _is_covered_by_code_identity(package: str, path: str, *, full_vllm: bool) -> bool:
     real = os.path.realpath(path)
     for root in _hashed_roots(package):
         real_root = os.path.realpath(root)
@@ -628,9 +625,7 @@ def _module_identity_cached(module_name: str, full_vllm: bool) -> str:
     if top in _SOURCE_PACKAGES + _BINARY_PACKAGES:
         # Names without a file of their own come from the package's hashed
         # extension binaries.
-        if path is None or _is_covered_by_code_identity(
-            top, path, full_vllm=full_vllm
-        ):
+        if path is None or _is_covered_by_code_identity(top, path, full_vllm=full_vllm):
             return module_name
         return f"{module_name}@{_source_digest(module_name, path)}"
     identity = f"{module_name}@{top}:{_package_digest(top)}"
@@ -641,9 +636,7 @@ def _module_identity_cached(module_name: str, full_vllm: bool) -> str:
 
 
 def _module_identity(module_name: str) -> str:
-    return _module_identity_cached(
-        module_name, bool(envs.VLLM_CUTE_AOT_HASH_FULL_VLLM)
-    )
+    return _module_identity_cached(module_name, bool(envs.VLLM_CUTE_AOT_HASH_FULL_VLLM))
 
 
 _module_identity.cache_clear = _module_identity_cached.cache_clear  # type: ignore[attr-defined]
@@ -1290,6 +1283,7 @@ class _LoadedKernel:
     """
 
     __slots__ = (
+        "__weakref__",
         "_name",
         "_fn",
         "_module",
@@ -1299,6 +1293,8 @@ class _LoadedKernel:
         "_cubin",
         "_artifacts",
         "_kernel_info",
+        "_evicted",
+        "_reload_fn",
     )
 
     def __init__(
@@ -1310,6 +1306,7 @@ class _LoadedKernel:
         *,
         cubin: bytes | None = None,
         kernel_info: Any = None,
+        reload_fn: Callable[[], "_LoadedKernel | None"] | None = None,
     ) -> None:
         self._name = name
         self._fn = fn
@@ -1323,8 +1320,34 @@ class _LoadedKernel:
             types.SimpleNamespace(CUBIN=cubin) if cubin is not None else None
         )
         self._kernel_info = kernel_info
+        self._evicted = False
+        self._reload_fn = reload_fn
+
+    def _mark_evicted(self) -> None:
+        self._evicted = True
+        self._compiled = None
+
+    def _refresh_if_evicted(self) -> None:
+        if not self._evicted:
+            return
+        with self._lock:
+            if not self._evicted:
+                return
+            reloaded = self._reload_fn() if self._reload_fn is not None else None
+            if reloaded is not None:
+                self._fn = reloaded._fn
+                self._module = reloaded._module
+                self._cubin = reloaded._cubin
+                self._artifacts = reloaded._artifacts
+                self._kernel_info = reloaded._kernel_info
+                self._compiled = None
+            else:
+                self._compiled = self._compile_fn()
+            self._evicted = False
 
     def __call__(self, *args, **kwargs):
+        if self._evicted:
+            self._refresh_if_evicted()
         compiled = self._compiled
         return (self._fn if compiled is None else compiled)(*args, **kwargs)
 
@@ -1395,6 +1418,240 @@ def _load(
 
 def _name(func: Any) -> str:
     return getattr(func, "__qualname__", None) or type(func).__qualname__
+
+
+def _func_module(func: Any) -> str:
+    if isinstance(func, types.MethodType):
+        return (
+            getattr(func.__func__, "__module__", "") or type(func.__self__).__module__
+        )
+    if isinstance(func, types.FunctionType):
+        return getattr(func, "__module__", "") or ""
+    return type(func).__module__
+
+
+class _TrackedCuteAotEntry:
+    __slots__ = (
+        "key",
+        "entry_path",
+        "func_name",
+        "module_name",
+        "mtime_ns",
+        "size",
+        "digest",
+        "kernels",
+    )
+
+    def __init__(
+        self,
+        key: str,
+        entry_path: str,
+        func_name: str,
+        module_name: str,
+        mtime_ns: int,
+        size: int,
+        digest: bytes,
+    ) -> None:
+        self.key = key
+        self.entry_path = entry_path
+        self.func_name = func_name
+        self.module_name = module_name
+        self.mtime_ns = mtime_ns
+        self.size = size
+        self.digest = digest
+        self.kernels: list[weakref.ref[Any]] = []
+
+
+_loaded_entries_lock = threading.Lock()
+_loaded_entries: dict[str, _TrackedCuteAotEntry] = {}
+
+
+def _stat_entry_fingerprint(entry_path: str) -> tuple[int, int, bytes] | None:
+    try:
+        with open(entry_path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            hdr = fh.read(_HEADER.size)
+    except OSError:
+        return None
+    if len(hdr) < _HEADER.size:
+        return (st.st_mtime_ns, st.st_size, b"")
+    _, _, _, _, _, digest = _HEADER.unpack_from(hdr)
+    return (st.st_mtime_ns, st.st_size, digest)
+
+
+def _track_loaded_entry(
+    key: str,
+    entry_path: str,
+    func_name: str,
+    module_name: str,
+    kernel_obj: Any,
+) -> None:
+    fp = _stat_entry_fingerprint(entry_path)
+    if fp is None:
+        return
+    mtime_ns, size, digest = fp
+    with _loaded_entries_lock:
+        rec = _loaded_entries.get(key)
+        if rec is None:
+            rec = _TrackedCuteAotEntry(
+                key, entry_path, func_name, module_name, mtime_ns, size, digest
+            )
+            _loaded_entries[key] = rec
+        else:
+            rec.mtime_ns, rec.size, rec.digest = mtime_ns, size, digest
+            rec.kernels = [r for r in rec.kernels if r() is not None]
+        with contextlib.suppress(TypeError):
+            rec.kernels.append(weakref.ref(kernel_obj))
+
+
+def _clear_code_identity_caches() -> None:
+    with _identity_lock:
+        _identity.pop("code", None)
+    _combine_process_identity.cache_clear()
+    _module_identity.cache_clear()
+    _package_digest.cache_clear()
+
+
+def _evict_from_wrapper_caches(
+    evicted_objs: list[Any], affected_modules: set[str]
+) -> None:
+    import gc
+
+    for obj in evicted_objs:
+        if isinstance(obj, _LoadedKernel):
+            obj._mark_evicted()
+        for ref in gc.get_referrers(obj):
+            if isinstance(ref, dict) and ref is not _loaded_entries:
+                if "__builtins__" in ref:
+                    continue
+                for k in [dk for dk, dv in list(ref.items()) if dv is obj]:
+                    ref.pop(k, None)
+    for mod_name in affected_modules:
+        mod = sys.modules.get(mod_name)
+        mdict = getattr(mod, "__dict__", None)
+        if not isinstance(mdict, dict):
+            continue
+        for val in list(mdict.values()):
+            try:
+                cache_clear = object.__getattribute__(val, "cache_clear")
+            except AttributeError:
+                cache_clear = None
+            if callable(cache_clear):
+                cache_clear()
+
+
+def reload_modified_aot_entries(
+    patterns: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Evict matching or disk-updated `.cuteaot` entries and upper wrapper caches."""
+    import fnmatch as _fnmatch
+
+    t0 = time.perf_counter()
+    eff_patterns = list(patterns) if patterns is not None else ["auto"]
+    use_auto = any(p.strip().lower() == "auto" for p in eff_patterns)
+    explicit = [
+        p.strip().lower()
+        for p in eff_patterns
+        if p.strip() and p.strip().lower() != "auto"
+    ]
+
+    def _match(cands: tuple[str, ...]) -> bool:
+        low = [c.lower() for c in cands if c]
+        for pat in explicit:
+            if any(ch in pat for ch in "*?["):
+                if any(_fnmatch.fnmatchcase(c, pat) for c in low):
+                    return True
+            elif any(pat in c for c in low):
+                return True
+        return False
+
+    evicted_labels: list[str] = []
+    evicted_objs: list[Any] = []
+    affected_mods: set[str] = set()
+
+    with _loaded_entries_lock:
+        items = list(_loaded_entries.items())
+
+    to_remove: list[str] = []
+    for key, rec in items:
+        cands = (
+            rec.func_name,
+            rec.module_name,
+            f"{rec.module_name}:{rec.func_name}",
+            rec.key,
+            os.path.basename(rec.entry_path),
+        )
+        hit = bool(explicit) and _match(cands)
+        if not hit and use_auto:
+            fp = _stat_entry_fingerprint(rec.entry_path)
+            if fp is None or fp != (rec.mtime_ns, rec.size, rec.digest):
+                hit = True
+        if hit:
+            to_remove.append(key)
+            evicted_labels.append(f"{rec.module_name}:{rec.func_name}@{rec.key[:12]}")
+            if rec.module_name:
+                affected_mods.add(rec.module_name)
+            for ref in rec.kernels:
+                kobj = ref()
+                if kobj is not None:
+                    evicted_objs.append(kobj)
+
+    if to_remove:
+        with _loaded_entries_lock:
+            for key in to_remove:
+                _loaded_entries.pop(key, None)
+
+    if explicit:
+        for mod_name, mod in list(sys.modules.items()):
+            if mod is None or not mod_name.startswith(
+                ("vllm.", "flashinfer.", "humming.")
+            ):
+                continue
+            mdict = getattr(mod, "__dict__", None)
+            if not isinstance(mdict, dict):
+                continue
+            for attr_name, val in list(mdict.items()):
+                is_cache_attr = (
+                    "compiled" in attr_name.lower() or "cute" in attr_name.lower()
+                )
+                if (
+                    is_cache_attr
+                    and isinstance(val, dict)
+                    and val
+                    and _match((mod_name, attr_name, f"{mod_name}:{attr_name}"))
+                ):
+                    val.clear()
+                    evicted_labels.append(f"{mod_name}:{attr_name}")
+                    affected_mods.add(mod_name)
+                try:
+                    vdict = object.__getattribute__(val, "__dict__")
+                except AttributeError:
+                    vdict = None
+                inner_cache = (
+                    (vdict.get("_compiled_cache") or vdict.get("_compiled"))
+                    if isinstance(vdict, dict)
+                    else None
+                )
+                if (
+                    isinstance(inner_cache, dict)
+                    and inner_cache
+                    and _match((mod_name, attr_name, type(val).__qualname__))
+                ):
+                    inner_cache.clear()
+                    evicted_labels.append(f"{mod_name}:{attr_name}")
+                    affected_mods.add(mod_name)
+
+    if evicted_objs or affected_mods or use_auto:
+        _clear_code_identity_caches()
+    if evicted_objs or affected_mods:
+        _evict_from_wrapper_caches(evicted_objs, affected_mods)
+
+    return {
+        "cute_evicted": sorted(set(evicted_labels)),
+        "triton_evicted": [],
+        "so_swapped": [],
+        "aot_reload_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
 
 
 def _timed(name: str, fn: Callable[[], Any]) -> Any:
@@ -1484,7 +1741,23 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
         assert directory is not None
         owner = _owner(func)
         name = _name(func)
+        mod_name = _func_module(func)
+        entry_file = _entry_path(directory, key)
         failed = None
+
+        def _reload_from_disk() -> _LoadedKernel | None:
+            try:
+                fresh = _read_entry(directory, key)
+            except _InvalidEntry:
+                return None
+            if fresh is None:
+                return None
+            try:
+                reloaded = _load(*fresh, owner, name, compile_now)
+            except Exception:
+                return None
+            _track_loaded_entry(key, entry_file, name, mod_name, reloaded)
+            return reloaded
 
         def lookup():
             nonlocal failed
@@ -1493,7 +1766,7 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
             except _InvalidEntry as e:
                 logger.warning(
                     "Ignoring CuTe DSL AOT entry %s: %s",
-                    _entry_path(directory, key),
+                    entry_file,
                     e,
                 )
                 _record("invalid_entries")
@@ -1513,6 +1786,8 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
                 # fail every later start, but keeps another writer's repair.
                 failed = entry
                 return None
+            kernel._reload_fn = _reload_from_disk
+            _track_loaded_entry(key, entry_file, name, mod_name, kernel)
             _record("hits")
             return kernel
 
@@ -1536,13 +1811,15 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
                     ):
                         logger.debug("cute.compile of %s cannot be persisted.", name)
                         _record("export_unsupported")
+                    else:
+                        _track_loaded_entry(key, entry_file, name, mod_name, compiled)
                 except Exception as e:
                     logger.debug("Failed to persist cute.compile of %s: %s", name, e)
                     _record("export_failures")
             return compiled
 
         return load_or_compile(
-            _entry_path(directory, key),
+            entry_file,
             lookup,
             compile_and_publish,
             writable=_writable,

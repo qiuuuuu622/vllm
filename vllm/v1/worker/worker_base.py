@@ -296,10 +296,14 @@ class WorkerBase:
         reload_modules: list[str] | str | None = None,
         recapture_cudagraphs: bool | str = False,
         recapture_modes: list[str] | str | None = None,
+        aot_patterns: list[str] | str | None = None,
+        so_swaps: dict[str, str] | str | None = None,
+        recapture_sizes: list[int] | str | None = None,
+        lazy_recapture: bool | str = False,
         *,
         _skip_env_reload_pid: int | None = None,
     ) -> dict[str, Any]:
-        """Apply live env updates and allowlisted module reloads in-process."""
+        """Apply live env updates, module/AOT reloads, and `.so` swaps in-process."""
         from vllm.v1.worker.hot_reload import apply_process_hot_reload
 
         return apply_process_hot_reload(
@@ -307,6 +311,10 @@ class WorkerBase:
             reload_modules=reload_modules,
             recapture_cudagraphs=recapture_cudagraphs,
             recapture_modes=recapture_modes,
+            aot_patterns=aot_patterns,
+            so_swaps=so_swaps,
+            recapture_sizes=recapture_sizes,
+            lazy_recapture=lazy_recapture,
             recapture_fn=None,
             role="worker",
             rank=getattr(self, "rank", None),

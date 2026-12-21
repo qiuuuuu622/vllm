@@ -169,10 +169,22 @@ class CUDAGraphWrapper:
     _all_instances: ClassVar[weakref.WeakSet["CUDAGraphWrapper"]] = weakref.WeakSet()
 
     @classmethod
-    def clear_all_graphs(cls) -> None:
+    def clear_all_graphs(cls, *, defer_capture_once: bool = False) -> None:
         """Clear captured graphs from all CUDAGraphWrapper instances."""
         for instance in list(cls._all_instances):
-            instance.clear_graphs()
+            instance.clear_graphs(defer_capture_once=defer_capture_once)
+
+    @classmethod
+    def clear_graphs_for_sizes(
+        cls, token_sizes: set[int], *, defer_capture_once: bool = False
+    ) -> int:
+        """Clear captured graphs matching `token_sizes` across all instances."""
+        removed = 0
+        for instance in list(cls._all_instances):
+            removed += instance.clear_matching_sizes(
+                token_sizes, defer_capture_once=defer_capture_once
+            )
+        return removed
 
     def __init__(
         self,
@@ -204,6 +216,9 @@ class CUDAGraphWrapper:
         # the entries for different batch descriptors that we need to capture
         # cudagraphs for.
         self.concrete_cudagraph_entries: dict[BatchDescriptor, CUDAGraphEntry] = {}
+        self._defer_all_once = False
+        self._deferred_descs: set[BatchDescriptor] = set()
+        self._eager_warmed_after_defer: set[BatchDescriptor] = set()
 
         CUDAGraphWrapper._all_instances.add(self)
 
@@ -228,8 +243,26 @@ class CUDAGraphWrapper:
     def cudagraph_wrapper(self) -> "CUDAGraphWrapper":
         return self
 
-    def clear_graphs(self) -> None:
+    def clear_graphs(self, *, defer_capture_once: bool = False) -> None:
         self.concrete_cudagraph_entries.clear()
+        self._deferred_descs.clear()
+        self._eager_warmed_after_defer.clear()
+        self._defer_all_once = defer_capture_once
+
+    def clear_matching_sizes(
+        self, token_sizes: set[int], *, defer_capture_once: bool = False
+    ) -> int:
+        keys = [
+            bd
+            for bd in self.concrete_cudagraph_entries
+            if getattr(bd, "num_tokens", None) in token_sizes
+        ]
+        for bd in keys:
+            self.concrete_cudagraph_entries.pop(bd, None)
+            if defer_capture_once:
+                self._deferred_descs.add(bd)
+                self._eager_warmed_after_defer.discard(bd)
+        return len(keys)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any | None:
         if not is_forward_context_available():
@@ -256,6 +289,15 @@ class CUDAGraphWrapper:
 
         assert batch_descriptor is not None
         if batch_descriptor not in self.concrete_cudagraph_entries:
+            if (
+                self._defer_all_once
+                and batch_descriptor not in self._eager_warmed_after_defer
+            ) or batch_descriptor in self._deferred_descs:
+                # Run one eager step after lazy invalidation so newly reloaded
+                # CuTe/Triton modules load outside CUDA stream capture.
+                self._deferred_descs.discard(batch_descriptor)
+                self._eager_warmed_after_defer.add(batch_descriptor)
+                return self.runnable(*args, **kwargs)
             # create a new entry for this batch descriptor
             self.concrete_cudagraph_entries[batch_descriptor] = CUDAGraphEntry(
                 batch_descriptor=batch_descriptor
