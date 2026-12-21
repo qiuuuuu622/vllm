@@ -1729,10 +1729,16 @@ class KimiMoE(nn.Module):
         shared_kernel = getattr(
             getattr(shared_gate_up, "quant_method", None), "kernel", None
         )
+        shared_humming = getattr(shared_kernel, "humming", None)
+        shared_layer_config = (
+            shared_humming.layer_config
+            if shared_humming is not None
+            else getattr(shared_kernel, "layer_config", None)
+        )
         if (
             type(shared_kernel) is HummingMxFp4LinearKernel
             and shared_kernel.supports_prequantized_humming_mxfp8(shared_gate_up)
-            and int(getattr(shared_kernel.layer_config, "shape_k", 0)) == down_in_feat
+            and int(getattr(shared_layer_config, "shape_k", 0)) == down_in_feat
         ):
             # Do not set `shared_gate_up.prequantized_input = True`:
             # `flashinfer_rdma` uses that flag to pass b12x uint8 scales,
