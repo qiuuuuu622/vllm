@@ -292,13 +292,18 @@ def install_layers(layers) -> None:
         if getattr(attn, "deferred_recoverssm", False):
             continue
         rows, heads, window, head_dim = records.correction.shape
+        record_device = (
+            attn.conv1d.weight.device
+            if records.key_gate.is_meta
+            else records.key_gate.device
+        )
         attn.recoverssm_records = allocate_records(
             rows,
             heads,
             window,
             head_dim,
             records.key_gate.dtype,
-            records.key_gate.device,
+            record_device,
         )
         attn._recoverssm_verify = MethodType(deferred_recoverssm_verify, attn)
         attn.deferred_recoverssm = True

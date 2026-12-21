@@ -411,6 +411,20 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
     @torch.no_grad()
     def process_weights_after_loading(self) -> None:
+        if (
+            self.recoverssm_records is not None
+            and self.A_log.device.type != "meta"
+            and self.recoverssm_records.correction.device != self.A_log.device
+        ):
+            rows, heads, window, head_dim = self.recoverssm_records.correction.shape
+            self.recoverssm_records = allocate_records(
+                rows,
+                heads,
+                window,
+                head_dim,
+                self.recoverssm_records.key_gate.dtype,
+                self.A_log.device,
+            )
         if self.decode_conv1d_weight is not None:
             self.decode_conv1d_weight.copy_(
                 self.conv1d.weight.view(

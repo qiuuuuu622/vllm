@@ -50,19 +50,27 @@ class CompilationMode(enum.IntEnum):
 
 
 def decode_cudagraph_capture_shapes(
-    sizes: Iterable[int], query_lens: Mapping[int, int], max_tokens: int
+    sizes: Iterable[int],
+    query_lens: Mapping[int, int],
+    max_tokens: int,
+    *,
+    min_query_reqs: Mapping[int, int] | None = None,
 ) -> list[tuple[int, int]]:
     """The `(num_reqs, query_len)` uniform decode graphs for the request counts
     `sizes`, for each query length up to the most requests it maps to and
     `max_tokens` tokens. A batch pads to the smallest graph that holds it, so
     the first size above a limit is captured at the limit and larger ones are
-    unreachable."""
+    unreachable. When `min_query_reqs` is given, shapes whose clamped request
+    count falls below `min_query_reqs[q]` are omitted."""
     sizes = sorted(set(sizes))
     shapes: set[tuple[int, int]] = set()
     for q, max_reqs in query_lens.items():
         limit = min(max_reqs, max_tokens // q)
+        if limit < 1:
+            continue
+        floor = min_query_reqs.get(q, 1) if min_query_reqs is not None else 1
         reachable = sizes[: bisect.bisect_left(sizes, limit) + 1]
-        shapes.update((min(n, limit), q) for n in reachable if limit >= 1)
+        shapes.update((min(n, limit), q) for n in reachable if min(n, limit) >= floor)
     return sorted(shapes, key=lambda shape: (shape[1], shape[0]))
 
 
@@ -858,6 +866,22 @@ class CompilationConfig:
     batches take the prefill graphs. It also bounds adaptive verification's
     token-keyed graphs. None (default): 8192 on SM100 GPUs, otherwise no budget.
     Wider decode graphs take memory from the KV cache."""
+    varlen_decode_cudagraph_capture_token_sizes: list[int] | None = None
+    """Token counts of the token-keyed FULL CUDA graphs for decode batches that
+    mix query lengths (e.g. newly admitted 1-token decode requests mixed with
+    speculative verify requests, or adaptive verification). `[]` captures none,
+    and sizes above `max_num_batched_tokens` (or
+    `max_decode_cudagraph_capture_tokens` when set) are dropped or rejected.
+    None (default): `varlen_decode_cudagraph_capture_grid` up to the widest
+    decode batch."""
+    decode_cudagraph_ladder_tiers_only: bool = False
+    """When True with a static speculative decode ladder
+    (`num_speculative_tokens_per_batch_size`), prune uniform decode CUDA graph
+    `(num_reqs, query_len)` shapes whose `num_reqs` falls below that query
+    length's scheduled minimum batch size while keeping each tier's ceiling and
+    any configured request sizes inside `[tier_min_reqs, tier_max_reqs]`.
+    Out-of-tier smaller request counts still dispatch to the tier's smallest
+    captured uniform graph without falling back to eager."""
     cudagraph_copy_inputs: bool = False
     """Deprecated: has no effect and will be removed in v0.37.0. The model runner
     already passes persistent input buffers to CUDA graphs."""
@@ -1022,6 +1046,8 @@ class CompilationConfig:
             "default_custom_ops",
             "static_forward_context",
             "cudagraph_copy_inputs",
+            "varlen_decode_cudagraph_capture_token_sizes",
+            "decode_cudagraph_ladder_tiers_only",
         }
 
         if self.mode == CompilationMode.NONE and not self.compile_mm_encoder:

@@ -397,10 +397,22 @@ class CudaGraphManager:
             # CUDA graph decode wrappers), so a wider graph would compute wrongly.
             # TODO(#59537): when multi-token drafters extend past the target's
             # cap, record their shapes in the recorded max too.
+            min_query_reqs = (
+                self.vllm_config.get_decode_cudagraph_min_query_reqs(
+                    self.decode_query_len
+                )
+                if getattr(
+                    compilation_config, "decode_cudagraph_ladder_tiers_only", False
+                )
+                is True
+                and len(self.decode_max_reqs) > 1
+                else None
+            )
             decode_shapes = decode_cudagraph_capture_shapes(
                 decode_sizes,
                 self.decode_max_reqs,
                 decode_max_tokens,
+                min_query_reqs=min_query_reqs,
             )
             for (n, q), num_active_loras in product(
                 decode_shapes, self.lora_capture_cases

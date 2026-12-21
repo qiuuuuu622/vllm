@@ -890,6 +890,38 @@ class VllmConfig:
             num_new_sampled_tokens=num_new_sampled_tokens,
         )
 
+    def get_decode_cudagraph_min_query_reqs(
+        self, decode_query_len: int
+    ) -> dict[int, int] | None:
+        """Map each uniform decode query length to the smallest batch size that
+        schedules it when `decode_cudagraph_ladder_tiers_only` is enabled."""
+        if not self.compilation_config.decode_cudagraph_ladder_tiers_only:
+            return None
+        speculative_config = self.speculative_config
+        num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
+        if (
+            speculative_config is None
+            or not speculative_config.uses_dynamic_speculative_decoding()
+            or getattr(speculative_config, "dynamic_speculative_tokens", False) is True
+            or num_new_sampled_tokens < 0
+        ):
+            return None
+        from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+
+        try:
+            dense_schedule = build_dynamic_sd_schedule_lookup(
+                speculative_config.num_speculative_tokens_per_batch_size,
+                vllm_max_batch_size=self.scheduler_config.max_num_seqs,
+                vllm_num_speculative_tokens=self.num_speculative_tokens,
+            )
+        except ValueError:
+            return None
+        min_reqs: dict[int, int] = {}
+        for batch_size, k in enumerate(dense_schedule):
+            if batch_size > 0:
+                min_reqs.setdefault(k + num_new_sampled_tokens, batch_size)
+        return min_reqs if len(min_reqs) > 1 else None
+
     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
         """Request counts of the FULL graphs of one-token draft decodes (see
         `SpeculatorConfig.one_token_draft_decodes`): the request-count grid up
@@ -917,10 +949,21 @@ class VllmConfig:
         self, decode_query_len: int
     ) -> list[int]:
         """Token counts of the FULL decode graphs for mixed/adaptive decode,
-        whose batches mix query lengths up to `decode_query_len`: the
+        whose batches mix query lengths up to `decode_query_len`: explicit
+        `varlen_decode_cudagraph_capture_token_sizes` when configured, else the
         token-count grid up to the widest decode batch allowed by
         `max_decode_cudagraph_capture_requests` and the decode query-length
         schedule, within the decode token budget."""
+        explicit_sizes = (
+            self.compilation_config.varlen_decode_cudagraph_capture_token_sizes
+        )
+        if explicit_sizes is not None:
+            budget = min(
+                self.scheduler_config.max_num_batched_tokens,
+                self.compilation_config.max_decode_cudagraph_capture_tokens
+                or self.scheduler_config.max_num_batched_tokens,
+            )
+            return sorted({s for s in explicit_sizes if 1 <= s <= budget})
         max_requests = self.compilation_config.max_decode_cudagraph_capture_requests
         assert max_requests is not None
         try:
@@ -2979,6 +3022,7 @@ class VllmConfig:
         max_prefill_tokens = compilation_config.max_prefill_cudagraph_capture_tokens
         decode_sizes = compilation_config.decode_cudagraph_capture_request_sizes
         max_decode_requests = compilation_config.max_decode_cudagraph_capture_requests
+        varlen_sizes = compilation_config.varlen_decode_cudagraph_capture_token_sizes
         uses_split_sizes = any(
             x is not None
             for x in (
@@ -2986,6 +3030,7 @@ class VllmConfig:
                 max_prefill_tokens,
                 decode_sizes,
                 max_decode_requests,
+                varlen_sizes,
             )
         )
         if legacy_sizes and not uses_split_sizes:
@@ -3046,7 +3091,7 @@ class VllmConfig:
                 prefill_limit,
             )
         else:
-            prefill_sizes = list(shared_sizes)
+            prefill_sizes = list(shared_sizes or ())
 
         if decode_sizes is not None:
             decode_sizes = explicit(
@@ -3086,16 +3131,32 @@ class VllmConfig:
         compilation_config.max_decode_cudagraph_capture_requests = max(
             decode_sizes, default=0
         )
+        if varlen_sizes is not None:
+            compilation_config.varlen_decode_cudagraph_capture_token_sizes = explicit(
+                varlen_sizes,
+                max_num_tokens,
+                compilation_config.max_decode_cudagraph_capture_tokens,
+                "varlen_decode_cudagraph_capture_token_sizes",
+                "max_decode_cudagraph_capture_tokens",
+            )
 
         decode_max_tokens = min(
             max_num_tokens,
             compilation_config.max_decode_cudagraph_capture_tokens or max_num_tokens,
         )
+        min_query_reqs = (
+            self.get_decode_cudagraph_min_query_reqs(self.uniform_decode_query_len)
+            if compilation_config.decode_cudagraph_ladder_tiers_only is True
+            else None
+        )
         token_sizes: set[int] = set()
         token_sizes.update(
             n * q
             for n, q in decode_cudagraph_capture_shapes(
-                decode_sizes, target_query_lens, decode_max_tokens
+                decode_sizes,
+                target_query_lens,
+                decode_max_tokens,
+                min_query_reqs=min_query_reqs,
             )
         )
         token_sizes.update(
@@ -3107,8 +3168,9 @@ class VllmConfig:
             )
         )
         speculative_config = self.speculative_config
-        if speculative_config is not None and (
-            speculative_config.enable_adaptive_verification
+        if varlen_sizes is not None or (
+            speculative_config is not None
+            and speculative_config.enable_adaptive_verification
         ):
             token_sizes.update(
                 self.get_varlen_decode_cudagraph_token_sizes(
