@@ -480,7 +480,50 @@ def _stream_storages_into_vram_slab(
         mapped_up_to = 0
         next_chunk = 0
         freed_since_reclaim = 0
-        reclaim_threshold = chunk_sizes[0] if chunk_sizes else (256 << 20)
+        reclaim_threshold = min(
+            chunk_sizes[0] if chunk_sizes else (256 << 20), 64 << 20
+        )
+
+        def _alloc_chunk_with_reclaim(chunk_idx: int) -> tuple[int, int]:
+            nonlocal freed_since_reclaim
+            try:
+                return client.alloc_chunk(session_id, chunk_idx)
+            except RuntimeError as exc:
+                if "out of memory" not in str(exc).lower():
+                    raise
+                _reclaim_source_vram(device_index)
+                freed_since_reclaim = 0
+                try:
+                    return client.alloc_chunk(session_id, chunk_idx)
+                except RuntimeError:
+                    rem_count = sum(1 for x in source_storages if x is not None)
+                    rem_bytes = sum(
+                        x.nbytes() for x in source_storages if x is not None
+                    )
+                    free_b = total_b = alloc_b = resv_b = -1
+                    with contextlib.suppress(Exception):
+                        free_b, total_b = torch.accelerator.get_memory_info(
+                            device_index
+                        )
+                        alloc_b = torch.accelerator.memory_allocated(device_index)
+                        resv_b = torch.accelerator.memory_reserved(device_index)
+                    logger.error(
+                        "VRAM VMM alloc_chunk(%d/%d) OOM on dev=%d: "
+                        "mapped=%s/%s GiB, remaining_src=%d (%s GiB), "
+                        "cuda_free=%s/%s GiB, torch_alloc=%s GiB, torch_resv=%s GiB",
+                        chunk_idx,
+                        len(chunk_sizes),
+                        device_index,
+                        format_gib(mapped_up_to),
+                        format_gib(aligned_total_bytes),
+                        rem_count,
+                        format_gib(rem_bytes),
+                        format_gib(free_b) if free_b >= 0 else "?",
+                        format_gib(total_b) if total_b >= 0 else "?",
+                        format_gib(alloc_b) if alloc_b >= 0 else "?",
+                        format_gib(resv_b) if resv_b >= 0 else "?",
+                    )
+                    raise
 
         for idx in plan.gpu_order:
             src = source_storages[idx]
@@ -492,7 +535,7 @@ def _stream_storages_into_vram_slab(
                 if freed_since_reclaim >= reclaim_threshold:
                     _reclaim_source_vram(device_index)
                     freed_since_reclaim = 0
-                fd, csize = client.alloc_chunk(session_id, next_chunk)
+                fd, csize = _alloc_chunk_with_reclaim(next_chunk)
                 slab.map_writable_chunk(mapped_up_to, csize, fd)
                 mapped_up_to += csize
                 next_chunk += 1
@@ -508,7 +551,7 @@ def _stream_storages_into_vram_slab(
             if freed_since_reclaim > 0:
                 _reclaim_source_vram(device_index)
                 freed_since_reclaim = 0
-            fd, csize = client.alloc_chunk(session_id, next_chunk)
+            fd, csize = _alloc_chunk_with_reclaim(next_chunk)
             slab.map_writable_chunk(mapped_up_to, csize, fd)
             mapped_up_to += csize
             next_chunk += 1
@@ -523,14 +566,19 @@ def _stream_storages_into_vram_slab(
         raise
 
 
-def _drop_temporary_model(
+def _detach_temporary_model_registries(
     model: nn.Module,
     vllm_config: VllmConfig,
     existing_sfc_keys: set[str],
     existing_rope_keys: set[Any],
-    device_index: int,
 ) -> None:
-    """Release temporary cold-loaded model wrappers without disturbing other roles."""
+    """Detach global hooks and registries referencing a temporary cold-loaded model.
+
+    Callers MUST `del model` in their own frame immediately after calling this
+    helper before invoking `_reclaim_source_vram(device_index)`, otherwise the
+    caller's local reference keeps every parameter/buffer storage alive and
+    prevents incremental VRAM reclamation during VMM streaming.
+    """
     from vllm.compilation.wrapper import remove_bytecode_hooks
     from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
 
@@ -543,8 +591,12 @@ def _drop_temporary_model(
     for key in list(_ROPE_DICT.keys()):
         if key not in existing_rope_keys:
             _ROPE_DICT.pop(key, None)
-    del model
-    _reclaim_source_vram(device_index)
+    # Break parameter/buffer references on the module tree proactively so even
+    # if an external callback holds a sub-module briefly, raw GPU storages are
+    # exclusively owned by `source_storages`.
+    for module in model.modules():
+        module._parameters.clear()
+        module._buffers.clear()
 
 
 def query_vram_snapshot_memory(vllm_config: VllmConfig) -> int:
@@ -825,9 +877,18 @@ def load_model_vram_snapshot(
         "scales": scales,
     }
 
-    _drop_temporary_model(
-        model, config, existing_sfc_keys, existing_rope_keys, device_index
+    _detach_temporary_model_registries(
+        model, config, existing_sfc_keys, existing_rope_keys
     )
+    model_wref = weakref.ref(model)
+    del model
+    _reclaim_source_vram(device_index)
+    if model_wref() is not None and world.rank == 0:
+        logger.warning(
+            "VRAM weight snapshot %s: temporary model still has external "
+            "references after drop (cleared module _parameters/_buffers)",
+            role,
+        )
 
     slab = None
     base_u8 = None
