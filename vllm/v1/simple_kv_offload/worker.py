@@ -3,21 +3,31 @@
 """Worker-side handler for SimpleCPUOffloadConnector."""
 
 import mmap
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING
 
 import torch
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.host_memory import (
+    HOST_REGISTER_CHUNK_BYTES,
     host_registration_ranges,
+    huge_page_bytes,
     pin_tensor,
     unpin_tensor,
 )
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.simple_kv_offload.copy_backend import DmaCopyBackend
 from vllm.v1.simple_kv_offload.disk_backend import DiskBackend
-from vllm.v1.simple_kv_offload.host_buffer import alloc_host_buffer
+from vllm.v1.simple_kv_offload.host_buffer import (
+    alloc_host_buffer,
+    consume_preallocated_host_buffer,
+    discard_preallocated_host_buffer,
+    resolve_host_offload_threads,
+)
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
@@ -31,6 +41,10 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
+
+# Parallelize cudaHostRegister / hipHostRegister across worker threads once a
+# rank's offload pool reaches 4 GiB.
+PARALLEL_HOST_PIN_MIN_BYTES = 4 << 30
 
 
 class SimpleCPUOffloadWorker:
@@ -311,6 +325,102 @@ class SimpleCPUOffloadWorker:
             ssm_cpu_caches=self.cpu_ssm_kv_caches,
         )
 
+    def _host_offload_threads(self) -> int:
+        parallel_config = getattr(self.vllm_config, "parallel_config", None)
+        world_size = max(1, int(getattr(parallel_config, "world_size", 1)))
+        local_world_size = max(
+            1, int(getattr(parallel_config, "local_world_size", world_size))
+        )
+        return resolve_host_offload_threads(local_world_size)
+
+    def _pin_host_buffer_ranges(
+        self,
+        buf: torch.Tensor,
+        layer_bytes: list[int],
+        num_cpu_blocks: int,
+    ) -> list[torch.Tensor]:
+        page_size = self.cpu_hugepage_size or mmap.PAGESIZE
+        num_threads = self._host_offload_threads()
+        if buf.nbytes >= PARALLEL_HOST_PIN_MIN_BYTES and num_threads > 1:
+            align = self.cpu_hugepage_size or max(page_size, huge_page_bytes())
+            target_chunk = round_up(cdiv(buf.nbytes, num_threads), align)
+            target_chunk = max(page_size, min(HOST_REGISTER_CHUNK_BYTES, target_chunk))
+            try:
+                ranges = host_registration_ranges(
+                    layer_bytes,
+                    num_cpu_blocks,
+                    buf.nbytes,
+                    max_chunk_bytes=target_chunk,
+                    page_size=page_size,
+                )
+            except ValueError:
+                ranges = host_registration_ranges(
+                    layer_bytes,
+                    num_cpu_blocks,
+                    buf.nbytes,
+                    page_size=page_size,
+                )
+        else:
+            ranges = host_registration_ranges(
+                layer_bytes,
+                num_cpu_blocks,
+                buf.nbytes,
+                page_size=page_size,
+            )
+
+        chunks = [buf[start:end] for start, end in ranges]
+        if len(chunks) <= 1 or num_threads <= 1:
+            registered: list[torch.Tensor] = []
+            try:
+                for tensor in chunks:
+                    pin_tensor(tensor)
+                    registered.append(tensor)
+            except Exception:
+                for tensor in reversed(registered):
+                    unpin_tensor(tensor)
+                raise
+            return registered
+
+        device = self.device
+
+        def _pin_chunk(idx: int, tensor: torch.Tensor) -> tuple[int, torch.Tensor]:
+            if device is not None and device.type != "cpu":
+                current_platform.set_device(device)
+            pin_tensor(tensor)
+            return idx, tensor
+
+        pinned_by_idx: dict[int, torch.Tensor] = {}
+        first_exc: BaseException | None = None
+        with ThreadPoolExecutor(
+            max_workers=min(num_threads, len(chunks)),
+            thread_name_prefix="kv-offload-pin",
+        ) as pool:
+            futures = [
+                pool.submit(_pin_chunk, idx, chunk) for idx, chunk in enumerate(chunks)
+            ]
+            wait(futures)
+            for fut in futures:
+                try:
+                    idx, tensor = fut.result()
+                    pinned_by_idx[idx] = tensor
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+
+        if first_exc is not None:
+            for idx in sorted(pinned_by_idx, reverse=True):
+                try:
+                    unpin_tensor(pinned_by_idx[idx])
+                except Exception:
+                    logger.warning(
+                        "Failed to unpin CPU KV cache chunk %d after error",
+                        idx,
+                        exc_info=True,
+                    )
+            raise first_exc
+
+        return [pinned_by_idx[idx] for idx in range(len(chunks))]
+
     def _alloc_cpu_caches(
         self,
         unique_gpu_caches: dict[str, torch.Tensor],
@@ -319,7 +429,16 @@ class SimpleCPUOffloadWorker:
     ) -> dict[str, torch.Tensor]:
         """Carve per-layer caches out of one mapping, pinned in bounded chunks."""
         layer_bytes = [num_cpu_blocks * t[0].nbytes for t in unique_gpu_caches.values()]
-        buf = alloc_host_buffer(sum(layer_bytes), self.cpu_hugepage_size)
+        total_layer_bytes = sum(layer_bytes)
+        buf = consume_preallocated_host_buffer(
+            total_layer_bytes, self.cpu_hugepage_size
+        )
+        if buf is None:
+            buf = alloc_host_buffer(
+                total_layer_bytes,
+                self.cpu_hugepage_size,
+                num_threads=self._host_offload_threads(),
+            )
 
         cpu_kv_caches = {}
         offset = 0
@@ -329,22 +448,9 @@ class SimpleCPUOffloadWorker:
             cpu_kv_caches[name] = view.view(cpu_shape)
             offset += size
         if pin_memory:
-            registered = []
-            try:
-                for start, end in host_registration_ranges(
-                    layer_bytes,
-                    num_cpu_blocks,
-                    buf.nbytes,
-                    page_size=self.cpu_hugepage_size or mmap.PAGESIZE,
-                ):
-                    tensor = buf[start:end]
-                    pin_tensor(tensor)
-                    registered.append(tensor)
-            except Exception:
-                for tensor in reversed(registered):
-                    unpin_tensor(tensor)
-                raise
-            self._pinned_host_ranges.extend(registered)
+            self._pinned_host_ranges.extend(
+                self._pin_host_buffer_ranges(buf, layer_bytes, num_cpu_blocks)
+            )
         return cpu_kv_caches
 
     def shutdown(self) -> None:
@@ -354,6 +460,7 @@ class SimpleCPUOffloadWorker:
         later registration can land on the same addresses. Never raises: it
         runs on the worker teardown path.
         """
+        discard_preallocated_host_buffer()
         if self._backend is not None:
             self._backend.shutdown()
         self._flush_and_sync_all()

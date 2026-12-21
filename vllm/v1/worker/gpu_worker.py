@@ -119,6 +119,10 @@ from vllm.v1.outputs import (
     DraftTokenIds,
     ModelRunnerOutput,
 )
+from vllm.v1.simple_kv_offload.host_buffer import (
+    discard_preallocated_host_buffer,
+    maybe_start_host_buffer_prealloc,
+)
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.extensible_kv_cache import (
     committable_decoupled_blocks,
@@ -562,6 +566,11 @@ class Worker(WorkerBase):
                 self.local_rank,
                 current_platform.dist_backend,
             )
+
+            # Overlap SimpleCPUOffload host mmap + multi-threaded page faulting
+            # asynchronously with GPU weight loading, profiling, warmup, and
+            # CUDA graph capture. Pure POSIX mmap/madvise makes zero CUDA calls.
+            maybe_start_host_buffer_prealloc(self.vllm_config)
 
             warn_if_flashinfer_kernels_missing()
 
@@ -1547,9 +1556,7 @@ class Worker(WorkerBase):
             reload_modules=reload_modules,
             recapture_cudagraphs=recapture_cudagraphs,
             recapture_modes=recapture_modes,
-            recapture_fn=lambda modes: recapture_gpu_worker_cudagraphs(
-                self, modes
-            ),
+            recapture_fn=lambda modes: recapture_gpu_worker_cudagraphs(self, modes),
             role="gpu_worker",
             rank=self.rank,
             local_rank=self.local_rank,
@@ -2122,6 +2129,8 @@ class Worker(WorkerBase):
             gc.unfreeze()
 
         # has_kv_transfer_group can be None during interpreter shutdown.
+        if discard_preallocated_host_buffer is not None:
+            discard_preallocated_host_buffer()
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()
         if ensure_ec_transfer_shutdown is not None:
