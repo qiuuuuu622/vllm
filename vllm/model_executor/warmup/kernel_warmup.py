@@ -324,6 +324,248 @@ def _aiter_gemm_m_buckets(max_m: int) -> list[int]:
     return buckets
 
 
+def _rocm_aiter_topk_warmup(worker: "Worker") -> None:
+    """Pre-import and launch AITER per-row top-k modules (including the
+    long-row `module_top_k_per_row_sampled` variant on `gfx950`) with minimal
+    1-row dummy tensors so first long-context prefill/decode requests never
+    stall on lazy `.so` loading or kernel init."""
+    if not worker.vllm_config.kernel_config.enable_jit_warmup:
+        return
+    try:
+        import inspect
+
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        if not rocm_aiter_ops.is_indexer_top_k_enabled():
+            return
+        from aiter.ops import topk as aiter_topk
+    except Exception:
+        logger.debug("Skipping ROCm AITER top_k_per_row warmup.", exc_info=True)
+        return
+
+    prefill_fn = getattr(aiter_topk, "top_k_per_row_prefill", None)
+    decode_fn = getattr(aiter_topk, "top_k_per_row_decode", None)
+    if not callable(prefill_fn) and not callable(decode_fn):
+        return
+
+    device = getattr(worker, "device", None) or torch.device("cuda")
+    k = 2048
+    prefill_has_stable = (
+        callable(prefill_fn) and "stable" in inspect.signature(prefill_fn).parameters
+    )
+    decode_has_stable = (
+        callable(decode_fn) and "stable" in inspect.signature(decode_fn).parameters
+    )
+    decode_has_values = (
+        callable(decode_fn) and "values" in inspect.signature(decode_fn).parameters
+    )
+
+    try:
+        with torch.inference_mode():
+            # Exercise both short (4K -> module_top_k_per_row) and long
+            # (64K / 256K -> module_top_k_per_row_sampled, <= 1 MiB for 1 row)
+            # row widths across prefill and decode entrypoints.
+            for width in (4096, 65536, 262144):
+                logits = torch.zeros((1, width), dtype=torch.float32, device=device)
+                starts = torch.zeros((1,), dtype=torch.int32, device=device)
+                ends = torch.full((1,), width, dtype=torch.int32, device=device)
+                indices = torch.empty((1, k), dtype=torch.int32, device=device)
+                if callable(prefill_fn):
+                    if prefill_has_stable:
+                        for stable in (False, True):
+                            prefill_fn(
+                                logits,
+                                starts,
+                                ends,
+                                indices,
+                                None,
+                                1,
+                                logits.stride(0),
+                                logits.stride(1),
+                                k=k,
+                                stable=stable,
+                            )
+                    else:
+                        prefill_fn(
+                            logits,
+                            starts,
+                            ends,
+                            indices,
+                            None,
+                            1,
+                            logits.stride(0),
+                            logits.stride(1),
+                            k=k,
+                        )
+                if callable(decode_fn):
+                    values_buf = (
+                        torch.empty((1, k), dtype=torch.float32, device=device)
+                        if decode_has_values
+                        else None
+                    )
+                    for stable in (False, True) if decode_has_stable else (False,):
+                        for vals in (
+                            (None, values_buf) if decode_has_values else (None,)
+                        ):
+                            kw: dict[str, object] = {"k": k}
+                            if decode_has_stable:
+                                kw["stable"] = stable
+                            if decode_has_values:
+                                kw["values"] = vals
+                            decode_fn(
+                                logits,
+                                1,
+                                ends,
+                                indices,
+                                1,
+                                logits.stride(0),
+                                logits.stride(1),
+                                **kw,
+                            )
+            torch.accelerator.synchronize()
+    except Exception:
+        logger.debug("ROCm AITER top_k_per_row warmup failed.", exc_info=True)
+
+
+def _warmup_dcp_a2a_pack_send(worker: "Worker") -> None:
+    """Launch `_dcp_a2a_pack_send` with minimal dummy tensors when DCP A2A is
+    enabled (`decode_context_parallel_size > 1`), covering both latent
+    (`output_head_dim`) and V-first (`v_head_dim`) shapes and mask modes."""
+    if not worker.vllm_config.kernel_config.enable_jit_warmup:
+        return
+    parallel_config = worker.vllm_config.parallel_config
+    dcp_size = int(getattr(parallel_config, "decode_context_parallel_size", 1) or 1)
+    if dcp_size <= 1:
+        return
+    if getattr(parallel_config, "dcp_comm_backend", "ag_rs") not in (
+        "a2a",
+        "flashinfer_a2a_fused",
+    ):
+        return
+
+    from vllm.triton_utils import HAS_TRITON
+
+    if not HAS_TRITON:
+        return
+
+    try:
+        from vllm.v1.attention.ops.dcp import (
+            MLADCPManager,
+            _dcp_a2a_lse_pack_dim,
+            _dcp_a2a_pack_send,
+            _next_num_seqs_specialization,
+        )
+    except Exception:
+        return
+
+    shapes: set[tuple[torch.dtype, int, int, int]] = set()
+    sfc = (
+        getattr(worker.vllm_config.compilation_config, "static_forward_context", None)
+        or {}
+    )
+    for layer in sfc.values():
+        mgr = getattr(layer, "dcp_manager", None)
+        if isinstance(mgr, MLADCPManager):
+            if not mgr.use_a2a:
+                continue
+            w = int(mgr.group.world_size)
+            if w <= 1:
+                continue
+            total_heads = int(mgr.num_heads) * w
+            shapes.add((mgr.output_dtype, total_heads, int(mgr.output_head_dim), w))
+            if (
+                mgr.v_up_proj_combine is not None
+                and mgr.v_head_dim is not None
+                and int(mgr.v_head_dim) != int(mgr.output_head_dim)
+            ):
+                shapes.add((mgr.output_dtype, total_heads, int(mgr.v_head_dim), w))
+            continue
+        impl = getattr(layer, "impl", None)
+        layer_dcp_ws = int(getattr(impl, "dcp_world_size", 0) or 0)
+        num_heads = getattr(layer, "num_heads", None)
+        head_size = getattr(layer, "head_size", None)
+        if (
+            layer_dcp_ws > 1
+            and getattr(parallel_config, "dcp_comm_backend", "ag_rs") == "a2a"
+            and isinstance(num_heads, int)
+            and isinstance(head_size, int)
+            and num_heads > 0
+            and head_size > 0
+        ):
+            out_dtype = getattr(worker.model_config, "dtype", torch.bfloat16)
+            shapes.add((out_dtype, num_heads * layer_dcp_ws, head_size, layer_dcp_ws))
+
+    if not shapes:
+        return
+
+    device = getattr(worker, "device", None) or torch.device("cuda")
+    max_num_seqs = max(int(worker.vllm_config.scheduler_config.max_num_seqs or 1), 1)
+    seq_buckets: list[int] = []
+    cur = 1
+    while cur <= max_num_seqs:
+        seq_buckets.append(cur)
+        cur = _next_num_seqs_specialization(cur)
+
+    try:
+        with torch.inference_mode():
+            for out_dtype, total_heads, head_dim, world_size in sorted(
+                shapes, key=lambda item: (str(item[0]), item[1], item[2], item[3])
+            ):
+                h_per_rank = total_heads // world_size
+                lse_pack_dim = _dcp_a2a_lse_pack_dim(out_dtype)
+                for num_tokens in (1, 2):
+                    cp_out = torch.zeros(
+                        (num_tokens, total_heads, head_dim),
+                        dtype=out_dtype,
+                        device=device,
+                    )
+                    send_buf = torch.empty(
+                        (world_size, num_tokens, h_per_rank, head_dim + lse_pack_dim),
+                        dtype=out_dtype,
+                        device=device,
+                    )
+                    for lse_dtype in tuple(dict.fromkeys((torch.float32, out_dtype))):
+                        cp_lse = torch.zeros(
+                            (num_tokens, total_heads),
+                            dtype=lse_dtype,
+                            device=device,
+                        )
+                        _dcp_a2a_pack_send(
+                            cp_out,
+                            cp_lse,
+                            send_buf,
+                            None,
+                            None,
+                            has_mask=False,
+                            world_size=world_size,
+                            h_per_rank=h_per_rank,
+                            head_dim=head_dim,
+                            lse_pack_dim=lse_pack_dim,
+                        )
+                        for num_seqs in seq_buckets:
+                            seq_lens = torch.ones(
+                                (num_seqs,), dtype=torch.int32, device=device
+                            )
+                            qsl = torch.zeros(
+                                (num_seqs + 1,), dtype=torch.int32, device=device
+                            )
+                            _dcp_a2a_pack_send(
+                                cp_out,
+                                cp_lse,
+                                send_buf,
+                                seq_lens,
+                                qsl,
+                                has_mask=True,
+                                world_size=world_size,
+                                h_per_rank=h_per_rank,
+                                head_dim=head_dim,
+                                lse_pack_dim=lse_pack_dim,
+                            )
+            torch.accelerator.synchronize()
+    except Exception:
+        logger.debug("DCP A2A pack-send dummy warmup failed.", exc_info=True)
+
+
 def _rocm_aiter_gemm_warmup(worker: "Worker") -> None:
     if not worker.vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup:
         return
@@ -409,11 +651,14 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     if process_local_only:
         return
 
+    _warmup_dcp_a2a_pack_send(worker)
+
     if current_platform.is_rocm():
         from vllm.model_executor.warmup.rocm_segmented_attn_autotune_warmup import (
             rocm_segmented_attn_autotune_warmup,
         )
 
+        _rocm_aiter_topk_warmup(worker)
         rocm_segmented_attn_autotune_warmup(worker)
         _rocm_aiter_gemm_warmup(worker)
         if worker.vllm_config.model_config.hf_text_config.model_type == (

@@ -15,7 +15,7 @@ from vllm.model_executor.warmup.triton_specialization_warmup import (
 )
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
-pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="needs Triton")
+_NEEDS_TRITON = pytest.mark.skipif(not HAS_TRITON, reason="needs Triton")
 
 if HAS_TRITON:
 
@@ -31,6 +31,7 @@ def _jobs(*launches: tuple[tuple, dict]) -> list[dict]:
     return [kwargs for _, kwargs in specialization_jobs(recorder._launches)]
 
 
+@_NEEDS_TRITON
 def test_varying_views_and_sizes_compile_every_class():
     buffer = torch.zeros(64, dtype=torch.int64)
     jobs = _jobs(
@@ -45,6 +46,7 @@ def test_varying_views_and_sizes_compile_every_class():
     assert {(job["BLOCK"], job["rows"]) for job in jobs} == {(32, 3), (32, 4)}
 
 
+@_NEEDS_TRITON
 def test_jobs_keep_the_launch_option_order():
     """Triton's kernel cache key holds the launch options in call order."""
     buffer = torch.zeros(64, dtype=torch.int64)
@@ -57,6 +59,7 @@ def test_jobs_keep_the_launch_option_order():
         assert names.index("num_warps") < names.index("launch_pdl")
 
 
+@_NEEDS_TRITON
 def test_classes_other_ranks_saw_compile_here():
     """The first token shard starts at offset 0: its rank never sees the views
     move that the other ranks' shards do."""
@@ -71,6 +74,7 @@ def test_classes_other_ranks_saw_compile_here():
     assert all(job["base_ptr"].aligned for _, job in jobs)
 
 
+@_NEEDS_TRITON
 def test_steady_launches_compile_nothing():
     buffer = torch.zeros(64, dtype=torch.int64)
     assert not _jobs(
@@ -79,6 +83,7 @@ def test_steady_launches_compile_nothing():
     )
 
 
+@_NEEDS_TRITON
 def test_aligned_views_still_vary():
     """A view at an aligned offset moves with the batch all the same."""
     buffer = torch.zeros(64, dtype=torch.int64)
@@ -96,17 +101,19 @@ def test_combinations_stay_bounded():
     )
 
 
+@_NEEDS_TRITON
 def test_compile_rank_shards_jobs_and_preserves_single_rank_order(monkeypatch):
-    """Multi-rank compile shards specialization jobs so ranks compile disjoint
-    slices first, while single-rank preserves identity order."""
+    """Multi-rank compile deduplicates `do_not_specialize` duplicates, shards
+    1/N across local ranks sharing `TRITON_CACHE_DIR`, and synchronizes on
+    `cpu_group`, while falling back to full local compile without a shared
+    barrier group."""
     import sys
     from types import ModuleType, SimpleNamespace
 
     from vllm.distributed import parallel_state
     from vllm.model_executor.warmup import triton_specialization_warmup as tsw
-    from vllm.model_executor.warmup.scheduler import (
-        estimate_shape_compile_weight,
-        lpt_partition_by_rank,
+    from vllm.model_executor.warmup.triton_specialization_warmup import (
+        _dedupe_and_sort_jobs,
     )
 
     buffer = torch.zeros(64, dtype=torch.int64)
@@ -114,19 +121,20 @@ def test_compile_rank_shards_jobs_and_preserves_single_rank_order(monkeypatch):
     recorder._record(_kernel, (buffer[1:], buffer, 5, 3), {"BLOCK": 32})
     recorder._record(_kernel, (buffer[2:], buffer, 7, 4), {"BLOCK": 32})
 
-    expected_jobs = specialization_jobs(recorder._launches)
-    assert len(expected_jobs) == 12
+    raw_jobs = specialization_jobs(recorder._launches)
+    assert len(raw_jobs) == 12
+    unique_jobs = _dedupe_and_sort_jobs(raw_jobs)
+    assert len(unique_jobs) == 6
 
-    def _job_key(kwargs: dict) -> tuple:
+    def _spec_key(kwargs: dict) -> tuple:
         return (
             kwargs["view_ptr"].aligned,
             kwargs["base_ptr"].aligned,
             kwargs["num_tokens"],
-            kwargs["rows"],
             kwargs["BLOCK"],
         )
 
-    expected_keys = [_job_key(kwargs) for _, kwargs in expected_jobs]
+    expected_keys = [_spec_key(kwargs) for _, kwargs in unique_jobs]
 
     fake_driver_mod = ModuleType("triton.runtime.driver")
     monkeypatch.setattr(
@@ -140,15 +148,26 @@ def test_compile_rank_shards_jobs_and_preserves_single_rank_order(monkeypatch):
     monkeypatch.setattr(
         tsw, "compile_triton_warmup", lambda compile_all, num_jobs: compile_all()
     )
+    monkeypatch.setenv("TRITON_CACHE_DIR", "/tmp/shared_triton_cache")
 
-    def run_for_rank(local_rank: int, world_size: int) -> list[tuple]:
+    barriers: list[object] = []
+    fake_cpu_group = object()
+    monkeypatch.setattr(
+        torch.distributed,
+        "barrier",
+        lambda group=None: barriers.append(group),
+    )
+
+    def run_for_rank(
+        local_rank: int, world_size: int, *, with_cpu_group: bool = True
+    ) -> list[tuple]:
         seen: list[tuple] = []
         cache: dict[tuple, object] = {}
         monkeypatch.setattr(_kernel, "device_caches", {0: (cache, None)}, raising=False)
 
         def fake_run(*, grid, warmup, **kwargs):
             assert warmup is True
-            key = _job_key(kwargs)
+            key = _spec_key(kwargs)
             seen.append(key)
             cache[key] = object()
 
@@ -156,37 +175,37 @@ def test_compile_rank_shards_jobs_and_preserves_single_rank_order(monkeypatch):
         monkeypatch.setattr(
             parallel_state,
             "_WORLD",
-            SimpleNamespace(local_rank=local_rank, world_size=world_size),
+            SimpleNamespace(
+                rank=local_rank,
+                rank_in_group=local_rank,
+                local_rank=local_rank,
+                world_size=world_size,
+                ranks=list(range(world_size)),
+                cpu_group=fake_cpu_group if with_cpu_group and world_size > 1 else None,
+            ),
         )
+        monkeypatch.setattr(parallel_state, "_TP", None)
+        monkeypatch.setattr(parallel_state, "_PP", None)
         monkeypatch.setattr(parallel_state, "_NODE_COUNT", 1)
+        monkeypatch.setattr(parallel_state, "_NODE_RANKS", None)
         added = recorder.compile()
-        assert added == len(expected_keys)
+        assert added == len(seen)
         return seen
 
-    # Single-rank preserves exact identity order.
+    # Single-rank compiles all 6 unique specializations in canonical order.
     assert run_for_rank(0, 1) == expected_keys
+    assert barriers == []
 
-    # Multi-rank (TP8) deterministically partitions first slices via LPT across ranks.
-    world_size = 8
-    per_rank = [run_for_rank(r, world_size) for r in range(world_size)]
-    assert run_for_rank(3, world_size) == per_rank[3]
-    bins = lpt_partition_by_rank(
-        expected_jobs,
-        min(world_size, len(expected_jobs)),
-        weight_fn=lambda job: estimate_shape_compile_weight(job[1]),
-    )
-    first_slices: list[tuple] = []
-    for rank, ordered in enumerate(per_rank):
-        assert len(ordered) == len(expected_keys)
-        assert set(ordered) == set(expected_keys)
-        expected_bin_keys = [_job_key(kw) for _, kw in bins[rank % len(bins)]]
-        assert ordered[: len(expected_bin_keys)] == expected_bin_keys
-        if rank < len(bins):
-            first_slices.extend(expected_bin_keys)
-    assert len(first_slices) == len(expected_keys)
-    assert set(first_slices) == set(expected_keys)
+    # 8-rank co-located node shards 6 unique jobs 1/8 (ranks 0..5 compile 1 each,
+    # ranks 6..7 compile 0 and still participate in the cpu_group barrier).
+    per_rank = [run_for_rank(r, 8, with_cpu_group=True) for r in range(8)]
+    assert len(barriers) == 8
+    assert [len(s) for s in per_rank] == [1, 1, 1, 1, 1, 1, 0, 0]
+    flattened = [k for s in per_rank for k in s]
+    assert sorted(flattened) == sorted(expected_keys)
 
 
+@_NEEDS_TRITON
 def test_compile_retains_settled_b12x_triton_kernels(monkeypatch):
     """`TritonLaunchRecorder.compile()` retains settled `b12x.*` specializations
     after `_settle()` so later `b12x.preparation` calls cannot evict them."""
@@ -225,12 +244,12 @@ def test_compile_retains_settled_b12x_triton_kernels(monkeypatch):
     monkeypatch.setattr(
         tsw,
         "_settle",
-        lambda fns, device: (events.append(("settle", (tuple(fns), device))) or []),
+        lambda fns, device: events.append(("settle", (tuple(fns), device))) or [],
     )
     monkeypatch.setattr(
         tsw,
         "retain_b12x_triton_kernels",
-        lambda fns, device: (events.append(("retain", (tuple(fns), device))) or 0),
+        lambda fns, device: events.append(("retain", (tuple(fns), device))) or 0,
     )
     monkeypatch.setattr(
         parallel_state,
@@ -245,3 +264,223 @@ def test_compile_retains_settled_b12x_triton_kernels(monkeypatch):
         ("settle", ((_kernel,), 0)),
         ("retain", ((_kernel,), 0)),
     ]
+
+
+class _FakeParam:
+    def __init__(
+        self,
+        name: str,
+        *,
+        is_constexpr: bool = False,
+        do_not_specialize: bool = False,
+        do_not_specialize_on_alignment: bool = False,
+    ) -> None:
+        self.name = name
+        self.is_constexpr = is_constexpr
+        self.do_not_specialize = do_not_specialize
+        self.do_not_specialize_on_alignment = do_not_specialize_on_alignment
+
+
+class _FakeJitKernel:
+    def __init__(self, name: str, params: list[_FakeParam]) -> None:
+        self.__module__ = "fake_triton_mod"
+        self.__qualname__ = name
+        self.params = params
+        self.arg_names = [p.name for p in params]
+        self.device_caches: dict[int, tuple[dict, None]] = {0: ({}, None)}
+        self.seen: list[tuple] = []
+
+    def run(self, *, grid, warmup, **kwargs) -> None:
+        assert warmup is True
+        key = (
+            kwargs["view_ptr"].aligned,
+            kwargs["num_tokens"],
+            kwargs["BLOCK"],
+        )
+        self.seen.append(key)
+        self.device_caches[0][0][key] = object()
+
+
+def test_shared_triton_cache_dir_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.model_executor.warmup.triton_specialization_warmup import (
+        _is_shared_triton_cache_dir,
+    )
+
+    assert _is_shared_triton_cache_dir("/root/.triton/cache") is True
+    assert _is_shared_triton_cache_dir("/var/cache/vllm/triton_cache_default") is True
+    assert _is_shared_triton_cache_dir("/tmp/triton_rank_0") is False
+    assert _is_shared_triton_cache_dir("/tmp/triton/local_rank3/cache") is False
+    assert _is_shared_triton_cache_dir("/tmp/triton/rk_7") is False
+    assert _is_shared_triton_cache_dir("/tmp/triton/worker-2") is False
+    assert _is_shared_triton_cache_dir("/tmp/triton/{rank}") is False
+
+    monkeypatch.setenv("TRITON_CACHE_DIR", "/tmp/triton_tp4")
+    assert _is_shared_triton_cache_dir() is False
+    monkeypatch.setenv("TRITON_CACHE_DIR", "/state/cache/triton")
+    assert _is_shared_triton_cache_dir() is True
+
+
+def test_local_rank_sharded_compile_dedup_multinode_and_per_rank_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPU-runnable end-to-end verification of 8-way local rank sharding,
+    `do_not_specialize` deduplication, multi-node TP16 per-node sharding,
+    asymmetric rank-0 kernel safety, and per-rank `TRITON_CACHE_DIR` fallback."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.warmup import triton_specialization_warmup as tsw
+
+    fake_driver_mod = ModuleType("triton.runtime.driver")
+    monkeypatch.setattr(
+        fake_driver_mod,
+        "driver",
+        SimpleNamespace(active=SimpleNamespace(get_current_device=lambda: 0)),
+        raising=False,
+    )
+    monkeypatch.setitem(sys.modules, "triton.runtime.driver", fake_driver_mod)
+    monkeypatch.setattr(tsw, "_settle", lambda fns, device: [])
+    monkeypatch.setattr(tsw, "retain_b12x_triton_kernels", lambda fns, device: 0)
+    monkeypatch.setattr(
+        tsw, "compile_triton_warmup", lambda compile_all, num_jobs: compile_all()
+    )
+
+    params = [
+        _FakeParam("view_ptr"),
+        _FakeParam("num_tokens"),
+        _FakeParam("rows", do_not_specialize=True),
+        _FakeParam("BLOCK", is_constexpr=True),
+    ]
+
+    def _build_recorder(fn: _FakeJitKernel) -> TritonLaunchRecorder:
+        buf = torch.zeros(64, dtype=torch.int64)
+        rec = TritonLaunchRecorder(enabled=False)
+        rec.enabled = True
+        # 3 BLOCK constexprs * 2 alignments * 3 int classes = 18 unique specs,
+        # recorded across 2 `do_not_specialize` `rows` values (36 -> 18 unique).
+        for block in (32, 64, 128):
+            rec._record(fn, (buf[1:], 5, 3), {"BLOCK": block})
+            rec._record(fn, (buf[2:], 7, 9), {"BLOCK": block})
+        return rec
+
+    fake_cpu_group = object()
+    barriers: list[object] = []
+    monkeypatch.setattr(
+        torch.distributed,
+        "barrier",
+        lambda group=None: barriers.append(group),
+    )
+
+    # 1. Single-node TP8 with shared TRITON_CACHE_DIR: each rank compiles ~1/8
+    # (3, 3, 2, 2, 2, 2, 2, 2 = 18 total across 8 ranks instead of 8 * 36 = 288!).
+    monkeypatch.setenv("TRITON_CACHE_DIR", "/tmp/shared_triton_cache")
+    per_rank_seen: list[list[tuple]] = []
+    for r in range(8):
+        fn = _FakeJitKernel("kern_a", params)
+        rec = _build_recorder(fn)
+        monkeypatch.setattr(
+            parallel_state,
+            "_WORLD",
+            SimpleNamespace(
+                rank=r,
+                rank_in_group=r,
+                local_rank=r,
+                world_size=8,
+                ranks=list(range(8)),
+                cpu_group=fake_cpu_group,
+            ),
+        )
+        monkeypatch.setattr(
+            parallel_state,
+            "_TP",
+            SimpleNamespace(
+                rank_in_group=r,
+                world_size=8,
+                ranks=list(range(8)),
+                cpu_group=fake_cpu_group,
+            ),
+        )
+        monkeypatch.setattr(parallel_state, "_PP", SimpleNamespace(world_size=1))
+        monkeypatch.setattr(parallel_state, "_NODE_COUNT", 1)
+        monkeypatch.setattr(parallel_state, "_NODE_RANKS", ((0, 1, 2, 3, 4, 5, 6, 7),))
+        added = rec.compile(all_gather=lambda v: [v] * 8)
+        assert added == len(fn.seen)
+        per_rank_seen.append(fn.seen)
+
+    assert len(barriers) == 8
+    assert [len(s) for s in per_rank_seen] == [3, 3, 2, 2, 2, 2, 2, 2]
+    union_seen = [k for s in per_rank_seen for k in s]
+    assert len(union_seen) == 18
+    assert len(set(union_seen)) == 18
+
+    # 2. Multi-node TP16 (2 nodes x 8 GPUs): each physical node independently
+    # compiles all 18 specializations across its 8 local ranks and barriers.
+    barriers.clear()
+    node_unions: list[set[tuple]] = [set(), set()]
+    for global_rank in range(16):
+        node_id, local_rank = divmod(global_rank, 8)
+        fn = _FakeJitKernel("kern_a", params)
+        rec = _build_recorder(fn)
+        monkeypatch.setattr(
+            parallel_state,
+            "_WORLD",
+            SimpleNamespace(
+                rank=global_rank,
+                rank_in_group=global_rank,
+                local_rank=local_rank,
+                world_size=16,
+                ranks=list(range(16)),
+                cpu_group=fake_cpu_group,
+            ),
+        )
+        monkeypatch.setattr(
+            parallel_state,
+            "_TP",
+            SimpleNamespace(
+                rank_in_group=global_rank,
+                world_size=16,
+                ranks=list(range(16)),
+                cpu_group=fake_cpu_group,
+            ),
+        )
+        monkeypatch.setattr(parallel_state, "_NODE_COUNT", 2)
+        monkeypatch.setattr(parallel_state, "_NODE_RANKS", None)
+        rec.compile(all_gather=lambda v: [v] * 16)
+        node_unions[node_id].update(fn.seen)
+
+    assert len(barriers) == 16
+    assert len(node_unions[0]) == 18
+    assert node_unions[0] == node_unions[1]
+
+    # 3. Per-rank TRITON_CACHE_DIR disables sharding so isolated caches get all 18.
+    barriers.clear()
+    monkeypatch.setenv("TRITON_CACHE_DIR", "/tmp/triton_cache/rank_3")
+    fn_isolated = _FakeJitKernel("kern_a", params)
+    rec_isolated = _build_recorder(fn_isolated)
+    monkeypatch.setattr(
+        parallel_state,
+        "_WORLD",
+        SimpleNamespace(
+            rank=3,
+            rank_in_group=3,
+            local_rank=3,
+            world_size=8,
+            ranks=list(range(8)),
+            cpu_group=fake_cpu_group,
+        ),
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        SimpleNamespace(
+            rank_in_group=3,
+            world_size=8,
+            ranks=list(range(8)),
+            cpu_group=fake_cpu_group,
+        ),
+    )
+    monkeypatch.setattr(parallel_state, "_NODE_COUNT", 1)
+    assert rec_isolated.compile() == 18
+    assert len(fn_isolated.seen) == 18
+    assert barriers == []

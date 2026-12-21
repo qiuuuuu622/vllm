@@ -8,6 +8,8 @@ lockstep reuses its own: a rank that applies a plan skips the profiling passes,
 whose collectives the other ranks still run.
 """
 
+from collections.abc import Mapping
+
 import torch
 
 import vllm.envs as envs
@@ -62,19 +64,89 @@ FREE_MEMORY_TOLERANCE_BYTES = 16 << 20
 _APPLIES, _NO_PLAN, _LOW_MEMORY, _UNUSABLE = range(4)
 
 
+# Volatile endpoint, per-boot identity, timeout, and logging keys in
+# `kv_connector_extra_config` that never alter GPU peak memory or graph sizes.
+_VOLATILE_KV_EXTRA_KEYS = frozenset(
+    {
+        "engine_id",
+        "instance_id",
+        "host",
+        "ip",
+        "port",
+        "kv_ip",
+        "kv_port",
+        "local_hostname",
+        "metadata_server",
+        "master_server_address",
+        "self_describing_kv_events",
+        "log_level",
+        "num_threads",
+        "num_sender_workers",
+        "num_workers",
+    }
+)
+_VOLATILE_KV_EXTRA_SUFFIXES = (
+    "_port",
+    "_host",
+    "_hostname",
+    "_ip",
+    "_address",
+    "_url",
+    "_endpoint",
+    "_endpoints",
+    "_timeout",
+    "_timeout_s",
+    "_timeout_ms",
+)
+
+
+def _is_volatile_kv_extra_key(key: str) -> bool:
+    lowered = key.lower()
+    return lowered in _VOLATILE_KV_EXTRA_KEYS or lowered.endswith(
+        _VOLATILE_KV_EXTRA_SUFFIXES
+    )
+
+
+def _sanitize_kv_connector_extra(value: object) -> object:
+    """Recursively strip ephemeral ports, hostnames, engine IDs, and timeouts
+    from `kv_connector_extra_config` (including `MultiConnector.connectors`)
+    while retaining all GPU memory, pool, block-size, and CG-sizing fields."""
+    if isinstance(value, Mapping):
+        cleaned: dict[str, object] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if _is_volatile_kv_extra_key(key_str):
+                continue
+            cleaned[key_str] = _sanitize_kv_connector_extra(v)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_kv_connector_extra(item) for item in value]
+    return value
+
+
 def memory_sizing_factors(vllm_config: VllmConfig) -> dict[str, object]:
     """The settings the profiled KV cache budget depends on beyond the compile
     factors, keyed by their path; absent optional configs give None."""
+    extensible_kv = bool(
+        getattr(
+            getattr(vllm_config, "cache_config", None),
+            "enable_extensible_kv_cache",
+            False,
+        )
+    )
     factors: dict[str, object] = {
-        # Adds the CUDA graph estimate to the profiled peak.
+        # Adds the CUDA graph estimate to the profiled peak when not using
+        # extensible KV cache (which skips the throwaway estimate pass).
         "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS": (
-            envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+            False if extensible_kv else envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
         ),
     }
     for path in _SIZING_FIELDS:
         value: object = vllm_config
         for name in path.split("."):
             value = getattr(value, name, None)
+        if path == "kv_transfer_config.kv_connector_extra_config":
+            value = _sanitize_kv_connector_extra(value)
         factors[path] = normalize_value(value)
     return factors
 
@@ -163,6 +235,8 @@ def _gather_votes(vote: list[int]) -> tuple[int, list[list[int]]]:
     torch.distributed.all_reduce(all_votes, group=dp.cpu_group)
     global_rank = dp.rank_in_group * w_size + w_rank
     return global_rank, all_votes.reshape(-1, len(vote)).tolist()
+
+
 # --- STARTUP_PLAN_DP_LOCKSTEP_END ---
 
 

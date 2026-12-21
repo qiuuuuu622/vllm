@@ -18,7 +18,6 @@ from vllm.distributed import get_dcp_group
 from vllm.forward_context import in_cudagraph_capture_or_warmup
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.jit_warmup import (
-    WarmupChoices,
     WarmupIntRange,
     kernel_launcher,
 )
@@ -124,9 +123,7 @@ def _validate_dcp_empty_shard_args(
     return True
 
 
-@triton.jit(
-    do_not_specialize=["num_seqs", "num_heads", "lse_stride_B", "lse_stride_H"]
-)
+@triton.jit(do_not_specialize=["num_seqs", "num_heads", "lse_stride_B", "lse_stride_H"])
 def _mask_dcp_empty_shards_kernel(
     lse_ptr,
     seq_lens_ptr,
@@ -1129,7 +1126,7 @@ def _next_num_seqs_specialization(num_seqs: int) -> int:
     """
     if num_seqs < 16:
         return num_seqs + 1
-    bucket = triton.next_power_of_2(num_seqs)
+    bucket = 1 << (num_seqs - 1).bit_length()
     if num_seqs == bucket // 2 + 1:
         return bucket // 2 + 16
     return bucket + 1
@@ -1142,34 +1139,71 @@ def _dcp_a2a_pack_send_warmup_inputs(
     head_dim: int,
     world_size: int,
     max_num_seqs: int,
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
     # The send-buffer strides scale with the token count; 16 consecutive
     # counts cover every residue modulo 16. LSEs arrive in fp32, or in the
-    # query dtype from Triton MLA decode.
-    num_tokens: Any = WarmupIntRange(1, 17)
-    num_seqs: Any = WarmupIntRange(
-        0, max_num_seqs + 1, advance=_next_num_seqs_specialization
-    )
-    lse_dtype = WarmupChoices(torch.float32, output_dtype)
+    # query dtype from Triton MLA decode. On ROCm, large prefill/mixed batches
+    # can also cross Triton's 2 GiB buffer-op pointer-range boundary.
     heads_per_rank = num_heads // world_size
     lse_pack_dim = _dcp_a2a_lse_pack_dim(output_dtype)
-    return dict(
-        cp_attn_out=TritonWarmupTensor(
-            output_dtype, shape=(num_tokens, num_heads, head_dim)
-        ),
-        cp_attn_lse=TritonWarmupTensor(lse_dtype, shape=(num_tokens, num_heads)),
-        send_buffer=TritonWarmupTensor(
-            output_dtype,
-            shape=(world_size, num_tokens, heads_per_rank, head_dim + lse_pack_dim),
-        ),
-        seq_lens=TritonWarmupTensor(torch.int32, shape=(num_seqs,)),
-        query_start_loc=TritonWarmupTensor(torch.int32, shape=(num_seqs + 1,)),
-        has_mask=True,
-        world_size=world_size,
-        h_per_rank=heads_per_rank,
-        head_dim=head_dim,
-        lse_pack_dim=lse_pack_dim,
-    )
+    lse_dtypes = tuple(dict.fromkeys((torch.float32, output_dtype)))
+    ptr_ranges = (0, 1 << 32) if current_platform.is_rocm() else (0,)
+    seq_counts: list[int] = []
+    cur_seqs = 0
+    while cur_seqs <= max_num_seqs:
+        seq_counts.append(cur_seqs)
+        cur_seqs = _next_num_seqs_specialization(cur_seqs)
+
+    cases: list[dict[str, Any]] = []
+    for ptr_range in ptr_ranges:
+        for lse_dtype in lse_dtypes:
+            for num_tokens in range(1, 17):
+                common = dict(
+                    cp_attn_out=TritonWarmupTensor(
+                        output_dtype,
+                        shape=(num_tokens, num_heads, head_dim),
+                        ptr_range_bytes=ptr_range,
+                    ),
+                    cp_attn_lse=TritonWarmupTensor(
+                        lse_dtype,
+                        shape=(num_tokens, num_heads),
+                        ptr_range_bytes=ptr_range,
+                    ),
+                    send_buffer=TritonWarmupTensor(
+                        output_dtype,
+                        shape=(
+                            world_size,
+                            num_tokens,
+                            heads_per_rank,
+                            head_dim + lse_pack_dim,
+                        ),
+                        ptr_range_bytes=ptr_range,
+                    ),
+                    world_size=world_size,
+                    h_per_rank=heads_per_rank,
+                    head_dim=head_dim,
+                    lse_pack_dim=lse_pack_dim,
+                )
+                cases.append(
+                    common
+                    | dict(
+                        seq_lens=None,
+                        query_start_loc=None,
+                        has_mask=False,
+                    )
+                )
+                for num_seqs in seq_counts:
+                    cases.append(
+                        common
+                        | dict(
+                            seq_lens=TritonWarmupTensor(torch.int32, shape=(num_seqs,)),
+                            query_start_loc=TritonWarmupTensor(
+                                torch.int32, shape=(num_seqs + 1,)
+                            ),
+                            has_mask=True,
+                        )
+                    )
+    return cases
 
 
 @triton_kernel_dispatcher_with_warmup(
@@ -2013,22 +2047,33 @@ class MLADCPManager:
             )
         ):
             # dcp_a2a_lse_reduce is the combine without a direct workspace,
-            # and otherwise the fallback for batches larger than it.
-            _dcp_a2a_pack_send.register_warmup(
-                output_dtype=output_dtype,
-                num_heads=num_heads * self.group.world_size,
-                head_dim=output_head_dim,
-                world_size=self.group.world_size,
-                max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
-            )
-            _dcp_a2a_unpack_combine.register_warmup(
-                dtype=output_dtype,
-                num_heads=num_heads * self.group.world_size,
-                head_dim=output_head_dim,
-                world_size=self.group.world_size,
-                is_base_e=is_lse_base_on_e,
-                return_lse=False,
-            )
+            # and otherwise the fallback for batches larger than it. When
+            # v_up_proj_combine is enabled (v_first vs latent_first), register
+            # both output_head_dim (512) and v_head_dim (128) so mixed/decode
+            # batches crossing NUM_SEQS_POW2 buckets never JIT during inference.
+            warmup_head_dims = [output_head_dim]
+            if (
+                self.v_up_proj_combine is not None
+                and v_head_dim is not None
+                and v_head_dim != output_head_dim
+            ):
+                warmup_head_dims.append(v_head_dim)
+            for h_dim in warmup_head_dims:
+                _dcp_a2a_pack_send.register_warmup(
+                    output_dtype=output_dtype,
+                    num_heads=num_heads * self.group.world_size,
+                    head_dim=h_dim,
+                    world_size=self.group.world_size,
+                    max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
+                )
+                _dcp_a2a_unpack_combine.register_warmup(
+                    dtype=output_dtype,
+                    num_heads=num_heads * self.group.world_size,
+                    head_dim=h_dim,
+                    world_size=self.group.world_size,
+                    is_base_e=is_lse_base_on_e,
+                    return_lse=False,
+                )
         if (
             vllm_config.kernel_config.enable_jit_warmup
             and self.direct_a2a is not None

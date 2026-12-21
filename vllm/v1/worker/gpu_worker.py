@@ -858,12 +858,17 @@ class Worker(WorkerBase):
         # the AMD-CI mem tests), and graph_pool_handle resolves to the same
         # torch.cuda handle the live capture path already uses on ROCm.
         # The estimate is a throwaway capture pass; skip it when the flag
-        # says its result is not applied.
+        # says its result is not applied or when extensible KV cache measures
+        # the real capture footprint after warmup.
         cudagraph_memory_estimate = 0
         may_capture_graphs = (
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         )
-        if may_capture_graphs and envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
+        if (
+            may_capture_graphs
+            and envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+            and not self.cache_config.enable_extensible_kv_cache
+        ):
             cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
 
         init_free_memory = self.init_snapshot.free_memory

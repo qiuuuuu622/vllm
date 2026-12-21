@@ -33,11 +33,7 @@ pytestmark = pytest.mark.cpu_test
 # execution.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _HOLDER_PATH = (
-    _REPO_ROOT
-    / "vllm"
-    / "model_executor"
-    / "model_loader"
-    / "vram_weight_holder.py"
+    _REPO_ROOT / "vllm" / "model_executor" / "model_loader" / "vram_weight_holder.py"
 )
 _spec = importlib.util.spec_from_file_location("vram_weight_holder_mod", _HOLDER_PATH)
 assert _spec is not None and _spec.loader is not None
@@ -109,9 +105,7 @@ class FakeVmmDriver:
     def granularity(self, device_index: int, export_handle_types: int = 0) -> int:
         return self._granularity
 
-    def create(
-        self, size: int, device_index: int, export_handle_types: int = 0
-    ) -> int:
+    def create(self, size: int, device_index: int, export_handle_types: int = 0) -> int:
         assert size > 0 and size % self._granularity == 0
         assert export_handle_types == holder_mod.MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
         with self._lock:
@@ -345,9 +339,7 @@ def test_cold_chunked_populate_warm_hit_and_data_integrity() -> None:
                 fd, sz = client.alloc_chunk(begin["session_id"], idx)
                 try:
                     assert sz == expected_sz
-                    expected_chunks.append(
-                        _write_fd_pattern(fd, sz, seed=idx * 37 + 5)
-                    )
+                    expected_chunks.append(_write_fd_pattern(fd, sz, seed=idx * 37 + 5))
                 finally:
                     os.close(fd)
                 # Allocation grows incrementally one chunk at a time
@@ -828,3 +820,94 @@ def test_external_weight_charges_eviction_accounting() -> None:
         record_external_weight_eviction("vram_snapshot:/s:gpu0:dspark", 1 << 30)
         assert charges.current_bytes == 50 << 30
         assert charges.evicted_bytes == 1 << 30
+
+
+def test_default_2gib_chunk_env_override_tail_sizing_and_legacy_256mib_compat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default VMM chunk size is 2 GiB (cutting 191.31 GiB B300 slabs from 766
+    to 96 chunks), small models allocate an exact tail chunk without wasting
+    VRAM, `VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB` overrides and clamps cleanly,
+    and existing 256 MiB daemon slabs remain 100% readable."""
+    assert holder_mod.DEFAULT_CHUNK_MB == 2048
+    assert holder_mod.DEFAULT_CHUNK_BYTES == 2 << 30
+    assert holder_mod.DEFAULT_CHUNK_BYTES == holder_mod.MAX_CHUNK_BYTES
+
+    # B300 191.31 GiB slab -> 96 chunks (95 * 2 GiB + exact tail) instead of 766.
+    b300_bytes = int(191.31 * (1 << 30))
+    aligned_b300, b300_chunks = holder_mod.plan_chunk_sizes(b300_bytes, 2 << 20)
+    assert len(b300_chunks) == 96
+    assert b300_chunks[:95] == [2 << 30] * 95
+    assert b300_chunks[-1] == aligned_b300 - 95 * (2 << 30)
+    assert 0 < b300_chunks[-1] < (2 << 30)
+
+    # Small 300 MiB model -> 1 exact 300 MiB tail chunk (0 wasted VRAM).
+    aligned_small, small_chunks = holder_mod.plan_chunk_sizes(300 << 20, 2 << 20)
+    assert aligned_small == 300 << 20
+    assert small_chunks == [300 << 20]
+
+    # Env override & clamping in standalone holder + weight_snapshot_vram.
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB", raising=False)
+    assert holder_mod.resolve_default_chunk_bytes() == 2 << 30
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB", "1024")
+    assert holder_mod.resolve_default_chunk_bytes() == 1 << 30
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB", "4")
+    assert holder_mod.resolve_default_chunk_bytes() == holder_mod.MIN_CHUNK_BYTES
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB", "8192")
+    assert holder_mod.resolve_default_chunk_bytes() == holder_mod.MAX_CHUNK_BYTES
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB", raising=False)
+
+    import vllm.envs as envs
+    from vllm.model_executor.model_loader.weight_snapshot_vram import _vram_chunk_bytes
+
+    assert envs.VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB == 2048
+    assert _vram_chunk_bytes() == 2 << 30
+    monkeypatch.setenv("VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB", "512")
+    assert _vram_chunk_bytes() == 512 << 20
+    monkeypatch.delenv("VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB", raising=False)
+
+    # Legacy multi-chunk (e.g. 256 MiB-equivalent) slab already resident in
+    # daemon remains 100% readable by VramMappedSlab.from_fds under 2 GiB default.
+    drv = FakeVmmDriver(num_devices=1, granularity=4096)
+    holder, thread, sock_path, sock_dir = _start_holder(drv)
+    try:
+        with holder_mod.VramHolderClient(sock_path) as client:
+            begin = client.begin_write(
+                gpu_uuid=drv.device_uuid(0),
+                device_index=0,
+                role="target",
+                cache_key="legacy-256m-layout",
+                norm_identity=None,
+                total_bytes=10000,
+                chunk_bytes=4096,
+            )
+            assert begin["chunk_sizes"] == [4096, 4096, 4096]
+            written: list[bytes] = []
+            for idx, sz in enumerate(begin["chunk_sizes"]):
+                fd, alloc_sz = client.alloc_chunk(begin["session_id"], idx)
+                try:
+                    assert alloc_sz == sz
+                    written.append(_write_fd_pattern(fd, sz, seed=idx + 11))
+                finally:
+                    os.close(fd)
+            client.commit_write(begin["session_id"], {"storages": [], "tensors": {}})
+
+            hit, fds = client.get(
+                gpu_uuid=drv.device_uuid(0),
+                device_index=0,
+                role="target",
+                cache_key="legacy-256m-layout",
+            )
+            assert hit["hit"] is True
+            assert hit["chunk_sizes"] == [4096, 4096, 4096]
+            from vllm.model_executor.model_loader.weight_snapshot_vram import (
+                VramMappedSlab,
+            )
+
+            slab = VramMappedSlab.from_fds(
+                fds, hit["chunk_sizes"], device_index=0, read_only=True, driver=drv
+            )
+            assert slab.aligned_total_bytes == 12288
+            slab.close()
+    finally:
+        _stop_holder(holder, thread, sock_dir)

@@ -30,7 +30,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
-from vllm.config.utils import hash_config
+from vllm.config.utils import hash_factors
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.artifact_cache import atomic_write_json, read_json
@@ -46,6 +46,143 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 PLAN_SCHEMA_VERSION = 2
+
+# Top-level `VllmConfig.compile_factors()` sections that never affect GPU
+# weights, activations, workspaces, KV layout, batch bounds, or CUDA graphs.
+_IGNORED_TOP_LEVEL_COMPILE_SECTIONS = frozenset(
+    {
+        "profiler",
+        "observability",
+        "structured_outputs",
+        "load",
+        "device",
+    }
+)
+_IGNORED_MODEL_COMPILE_FIELDS = frozenset(
+    {
+        "generation_config",
+        "override_generation_config",
+        "trust_remote_code",
+        "revision",
+        "code_revision",
+        "mm_hasher_algorithm",
+    }
+)
+_IGNORED_PARALLEL_COMPILE_FIELDS = frozenset(
+    {
+        "dp_sync_interval",
+        "dbo_decode_token_threshold",
+        "dbo_prefill_token_threshold",
+        "dbo_schedule",
+        "disable_nccl_for_dp_synchronization",
+    }
+)
+_IGNORED_EPLB_FIELDS = frozenset(
+    {
+        "window_size",
+        "initial_step_interval",
+        "log_balancedness",
+        "log_balancedness_interval",
+        "min_rearrange_gain",
+        "policy",
+    }
+)
+_IGNORED_COMPILATION_COMPILE_FIELDS = frozenset(
+    {
+        "cudagraph_num_of_warmups",
+        "fast_moe_cold_start",
+    }
+)
+_IGNORED_SPECULATIVE_COMPILE_FIELDS = frozenset(
+    {
+        "revision",
+        "code_revision",
+        "dynamic_spec_batch_thresholds",
+        "dynamic_spec_ema_alpha",
+        "dynamic_spec_cooldown_steps",
+        "dynamic_spec_hysteresis",
+        "draft_confidence_threshold",
+        "draft_temperature_scale",
+        "synthetic_acceptance_rates",
+        "synthetic_acceptance_length",
+        "fly_entropy_threshold",
+    }
+)
+_STATIC_EPLB_STEP_INTERVAL_THRESHOLD = 100_000
+
+
+def _sanitize_eplb_compile_factor(raw_eplb: object) -> object:
+    """Strip online EPLB cadence/logging knobs while preserving redundant-expert
+    sizing, migration buffer flags, and the static-CoW step_interval regime."""
+    if (
+        not isinstance(raw_eplb, (tuple, list))
+        or len(raw_eplb) != 2
+        or not isinstance(raw_eplb[0], str)
+        or not isinstance(raw_eplb[1], (tuple, list))
+    ):
+        return raw_eplb
+    kept: list[tuple[str, object]] = []
+    for entry in raw_eplb[1]:
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            kept.append(entry)  # type: ignore[arg-type]
+            continue
+        k, v = entry[0], entry[1]
+        if k in _IGNORED_EPLB_FIELDS:
+            continue
+        if k == "step_interval" and isinstance(v, int):
+            kept.append(
+                ("static_eplb_cow_skip", v >= _STATIC_EPLB_STEP_INTERVAL_THRESHOLD)
+            )
+            continue
+        kept.append((k, v))
+    return (raw_eplb[0], tuple(kept))
+
+
+def _plan_config_hash(vllm_config: VllmConfig) -> str:
+    """Hash `vllm_config.compile_factors()` after removing pure observability,
+    profiling, logging, and runtime heuristic cadence fields."""
+    factors = dict(vllm_config.compile_factors())
+    for section in _IGNORED_TOP_LEVEL_COMPILE_SECTIONS:
+        factors.pop(section, None)
+
+    model_factors = factors.get("model")
+    if isinstance(model_factors, dict):
+        factors["model"] = {
+            k: v
+            for k, v in model_factors.items()
+            if k not in _IGNORED_MODEL_COMPILE_FIELDS
+        }
+
+    parallel_factors = factors.get("parallel")
+    if isinstance(parallel_factors, dict):
+        cleaned_parallel = {
+            k: v
+            for k, v in parallel_factors.items()
+            if k not in _IGNORED_PARALLEL_COMPILE_FIELDS
+        }
+        if "eplb_config" in cleaned_parallel:
+            cleaned_parallel["eplb_config"] = _sanitize_eplb_compile_factor(
+                cleaned_parallel["eplb_config"]
+            )
+        factors["parallel"] = cleaned_parallel
+
+    compilation_factors = factors.get("compilation")
+    if isinstance(compilation_factors, dict):
+        factors["compilation"] = {
+            k: v
+            for k, v in compilation_factors.items()
+            if k not in _IGNORED_COMPILATION_COMPILE_FIELDS
+        }
+
+    speculative_factors = factors.get("speculative")
+    if isinstance(speculative_factors, dict):
+        factors["speculative"] = {
+            k: v
+            for k, v in speculative_factors.items()
+            if k not in _IGNORED_SPECULATIVE_COMPILE_FIELDS
+        }
+
+    return hash_factors(factors)
 
 
 def _pp_transport_in_use(worker: "Worker") -> str:
@@ -81,7 +218,7 @@ def compute_plan_fingerprint(
     factors = {
         "schema": PLAN_SCHEMA_VERSION,
         "vllm": vllm_version,
-        "vllm_config": hash_config(vllm_config),
+        "vllm_config": _plan_config_hash(vllm_config),
         "device_name": current_platform.get_device_name(),
         "device_total_memory": current_platform.get_device_total_memory(),
         "device_capability": str(capability) if capability else "",

@@ -405,10 +405,10 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
 @pytest.mark.parametrize(
     "extensible,cudagraphs,estimate_enabled,estimate,warns",
     [
-        # With the extensible cache: the estimate is 0 by design, and neither
-        # flag value warns about unaccounted graph memory.
-        (True, True, True, 0, False),
-        (True, True, False, 0, False),
+        # With the extensible cache: the throwaway estimate pass is skipped
+        # completely, and neither flag value warns about unaccounted graph memory.
+        (True, True, True, 3, False),
+        (True, True, False, 3, False),
         # Fallback (extensible cache off).
         (False, True, True, 3, False),
         (False, True, False, 3, True),
@@ -420,9 +420,9 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
     monkeypatch, extensible, cudagraphs, estimate_enabled, estimate, warns
 ):
     """The graph memory estimate is a throwaway capture pass; with the
-    estimate disabled it is neither run nor subtracted from the KV cache
-    budget, and the disabled-estimate warning only fires when graph memory
-    goes unaccounted for."""
+    estimate disabled or extensible KV cache enabled it is neither run nor
+    subtracted from the KV cache budget, and the disabled-estimate warning only
+    fires when graph memory goes unaccounted for."""
     from vllm.config import CUDAGraphMode
 
     estimate *= GiB_bytes
@@ -483,10 +483,12 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
     available = gpu_worker.Worker.determine_available_memory(worker)
 
     expected_calls = ["profile_run", "reserve_dbo_workspaces"]
-    if estimate_enabled:
+    if estimate_enabled and not extensible:
         expected_calls.append("profile_cudagraph_memory")
     assert calls == expected_calls
-    expected = 52 * GiB_bytes - (estimate if estimate_enabled else 0)
+    expected = 52 * GiB_bytes - (
+        estimate if (estimate_enabled and not extensible) else 0
+    )
     assert available == expected
     disabled_warnings = [
         msg for msg in warnings if "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0" in msg
@@ -1331,6 +1333,7 @@ def test_determine_available_memory_pinned_skips_profile_run(
         requested_memory=72 * GiB_bytes,
         _pp_transport=None,
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
+        _reserve_dbo_workspaces=lambda: None,
         model_runner=SimpleNamespace(
             model_memory_usage=0,
             prepare_for_pinned_kv_cache=lambda: events.append("prepare_pinned"),
