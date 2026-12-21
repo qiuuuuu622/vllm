@@ -784,6 +784,18 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_WARM_POOL_SOCKET": "Warm-pool control socket (unregistered).",
     # Locations and caching switches.
     "VLLM_WEIGHT_SNAPSHOT_DIR": "Where processed-weight snapshots live.",
+    "VLLM_WEIGHT_SNAPSHOT_VRAM_SOCKET": "Unix domain socket of the persistent "
+    "CUDA VMM VRAM weight holder; does not alter compiled graphs, kernels, or "
+    "processed weights.",
+    "VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB": "Physical VMM chunk size in MiB for "
+    "incremental VRAM weight snapshot population; does not alter compiled "
+    "graphs, kernels, or processed weights.",
+    "VLLM_WEIGHT_SNAPSHOT_VRAM_READONLY": "Whether mapped VRAM weight slabs "
+    "use PROT_READ access protection; does not alter compiled graphs, kernels, "
+    "or processed weights.",
+    "VLLM_WEIGHT_SNAPSHOT_VRAM_FALLBACK": "Whether to fall back to disk or "
+    "VLLM_WEIGHT_SNAPSHOT_DIR when the VRAM weight holder is unavailable; "
+    "does not alter compiled graphs, kernels, or processed weights.",
     "VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH": "Opt-in weight snapshot key "
     "relaxation skipping the source code walk while retaining checkpoint, "
     "config, platform, weight-shaping env vars, and layout digest checks; "

@@ -31,6 +31,8 @@ from .base import MxFp4LinearKernel, MxFp4LinearLayerConfig
 class HummingMxFp4LinearKernel(MxFp4LinearKernel):
     """Humming GEMM Kernel for MXFP4."""
 
+    supports_pre_processed_weights = True
+
     weight_quant_config = {
         "quant_method": "humming",
         "dtype": "float4e2m1",
@@ -98,6 +100,49 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
     @classmethod
     def supports_batch_invariance(cls) -> bool:
         return True
+
+    def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
+        from vllm.model_executor.layers.quantization.utils.humming.linear import (
+            retire_unused_humming_params,
+        )
+        from vllm.utils.humming import (
+            BaseWeightSchema,
+            check_and_fallback_input_schema,
+            prepare_layer_config,
+        )
+
+        act_key = self.config.activation_quant_key
+        weight_schema = BaseWeightSchema.from_config(
+            self.weight_quant_config
+        ).to_humming_schema(layer.params_dtype)
+        input_schema = check_and_fallback_input_schema(
+            weight_schema=weight_schema,
+            input_schema=quant_key_to_input_schema(act_key),
+            param_dtype=layer.params_dtype,
+            allow_fallback=self._allows_input_schema_fallback(act_key),
+        )
+        layer.weight_schema = weight_schema
+        in_features = (
+            layer.input_size_per_partition
+            if hasattr(layer, "input_size_per_partition")
+            else layer.input_size
+        )
+        self.layer_config = prepare_layer_config(
+            shape_n=sum(layer.output_partition_sizes),
+            shape_k=in_features,
+            weight_schema=weight_schema,
+            input_schema=input_schema,
+            pad_n_to_multiple=256,
+            pad_k_to_multiple=128,
+            has_bias=layer.has_bias,
+            torch_dtype=layer.params_dtype,
+            device=layer.weight.device,
+        )
+        retire_unused_humming_params(
+            layer, weight_schema, input_schema, layer_config=self.layer_config
+        )
+        self.compute_config = get_humming_linear_compute_config()
+        self.locks = create_humming_locks(layer.weight.device)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.weight_scale.data = layer.weight_scale.data.view(torch.float8_e8m0fnu)

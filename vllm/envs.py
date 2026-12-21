@@ -207,6 +207,10 @@ if TYPE_CHECKING:
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
     VLLM_WEIGHT_SNAPSHOT_DIR: str | None = None
+    VLLM_WEIGHT_SNAPSHOT_VRAM_SOCKET: str | None = None
+    VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB: int = 256
+    VLLM_WEIGHT_SNAPSHOT_VRAM_READONLY: bool = True
+    VLLM_WEIGHT_SNAPSHOT_VRAM_FALLBACK: bool = True
     VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH: bool = False
     VLLM_WEIGHT_SNAPSHOT_IGNORE_LIMITS: bool = False
     VLLM_WEIGHT_SNAPSHOT_READ_CHUNK_MB: int = 32
@@ -2215,6 +2219,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Configuration-specific rank manifests share identical payloads.
     # Record with a writable mount; reuse matching snapshots from a read-only mount.
     "VLLM_WEIGHT_SNAPSHOT_DIR": lambda: os.getenv("VLLM_WEIGHT_SNAPSHOT_DIR"),
+    # Opt-in Unix domain socket of a persistent CUDA VMM VRAM weight holder
+    # (`python3 -m vllm.model_executor.model_loader.vram_weight_holder`).
+    # When set, post-processed per-rank GPU weights stay resident in a single
+    # physical VMM copy across restarts and are zero-copy mapped via POSIX FDs
+    # without consuming host `/dev/shm` RAM.
+    "VLLM_WEIGHT_SNAPSHOT_VRAM_SOCKET": lambda: (
+        os.getenv("VLLM_WEIGHT_SNAPSHOT_VRAM_SOCKET", "").strip() or None
+    ),
+    # Physical VMM slab chunk size in MiB (clamped to 16..2048) used during
+    # incremental cold population to bound peak VRAM overhead well below 2x.
+    "VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB": lambda: int(
+        os.getenv("VLLM_WEIGHT_SNAPSHOT_VRAM_CHUNK_MB", "256")
+    ),
+    # Map committed VRAM weight slabs read-only (CU_MEM_ACCESS_FLAGS_PROT_READ)
+    # on warm hits and after cold population so accidental in-place writes fail
+    # fast instead of corrupting persistent weights.
+    "VLLM_WEIGHT_SNAPSHOT_VRAM_READONLY": lambda: (
+        os.getenv("VLLM_WEIGHT_SNAPSHOT_VRAM_READONLY", "1").strip().lower()
+        in ("1", "true")
+    ),
+    # Fall back to VLLM_WEIGHT_SNAPSHOT_DIR or normal disk loading if the VRAM
+    # weight holder socket is unavailable.
+    "VLLM_WEIGHT_SNAPSHOT_VRAM_FALLBACK": lambda: (
+        os.getenv("VLLM_WEIGHT_SNAPSHOT_VRAM_FALLBACK", "1").strip().lower()
+        in ("1", "true")
+    ),
     # Opt-in fast-restart switch: skip hashing vLLM Python/extension sources
     # when computing the weight snapshot identity. Checkpoint, config,
     # platform, weight-shaping env vars, layout digest, and exact tensor

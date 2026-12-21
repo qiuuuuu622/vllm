@@ -12,8 +12,9 @@ import typing
 
 
 def _should_defer_env_override() -> bool:
-    """Defer `vllm.env_override` on CLI warm-pool fast paths to avoid importing
-    `torch` before thin-client delegation or `deps-only` daemon startup."""
+    """Defer `vllm.env_override` on CLI warm-pool and VRAM weight holder fast
+    paths to avoid importing `torch` before thin-client delegation, `deps-only`
+    warm-pool startup, or standalone pure-ctypes VMM holder startup."""
     argv = sys.argv
     if not argv:
         return False
@@ -22,10 +23,15 @@ def _should_defer_env_override() -> bool:
         is_cli = False
         for i, arg in enumerate(orig[:-1]):
             if arg == "-m":
-                is_cli = orig[i + 1] == "vllm.entrypoints.cli.main"
+                mod = orig[i + 1]
+                if mod == "vllm.model_executor.model_loader.vram_weight_holder":
+                    return True
+                is_cli = mod == "vllm.entrypoints.cli.main"
                 break
     else:
         prog = os.path.basename(argv[0])
+        if prog == "vram_weight_holder.py":
+            return True
         is_cli = prog in ("vllm", "vllm.exe") or argv[0].endswith(
             os.path.join("vllm", "entrypoints", "cli", "main.py")
         )
