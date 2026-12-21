@@ -1073,7 +1073,15 @@ def warm_bf16_lm_head() -> int:
         )
         x_buf = torch.zeros((max_m, k), dtype=torch.bfloat16, device=device)
         out_buf = torch.empty((max_m, n), dtype=torch.bfloat16, device=device)
-        for rep_m, cfg in missing:
+        try:
+            from vllm.model_executor.warmup.scheduler import (
+                schedule_warmup_items_for_rank,
+            )
+
+            ordered_missing = schedule_warmup_items_for_rank(missing)
+        except Exception:
+            ordered_missing = missing
+        for rep_m, cfg in ordered_missing:
             if (n, k, cfg) in _cute_compiled_cache:
                 continue
             res = run_sm120_cute_bf16_lmhead(

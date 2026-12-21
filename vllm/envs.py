@@ -345,7 +345,9 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS: list[str] | None = None
     VLLM_CUTE_DSL_COMPILE_CACHE: bool = False
     VLLM_CUTE_DSL_AOT_CACHE: bool = False
+    VLLM_CUTE_DSL_AOT_CACHE_DIR: str = ""
     VLLM_CUTE_AOT_HASH_FULL_VLLM: bool = False
+    VLLM_AOT_COMPILE_WORKERS: int = 0
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
@@ -3136,10 +3138,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_CUTE_DSL_AOT_CACHE": lambda: bool(
         int(os.getenv("VLLM_CUTE_DSL_AOT_CACHE", "0"))
     ),
+    # Optional override directory for persisted CuTe DSL AOT `.cuteaot` entries
+    # (defaults to `<VLLM_CACHE_ROOT>/cute_dsl_aot` when empty).
+    "VLLM_CUTE_DSL_AOT_CACHE_DIR": lambda: os.getenv(
+        "VLLM_CUTE_DSL_AOT_CACHE_DIR", ""
+    ).strip(),
     # If set to 1, hash the entire installed `vllm` package into the CuTe DSL
     # AOT code identity instead of only CuTe-DSL-relevant subtrees.
     "VLLM_CUTE_AOT_HASH_FULL_VLLM": lambda: bool(
         int(os.getenv("VLLM_CUTE_AOT_HASH_FULL_VLLM", "0"))
+    ),
+    # Parallel worker budget for AOT CuTe-DSL precompilation (`0` = auto scale
+    # to `min(64, available_cpus // local_world_size)`).
+    "VLLM_AOT_COMPILE_WORKERS": lambda: int(
+        os.getenv("VLLM_AOT_COMPILE_WORKERS", "0")
     ),
     # Flashinfer fused allreduce backend.
     "VLLM_FLASHINFER_ALLREDUCE_BACKEND": env_with_choices(

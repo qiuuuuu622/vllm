@@ -465,7 +465,9 @@ def test_cache_settings_are_not_compile_factors(monkeypatch, tmp_path):
     [
         (None, None),
         ("", None),
-        ("KeepCUBIN", "the compile option KeepCUBIN"),
+        ("KeepCUBIN", None),
+        ("KeepPTX", "the compile option KeepPTX"),
+        ("DumpDir", "the compile option DumpDir"),
         (123, "options of type int"),
     ],
 )
@@ -475,9 +477,19 @@ def test_empty_options_are_cacheable_but_unsafe_options_still_fall_back(
     class KeepCUBIN:
         pass
 
+    class KeepPTX:
+        pass
+
+    class DumpDir:
+        pass
+
+    option_types = {"KeepCUBIN": KeepCUBIN, "KeepPTX": KeepPTX, "DumpDir": DumpDir}
+
     def parse(value):
-        assert value == "KeepCUBIN"
-        return SimpleNamespace(options={KeepCUBIN: SimpleNamespace(value=True)})
+        assert value in option_types
+        return SimpleNamespace(
+            options={option_types[value]: SimpleNamespace(value=True)}
+        )
 
     compiler = ModuleType("cutlass.base_dsl.compiler")
     monkeypatch.setattr(

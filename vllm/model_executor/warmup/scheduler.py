@@ -22,11 +22,35 @@ __all__ = [
     "get_local_rank_and_world_size",
     "lpt_partition_by_rank",
     "schedule_warmup_items_for_rank",
+    "split_two_pass_warmup_for_rank",
 ]
 
 _T = TypeVar("_T")
 _MIN_WEIGHT = 1e-6
 _MAX_WEIGHT_DEPTH = 4
+
+
+def _env_local_rank_and_world_size() -> tuple[int, int] | None:
+    lws_raw = os.environ.get("LOCAL_WORLD_SIZE", "").strip()
+    if lws_raw.isdigit() and (lws := int(lws_raw)) > 1:
+        lr_raw = os.environ.get("LOCAL_RANK", "0").strip()
+        lr = int(lr_raw) if lr_raw.lstrip("-").isdigit() else 0
+        return lr % lws, lws
+    return None
+
+
+def _apply_local_dp_multiplier(lr: int, lws: int) -> tuple[int, int]:
+    with suppress(Exception):
+        from vllm.config import get_current_vllm_config_or_none
+
+        cfg = get_current_vllm_config_or_none()
+        pc = getattr(cfg, "parallel_config", None) if cfg is not None else None
+        dp_local = int(getattr(pc, "data_parallel_size_local", 1) or 1)
+        if dp_local > 1:
+            dp_rank = int(getattr(pc, "data_parallel_rank_local", 0) or 0)
+            total = lws * dp_local
+            return (dp_rank * lws + lr) % total, total
+    return lr, lws
 
 
 def get_local_rank_and_world_size() -> tuple[int, int]:
@@ -42,16 +66,21 @@ def get_local_rank_and_world_size() -> tuple[int, int]:
         if world is None:
             import torch
 
-            if not torch.distributed.is_initialized():
-                return 0, 1
-            ws = torch.distributed.get_world_size()
-            return (torch.distributed.get_rank() % ws, ws) if ws > 1 else (0, 1)
+            if torch.distributed.is_initialized():
+                ws = torch.distributed.get_world_size()
+                if ws > 1:
+                    return _apply_local_dp_multiplier(
+                        torch.distributed.get_rank() % ws, ws
+                    )
+            if (env_pair := _env_local_rank_and_world_size()) is not None:
+                return env_pair
+            return _apply_local_dp_multiplier(0, 1)
 
         lws = getattr(world, "local_world_size", None)
         if lws is None:
             exact = parallel_state.get_local_node_rank_and_size(world)
             if exact is not None:
-                return exact
+                return _apply_local_dp_multiplier(*exact)
             ws = int(getattr(world, "world_size", 1))
             try:
                 nodes = max(int(parallel_state.get_node_count()), 1)
@@ -60,14 +89,18 @@ def get_local_rank_and_world_size() -> tuple[int, int]:
             lws = max(ws // nodes, 1)
         else:
             lws = int(lws)
-        if lws <= 1:
-            return 0, 1
         lr = getattr(world, "local_rank", None)
         if lr is None:
             lr = getattr(world, "rank_in_group", 0)
-        return (0 if lr is None else int(lr)) % lws, lws
+        base_lr = (0 if lr is None else int(lr)) % max(lws, 1)
+        merged_lr, merged_lws = _apply_local_dp_multiplier(base_lr, max(lws, 1))
+        if merged_lws <= 1:
+            if (env_pair := _env_local_rank_and_world_size()) is not None:
+                return env_pair
+            return 0, 1
+        return merged_lr % merged_lws, merged_lws
     except Exception:
-        return 0, 1
+        return _env_local_rank_and_world_size() or (0, 1)
 
 
 def _accumulate_numeric_weight(value: Any, depth: int) -> float:
@@ -133,6 +166,42 @@ def lpt_partition_by_rank(
     return bins
 
 
+def split_two_pass_warmup_for_rank(
+    items: Sequence[_T],
+    *,
+    weight_fn: Callable[[_T], float] | None = None,
+    local_rank: int | None = None,
+    local_world_size: int | None = None,
+) -> tuple[list[_T], list[_T]]:
+    """Split `items` into `(pass1_my_shard, pass2_rotated_peer_shards)`.
+
+    - Pass 1 (`my_shard`): 100% disjoint across local ranks (`idx % world == rank`
+      when unweighted, or Graham LPT bin `rank` when `weight_fn` is given) so all
+      local ranks compile distinct kernels in parallel with zero lock collisions.
+    - Pass 2 (`peer_shards`): remaining bins rotated starting at `(rank + 1) % bins`
+      so each rank loads peers' already-exported disk artifacts into memory.
+    """
+    item_list = list(items)
+    if len(item_list) <= 1:
+        return item_list, []
+    if local_rank is None or local_world_size is None:
+        det_rank, det_world = get_local_rank_and_world_size()
+        local_rank = det_rank if local_rank is None else local_rank
+        local_world_size = det_world if local_world_size is None else local_world_size
+    rank, world = int(local_rank), int(local_world_size)
+    if world <= 1:
+        return item_list, []
+
+    num_bins = min(world, len(item_list))
+    bins = lpt_partition_by_rank(item_list, num_bins, weight_fn=weight_fn)
+    start = rank % num_bins
+    my_shard = list(bins[start])
+    peer_shards = [
+        x for off in range(1, num_bins) for x in bins[(start + off) % num_bins]
+    ]
+    return my_shard, peer_shards
+
+
 def schedule_warmup_items_for_rank(
     items: Sequence[_T],
     *,
@@ -140,22 +209,14 @@ def schedule_warmup_items_for_rank(
     local_rank: int | None = None,
     local_world_size: int | None = None,
 ) -> list[_T]:
-    """Emit this rank's LPT bin first, then rotated peer bins for cache-hit loads."""
-    item_list = list(items)
-    if len(item_list) <= 1:
-        return item_list
-    if local_rank is None or local_world_size is None:
-        det_rank, det_world = get_local_rank_and_world_size()
-        local_rank = det_rank if local_rank is None else local_rank
-        local_world_size = det_world if local_world_size is None else local_world_size
-    rank, world = int(local_rank), int(local_world_size)
-    if world <= 1:
-        return item_list
-
-    num_bins = min(world, len(item_list))
-    bins = lpt_partition_by_rank(item_list, num_bins, weight_fn=weight_fn)
-    start = rank % num_bins
-    return [x for off in range(num_bins) for x in bins[(start + off) % num_bins]]
+    """Emit this rank's disjoint Pass-1 bin first, then rotated Pass-2 peer bins."""
+    my_shard, peer_shards = split_two_pass_warmup_for_rank(
+        items,
+        weight_fn=weight_fn,
+        local_rank=local_rank,
+        local_world_size=local_world_size,
+    )
+    return my_shard + peer_shards
 
 
 def _is_valid_cost(value: Any) -> bool:

@@ -501,6 +501,9 @@ class Worker(WorkerBase):
 
     @instrument(span_name="Init device")
     def init_device(self):
+        from vllm.utils.aot_cache_bundle import ensure_default_compile_cache_dirs
+
+        ensure_default_compile_cache_dirs()
         if self.device_config.device_type == "cuda":
             # Before this worker's first cute.compile (model load, profile run,
             # warmups).
