@@ -750,12 +750,8 @@ def warmup_kernels(
     decode_gemv = sys.modules.get("vllm.model_executor.kernels.linear.decode_gemv")
     if jit_warmup and not fast_tune_warmup and decode_gemv is not None:
         num_gemv = decode_gemv.warm_decode_gemv_rows()
-    num_lmhead = 0 if fast_tune_warmup else _warmup_bf16_lm_head_kernels()
-    num_gate = (
-        _warmup_sm120_gate_kernels(model_runner)
-        if jit_warmup and not fast_tune_warmup
-        else 0
-    )
+    num_lmhead = _warmup_bf16_lm_head_kernels() if jit_warmup else 0
+    num_gate = _warmup_sm120_gate_kernels(model_runner) if jit_warmup else 0
     logger.info(
         "Scheduled warmup: sampling %.2f s, greedy %.2f s, serving %.2f s, "
         "specializations %.2f s (%d Triton, %d GEMV, %d SM120-LMHead, "

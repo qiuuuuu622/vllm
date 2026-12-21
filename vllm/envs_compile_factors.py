@@ -842,12 +842,21 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "cached; the kernels are the same.",
     "VLLM_CUTE_DSL_AOT_CACHE": "Whether CuTe DSL AOT results are cached; the "
     "kernels are the same.",
+    "VLLM_CUTE_DSL_AOT_CACHE_DIR": "Directory override for persisted CuTe DSL "
+    "AOT entries; does not alter compiled graphs, kernels, or weights.",
     "VLLM_CUTE_AOT_HASH_FULL_VLLM": "Escape hatch to hash the full vllm "
     "package instead of CuTe-DSL-relevant subtrees in CuTe DSL AOT cache "
     "code identity; does not alter compiled graphs, kernels, or weights.",
+    "VLLM_AOT_COMPILE_WORKERS": "Parallel worker count for AOT CuTe-DSL "
+    "compilation; does not alter compiled graphs, kernels, or weights.",
+    "CMAKE_BUILD_PARALLEL_LEVEL": "Host CMake/Ninja build parallelism budget "
+    "(unregistered).",
     "VLLM_KIMI_AKR_WARM_WORKERS": "Number of AKR warm-up compile workers; the "
     "kernels are the same.",
     "CUTE_DSL_CACHE_DIR": "Cache directory location (unregistered).",
+    "CUTE_DSL_ARCH": "Target GPU architecture used by standalone CuTe-DSL AOT "
+    "precompilation; CuTe AOT keys already hash CUTE_* env vars separately "
+    "(unregistered).",
     "TILELANG_CACHE_DIR": "Cache directory location (unregistered).",
     "DG_JIT_CACHE_DIR": "Cache directory location (unregistered).",
     # Host-side DP sync, Engram RDMA transport and startup warm-up.

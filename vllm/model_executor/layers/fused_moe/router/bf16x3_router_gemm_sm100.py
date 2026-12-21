@@ -582,10 +582,14 @@ def warmup_bf16x3_router_gemm(
             )
         )
 
+    from vllm.model_executor.warmup.scheduler import schedule_warmup_items_for_rank
+
     configs = tuple(sorted(gemm_configs))
-    for BN in configs:
+    for BN in schedule_warmup_items_for_rank(configs):
         Sm100BF16x3RouterGemm.compile(K, BN)
-    for N, split_stride, split_k, BN, BM, block_s in sorted(reduce_configs):
+    for N, split_stride, split_k, BN, BM, block_s in schedule_warmup_items_for_rank(
+        sorted(reduce_configs)
+    ):
         partials = TritonWarmupTensor(torch.float32)
         out = TritonWarmupTensor(torch.float32)
         _splitk_reduce_kernel.warmup(

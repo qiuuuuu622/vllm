@@ -17,9 +17,14 @@ from vllm.compilation.counter import compilation_counter
 from vllm.config import VllmConfig
 from vllm.config.utils import CompileFactors, Range, normalize_value
 from vllm.logger import init_logger
+from vllm.utils.aot_cache_bundle import (
+    _AUTO_COMPILE_ENV,
+    ensure_default_compile_cache_dirs,
+)
 from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
+ensure_default_compile_cache_dirs()
 
 _last_inductor_triton_cache_dir: str | None = None
 
@@ -31,9 +36,12 @@ def initialize_inductor_cache(base_cache_dir: str) -> None:
     os.makedirs(inductor_cache, exist_ok=True)
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
     triton_cache = os.environ.get("TRITON_CACHE_DIR")
-    # A directory assigned by an earlier adaptor is still a model-local
-    # default, rather than a caller override for subsequent models.
-    if triton_cache is None or triton_cache == _last_inductor_triton_cache_dir:
+    # A directory assigned by an earlier adaptor or vLLM fallback default is
+    # still a model-local default, rather than a caller override.
+    if triton_cache is None or triton_cache in (
+        _last_inductor_triton_cache_dir,
+        _AUTO_COMPILE_ENV.get("TRITON_CACHE_DIR"),
+    ):
         triton_cache = os.path.join(base_cache_dir, "triton_cache")
         _last_inductor_triton_cache_dir = triton_cache
     os.makedirs(triton_cache, exist_ok=True)
@@ -243,10 +251,13 @@ class InductorStandaloneAdaptor(CompilerInterface):
         self, cache_dir: str, disable_cache: bool = False, prefix: str = ""
     ) -> None:
         self.cache_dir = cache_dir
-        if not self.use_aot_compile and not disable_cache:
-            initialize_inductor_cache(
-                cache_dir[: -len(prefix)] if prefix else cache_dir
-            )
+        if not disable_cache:
+            if self.use_aot_compile:
+                ensure_default_compile_cache_dirs()
+            else:
+                initialize_inductor_cache(
+                    cache_dir[: -len(prefix)] if prefix else cache_dir
+                )
 
     def compile(
         self,

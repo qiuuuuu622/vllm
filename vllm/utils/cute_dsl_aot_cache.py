@@ -122,54 +122,113 @@ _POINTER_TYPES = {"flashinfer.cute_dsl.utils._Pointer"}
 # vLLM and FlashInfer extensions are not traced.
 _SOURCE_PACKAGES = ("vllm", "flashinfer", "quack")
 _BINARY_PACKAGES = ("cutlass", "tvm_ffi")
-# Narrow `vllm` source-identity hashing to CuTe-DSL-relevant subtrees and files
-# so editing unrelated host/scheduler/entrypoint/loader code does not bust all
-# persisted `.cuteaot` binaries. Any `vllm.*` module outside this set that is
-# compiled directly still falls back to per-file hashing in `_module_identity`.
+# Narrow `vllm` source-identity hashing strictly to CuTe-DSL kernel files and
+# their CuTe-DSL helper layouts/primitives so editing unrelated host, scheduler,
+# compilation, weight-snapshot, or model runtime/CUDA-graph files never busts
+# persisted `.cuteaot` binaries. Any unlisted `vllm.*` module compiled directly
+# still falls back automatically to per-file hashing in `_module_identity`.
 _VLLM_CUTE_SUBTREE_PREFIXES = (
     "cute_utils/",
     "third_party/tml_fa4/",
     "vllm_flash_attn/cute/",
-    "model_executor/kernels/attention/dsa/",
     "model_executor/kernels/linear/cute_dsl/",
-    "model_executor/layers/fused_moe/router/",
     "model_executor/layers/mamba/ops/gdn_chunk_cutedsl/",
-    "models/common/ops/",
-    "models/deepseek_v41/nvidia/ops/",
-    "models/deepseek_v41/nvidia/specialized_decode/",
-    "models/ergo/nvidia/specialized_decode/",
-    "models/flint/ops/",
-    "models/glm5next/nvidia/specialized_decode/",
-    "models/inkling/nvidia/ops/",
-    "models/kimi_k3/nvidia/kv_balanced_mla/",
-    "models/kimi_k3/nvidia/ops/",
-    "models/kimi_k3/nvidia/recoverssm/",
-    "models/kimi_k3/nvidia/specialized_decode/",
-    "models/minimax_m3/nvidia/ops/",
-    "models/minimax_m3/nvidia/specialized_decode/",
-    "models/muse_spark/nvidia/ops/",
-    "models/muse_spark/nvidia/specialized_decode/",
-    "models/nemotron_shortcut/nvidia/sdsa/",
-    "models/step5/nvidia/ops/",
-    "v1/attention/ops/dcp_shardq/",
+    "models/common/ops/moe_tail_fusion/",
+    "models/deepseek_v41/nvidia/ops/cute_dsl/",
+    "models/deepseek_v41/nvidia/specialized_decode/ampere/",
+    "models/glm5next/nvidia/specialized_decode/cutedsl/",
+    "models/kimi_k3/nvidia/ops/cute_dsl/",
+    "models/kimi_k3/nvidia/recoverssm/cutedsl/",
+    "models/kimi_k3/nvidia/specialized_decode/cutedsl/",
+    "models/minimax_m3/nvidia/specialized_decode/kernels/",
+    "models/muse_spark/nvidia/ops/cute_dsl/",
+    "models/muse_spark/nvidia/specialized_decode/cutedsl/",
+    "models/qwen4_exp/nvidia/ops/cute_dsl/",
 )
 _VLLM_CUTE_EXACT_FILES = frozenset(
     {
         "distributed/device_communicators/pcie_ipc_vocab_all_to_all.py",
+        "model_executor/kernels/attention/dsa/indexer_layout.py",
         "model_executor/layers/attention/sparse_mla_mask.py",
+        "model_executor/layers/fused_moe/router/bf16x3_router_gemm_sm90.py",
+        "model_executor/layers/fused_moe/router/bf16x3_router_gemm_sm100.py",
+        "models/common/ops/gemm_rs_ar.py",
+        "models/deepseek_v41/nvidia/ops/candidate_indexer.py",
+        "models/deepseek_v41/nvidia/ops/candidate_paged_logits.py",
+        "models/deepseek_v41/nvidia/ops/fast_routing.py",
+        "models/deepseek_v41/nvidia/ops/fused_wo_a.py",
+        "models/deepseek_v41/nvidia/ops/mhc_boundary.py",
+        "models/deepseek_v41/nvidia/ops/swapab_decode_attn.py",
+        "models/deepseek_v41/nvidia/ops/topk_align.py",
+        "models/deepseek_v41/nvidia/specialized_decode/attention/mxfp8.py",
+        "models/deepseek_v41/nvidia/specialized_decode/boundary/publishing_gemm.py",
+        "models/deepseek_v41/nvidia/specialized_decode/embedding/replicated.py",
+        "models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm.py",
+        "models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov.py",
+        "models/ergo/nvidia/specialized_decode/boundary.py",
+        "models/ergo/nvidia/specialized_decode/drafter/comm.py",
+        "models/ergo/nvidia/specialized_decode/qkv_front.py",
+        "models/ergo/nvidia/specialized_decode/routing.py",
+        "models/flint/ops/decode_attention.py",
+        "models/flint/ops/moe_gemv.py",
+        "models/flint/ops/nvfp4_gemv.py",
+        "models/flint/ops/qkv_fused.py",
+        "models/glm5next/nvidia/specialized_decode/all_reduce_mhc.py",
+        "models/glm5next/nvidia/specialized_decode/all_reduce_norm.py",
+        "models/glm5next/nvidia/specialized_decode/dense_mlp.py",
+        "models/glm5next/nvidia/specialized_decode/dsa_attention.py",
+        "models/glm5next/nvidia/specialized_decode/grouped_moe.py",
+        "models/glm5next/nvidia/specialized_decode/indexer.py",
+        "models/glm5next/nvidia/specialized_decode/indexer_query.py",
+        "models/glm5next/nvidia/specialized_decode/kda.py",
+        "models/glm5next/nvidia/specialized_decode/kda_split.py",
+        "models/glm5next/nvidia/specialized_decode/kpool.py",
+        "models/glm5next/nvidia/specialized_decode/logits_gather.py",
+        "models/glm5next/nvidia/specialized_decode/mega_moe.py",
+        "models/glm5next/nvidia/specialized_decode/shared_expert.py",
+        "models/inkling/nvidia/ops/fa4_rel_attention.py",
+        "models/kimi_k3/nvidia/kv_balanced_mla/core.py",
+        "models/kimi_k3/nvidia/kv_balanced_mla/helpers.py",
+        "models/kimi_k3/nvidia/kv_balanced_mla/kernel.py",
+        "models/kimi_k3/nvidia/ops/dcp_topk_merge/kernels.py",
+        "models/kimi_k3/nvidia/recoverssm/kernels.py",
+        "models/kimi_k3/nvidia/specialized_decode/drafter/attention.py",
+        "models/kimi_k3/nvidia/specialized_decode/drafter/comm.py",
+        "models/minimax_m3/nvidia/ops/dense_gemm1_mxfp8.py",
+        "models/minimax_m3/nvidia/ops/finalize_allreduce_norm.py",
+        "models/minimax_m3/nvidia/ops/index_decode_score.py",
+        "models/minimax_m3/nvidia/ops/qkv_index_fused_epilogue.py",
+        "models/muse_spark/nvidia/ops/all_reduce_dual_norm.py",
+        "models/nemotron_shortcut/nvidia/sdsa/mask.py",
+        "models/step5/nvidia/ops/rms_norm.py",
         "v1/attention/backends/flash_attn.py",
+        "v1/attention/ops/dcp_shardq/gather.py",
+    }
+)
+_VLLM_CUTE_EXCLUDED_FILES = frozenset(
+    {
+        "model_executor/layers/fused_moe/experts/flashinfer_cutedsl_batched_moe.py",
+        "model_executor/layers/fused_moe/experts/flashinfer_cutedsl_moe.py",
+        "model_executor/layers/fused_moe/experts/flashinfer_cutedsl_sm90_moe.py",
+        "model_executor/layers/fused_moe/experts/flashinfer_cutedsl_sm12x_moe.py",
+        "model_executor/warmup/cutedsl_warmup.py",
+        "models/muse_spark/nvidia/specialized_decode/runtime/cute_ops.py",
+        "utils/jit_monitor.py",
     }
 )
 
 
 def _is_vllm_cute_relpath(rel_path: str) -> bool:
-    """Whether a `vllm`-relative POSIX path is CuTe-DSL-relevant."""
+    """Whether a `vllm`-relative POSIX path defines CuTe-DSL kernels/helpers."""
     normalized = rel_path.replace(os.sep, "/")
+    if normalized in _VLLM_CUTE_EXCLUDED_FILES:
+        return False
     if normalized in _VLLM_CUTE_EXACT_FILES or normalized.startswith(
         _VLLM_CUTE_SUBTREE_PREFIXES
     ):
         return True
-    return "cute" in normalized.lower()
+    lower = normalized.lower()
+    return "cute" in lower or "quack" in lower
 # Identified by their distribution version rather than their content.
 _VERSIONED_MODULES = frozenset({"torch"})
 _KEY_DISTRIBUTIONS = (
@@ -214,11 +273,12 @@ _NO_CACHE_ENVS = (
     "CUTE_DSL_PRINT_IR",
 )
 # Compile options whose effects (dumped files, device functions, linked
-# libraries read from disk) a cache hit would not reproduce.
+# libraries read from disk) a cache hit would not reproduce. `KeepCUBIN` (without
+# `DumpDir`) is supported by persisting the compiled CUBIN bytes inside the AOT
+# entry metadata and reattaching `__cubin__` / `artifacts.CUBIN` on load.
 _NO_CACHE_OPTIONS = frozenset(
     {
         "KeepPTX",
-        "KeepCUBIN",
         "KeepSASS",
         "DumpDir",
         "DeviceTarget",
@@ -332,8 +392,15 @@ def _hashed_roots(package: str) -> list[str]:
     return sorted(spec.submodule_search_locations or ()) if spec else []
 
 
+def _resolve_aot_cache_dir() -> str:
+    override = envs.VLLM_CUTE_DSL_AOT_CACHE_DIR
+    if override:
+        return override
+    return os.path.join(envs.VLLM_CACHE_ROOT, "cute_dsl_aot")
+
+
 def _code_identity_manifest_path() -> str:
-    cache_dir = _cache_dir or os.path.join(envs.VLLM_CACHE_ROOT, "cute_dsl_aot")
+    cache_dir = _cache_dir or _resolve_aot_cache_dir()
     return os.path.join(cache_dir, _CODE_IDENTITY_MANIFEST)
 
 
@@ -765,6 +832,17 @@ def _owner(func: Any) -> Any:
     return func
 
 
+def _resolve_param_annotation(ann: Any, ns: Mapping[str, Any]) -> Any:
+    if not isinstance(ann, str) or "[" in ann:
+        return ann
+    cur: Any = ns
+    for part in ann.strip().split("."):
+        cur = cur.get(part) if isinstance(cur, Mapping) else getattr(cur, part, None)
+        if cur is None:
+            return ann
+    return cur
+
+
 def _compute_dynamic_numeric_params(
     target: Any,
     numeric_type: type,
@@ -775,6 +853,13 @@ def _compute_dynamic_numeric_params(
         params = list(inspect.signature(unwrapped).parameters.values())
     except (TypeError, ValueError):
         return {}, {}
+    ns: dict[str, Any] = dict(getattr(unwrapped, "__globals__", None) or {})
+    code = getattr(unwrapped, "__code__", None)
+    closure = getattr(unwrapped, "__closure__", None)
+    if code is not None and closure is not None:
+        for name, cell in zip(code.co_freevars, closure):
+            with contextlib.suppress(ValueError):
+                ns[name] = cell.cell_contents
     positional_kinds = (
         inspect.Parameter.POSITIONAL_ONLY,
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
@@ -782,7 +867,7 @@ def _compute_dynamic_numeric_params(
     pos_dynamic: dict[int, type] = {}
     kw_dynamic: dict[str, type] = {}
     for i, param in enumerate(params):
-        ann = param.annotation
+        ann = _resolve_param_annotation(param.annotation, ns)
         if (
             isinstance(ann, type)
             and issubclass(ann, numeric_type)
@@ -832,7 +917,8 @@ def _normalize_args(
     if pos_dynamic:
         out_args = [
             _DynamicScalar(pos_dynamic[i], value)
-            if i in pos_dynamic and type(value) in (bool, int, float)
+            if i in pos_dynamic
+            and (type(value) in (bool, int, float) or isinstance(value, Numeric))
             else value
             for i, value in enumerate(args, start=offset)
         ]
@@ -843,7 +929,8 @@ def _normalize_args(
         out_kwargs = {
             k: (
                 _DynamicScalar(kw_dynamic[k], v)
-                if k in kw_dynamic and type(v) in (bool, int, float)
+                if k in kw_dynamic
+                and (type(v) in (bool, int, float) or isinstance(v, Numeric))
                 else v
             )
             for k, v in kwargs.items()
@@ -858,7 +945,7 @@ def _parse_options_cached(parser: Callable[[str], Any], options: str) -> Any:
     return parser(options)
 
 
-def _check_options(compile_options: Any, options: Any) -> None:
+def _iter_parsed_options(compile_options: Any, options: Any) -> list[Any]:
     from cutlass.base_dsl.compiler import _parse_compile_options_from_str
 
     if isinstance(options, str) and len(options) == 0:
@@ -874,10 +961,26 @@ def _check_options(compile_options: Any, options: Any) -> None:
             parsed.append(_parse_compile_options_from_str(options))
     elif options is not None:
         raise _Uncacheable(f"options of type {type(options).__name__}")
-    for opts in parsed:
+    return parsed
+
+
+def _check_options(compile_options: Any, options: Any) -> None:
+    for opts in _iter_parsed_options(compile_options, options):
         for cls, option in getattr(opts, "options", {}).items():
             if cls.__name__ in _NO_CACHE_OPTIONS and option.value:
                 raise _Uncacheable(f"the compile option {cls.__name__}")
+
+
+def _has_keep_cubin(compile_options: Any, options: Any) -> bool:
+    try:
+        parsed = _iter_parsed_options(compile_options, options)
+    except Exception:
+        return False
+    for opts in parsed:
+        for cls, option in getattr(opts, "options", {}).items():
+            if cls.__name__ == "KeepCUBIN" and getattr(option, "value", False):
+                return True
+    return False
 
 
 def _cache_key(compile_callable: Any, func: Any, args: tuple, kwargs: dict) -> str:
@@ -1054,12 +1157,30 @@ def _snapshot_owner(owner: Any) -> dict[str, tuple[Any, bytes | None]]:
     return before
 
 
+def _extract_cubin_bytes(compiled: Any) -> bytes | None:
+    artifacts = getattr(compiled, "artifacts", None)
+    raw = getattr(artifacts, "CUBIN", None) if artifacts is not None else None
+    if raw is None:
+        raw = getattr(compiled, "__cubin__", None)
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw)
+    if isinstance(raw, str) and os.path.isfile(raw):
+        try:
+            with open(raw, "rb") as fh:
+                return fh.read()
+        except OSError:
+            return None
+    return None
+
+
 def _export(
     compiled: Any,
     key: str,
     owner: Any,
     before: dict,
     replace: tuple[bytes, bytes] | None,
+    *,
+    require_cubin: bool = False,
 ) -> bool:
     """Write the compiled function as an entry, replacing `replace` (an
     entry that failed to load); False if it cannot be written."""
@@ -1108,17 +1229,30 @@ def _export(
     else:
         return False
 
+    cubin = _extract_cubin_bytes(compiled)
+    if require_cubin and not cubin:
+        return False
+    kernel_info = getattr(compiled, "kernel_info", None)
+    if kernel_info is not None:
+        try:
+            pickle.dumps(kernel_info)
+        except Exception:
+            kernel_info = None
+
     prefix = f"vllm_aot_{key[:24]}"
-    metadata = pickle.dumps(
-        {
-            "prefix": prefix,
-            "tvm_ffi": tvm_ffi,
-            "kwargs_spec": kwargs_spec,
-            "restore": restore,
-            "trace_only": trace_only,
-            "deleted": sorted(before.keys() - state.keys()),
-        }
-    )
+    meta_dict: dict[str, Any] = {
+        "prefix": prefix,
+        "tvm_ffi": tvm_ffi,
+        "kwargs_spec": kwargs_spec,
+        "restore": restore,
+        "trace_only": trace_only,
+        "deleted": sorted(before.keys() - state.keys()),
+    }
+    if cubin is not None:
+        meta_dict["cubin"] = cubin
+    if kernel_info is not None:
+        meta_dict["kernel_info"] = kernel_info
+    metadata = pickle.dumps(meta_dict)
     if tvm_ffi:
         with tempfile.TemporaryDirectory(prefix="vllm-cute-aot-") as tmp:
             path = os.path.join(tmp, "kernel.o")
@@ -1139,6 +1273,7 @@ def _export(
 # use: callers set driver attributes (such as the shared-memory carveout) on the
 # kernel they get from `library`.
 _LOADED_ATTRIBUTES = frozenset({"to", "library"})
+_dsl_compile_lock = threading.RLock()
 
 
 class _LoadedKernel:
@@ -1154,10 +1289,27 @@ class _LoadedKernel:
     through `cute.compile`, so it is reported to the JIT monitor itself.
     """
 
-    __slots__ = ("_name", "_fn", "_module", "_compile_fn", "_compiled", "_lock")
+    __slots__ = (
+        "_name",
+        "_fn",
+        "_module",
+        "_compile_fn",
+        "_compiled",
+        "_lock",
+        "_cubin",
+        "_artifacts",
+        "_kernel_info",
+    )
 
     def __init__(
-        self, name: str, fn: Callable, module: Any, compile_fn: Callable
+        self,
+        name: str,
+        fn: Callable,
+        module: Any,
+        compile_fn: Callable,
+        *,
+        cubin: bytes | None = None,
+        kernel_info: Any = None,
     ) -> None:
         self._name = name
         self._fn = fn
@@ -1166,10 +1318,21 @@ class _LoadedKernel:
         self._compile_fn = compile_fn
         self._compiled: Any = None
         self._lock = threading.Lock()
+        self._cubin = cubin
+        self._artifacts = (
+            types.SimpleNamespace(CUBIN=cubin) if cubin is not None else None
+        )
+        self._kernel_info = kernel_info
 
     def __call__(self, *args, **kwargs):
         compiled = self._compiled
         return (self._fn if compiled is None else compiled)(*args, **kwargs)
+
+    @property
+    def __cubin__(self) -> Any:
+        if self._compiled is None and self._cubin is not None:
+            return self._cubin
+        return self._compile().__cubin__
 
     def _compile(self) -> Any:
         from vllm.utils import jit_monitor
@@ -1187,12 +1350,13 @@ class _LoadedKernel:
             name.startswith("__") and name.endswith("__")
         ):
             raise AttributeError(name)
-        if (
-            self._compiled is None
-            and name in _LOADED_ATTRIBUTES
-            and hasattr(type(self._fn), name)
-        ):
-            return getattr(self._fn, name)
+        if self._compiled is None:
+            if name == "artifacts" and self._artifacts is not None:
+                return self._artifacts
+            if name == "kernel_info" and self._kernel_info is not None:
+                return self._kernel_info
+            if name in _LOADED_ATTRIBUTES and hasattr(type(self._fn), name):
+                return getattr(self._fn, name)
         return getattr(self._compile(), name)
 
 
@@ -1219,7 +1383,14 @@ def _load(
     for attr in meta.get("deleted", ()):
         with contextlib.suppress(AttributeError):
             delattr(owner, attr)
-    return _LoadedKernel(name, fn, module, compile_fn)
+    return _LoadedKernel(
+        name,
+        fn,
+        module,
+        compile_fn,
+        cubin=meta.get("cubin"),
+        kernel_info=meta.get("kernel_info"),
+    )
 
 
 def _name(func: Any) -> str:
@@ -1266,7 +1437,7 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
         )
         return False
 
-    cache_dir = os.path.join(envs.VLLM_CACHE_ROOT, "cute_dsl_aot")
+    cache_dir = _resolve_aot_cache_dir()
     writable = _prepare_cache_dir(cache_dir)
     if writable is None:
         return False
@@ -1285,8 +1456,12 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
     @functools.wraps(compile_)
     def _compile(self, func, *args, **kwargs):
         def compile_now():
-            return compile_(self, func, *args, **kwargs)
+            with _dsl_compile_lock:
+                return compile_(self, func, *args, **kwargs)
 
+        require_cubin = _has_keep_cubin(
+            getattr(self, "_compile_options", None), kwargs.get("options")
+        )
         start = time.perf_counter()
         try:
             # Both KDA compilers check the concrete TVM-FFI type on return.
@@ -1350,7 +1525,14 @@ def maybe_enable_cute_dsl_aot_cache() -> bool:
                 try:
                     if not _timed(
                         "export_s",
-                        lambda: _export(compiled, key, owner, before, failed),
+                        lambda: _export(
+                            compiled,
+                            key,
+                            owner,
+                            before,
+                            failed,
+                            require_cubin=require_cubin,
+                        ),
                     ):
                         logger.debug("cute.compile of %s cannot be persisted.", name)
                         _record("export_unsupported")

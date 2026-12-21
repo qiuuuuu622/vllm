@@ -61,8 +61,13 @@ def standby_worker_main(
         if key not in STRIPPED_CLIENT_ENV_VARS:
             os.environ[str(key)] = str(val)
     if "vllm.env_override" in sys.modules:
+        from vllm.utils.aot_cache_bundle import compute_per_process_compile_jobs
+
+        _jobs = str(compute_per_process_compile_jobs())
         os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = "1"
-        os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
+        os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", _jobs)
+        os.environ.setdefault("MAX_JOBS", _jobs)
+        os.environ.setdefault("CMAKE_BUILD_PARALLEL_LEVEL", _jobs)
         os.environ.setdefault("TRITON_CACHE_AUTOTUNING", "1")
         os.environ.setdefault("TILELANG_CLEANUP_TEMP_FILES", "1")
     sys.argv = [str(arg) for arg in req.get("argv", sys.argv)]

@@ -168,9 +168,12 @@ from vllm.utils.torch_version import is_torch_equal_or_newer
 # it avoids unintentional cuda initialization from torch.cuda.is_available()
 os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = "1"
 
-# see https://github.com/vllm-project/vllm/issues/10480 and
-# https://github.com/vllm-project/vllm/issues/10619.
-os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
+# Persist TORCHINDUCTOR_CACHE_DIR & TRITON_CACHE_DIR under VLLM_CACHE_ROOT
+# before torch._inductor imports, and scale host compilation threads to
+# available CPU affinity / LOCAL_WORLD_SIZE when unset.
+from vllm.utils.aot_cache_bundle import ensure_default_compile_cache_dirs
+
+ensure_default_compile_cache_dirs()
 
 # Enable Triton autotuning result caching to disk by default.
 # Without this, Triton re-runs autotuning on every process restart,

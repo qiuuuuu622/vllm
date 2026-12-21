@@ -138,7 +138,7 @@ def _compile(cl: int, hq: int, pre: bool, minb: int, pdl: bool, cap: int = 0):
                 key[4],
                 stream,
                 key[5],
-                options=f"--keep-cubin --dump-dir={_dump_dir()}",
+                options="--keep-cubin",
             )
     return fn
 

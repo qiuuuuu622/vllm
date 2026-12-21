@@ -285,12 +285,15 @@ class SpecializedDecode:
 
             self.hybrid = HybridStep(self, rounded)
             return
+        from vllm.model_executor.warmup.scheduler import schedule_warmup_items_for_rank
+
         self.build_providers()
         self.embedding = PreparedEmbedding(backbone.embed_tokens, self.tp, self.rank)
-        self.before = {
+        before_map = {
             d.layer_idx: PreparedAttnRes.for_target(d, has_delta=d is not layers[0])
-            for d in layers
+            for d in schedule_warmup_items_for_rank(layers)
         }
+        self.before = {d.layer_idx: before_map[d.layer_idx] for d in layers}
         # The final AttnRes also applies the backbone's final norm.
         self.final = PreparedAttnRes.for_target(backbone, final=True)
         # The next (or final) AttnRes consumes each MoE output from its MoE tail output
@@ -663,7 +666,9 @@ class SpecializedDecode:
         self.kv_prepared = False
         if self.cache_config.num_gpu_blocks is None:  # the profiling cache
             return
-        for layer in self.layers:
+        from vllm.model_executor.warmup.scheduler import schedule_warmup_items_for_rank
+
+        for layer in schedule_warmup_items_for_rank(self.layers):
             attention = self.attention.get(layer.layer_idx)
             if attention is not None:  # DEP: the specialized kinds only
                 attention.prepare_layout(caches_of(layer.self_attn))
