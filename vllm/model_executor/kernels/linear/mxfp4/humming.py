@@ -7,11 +7,9 @@ import torch
 
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.humming import (
-    apply_humming_linear,
     convert_linear_layer_to_humming_standard,
-    get_humming_linear_compute_config,
     humming_executed_input_quant_key,
-    prepare_humming_linear_layer_config,
+    prepare_humming_linear,
     quant_key_to_input_schema,
 )
 from vllm.model_executor.layers.quantization.utils.humming.masked_activation import (
@@ -22,7 +20,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
 )
 from vllm.platforms import current_platform
-from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
 
 from .base import MxFp4LinearKernel, MxFp4LinearLayerConfig
@@ -103,6 +100,7 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
 
     def restore_pre_processed_weights(self, layer: torch.nn.Module) -> None:
         from vllm.model_executor.layers.quantization.utils.humming.linear import (
+            HummingLinearForward,
             retire_unused_humming_params,
         )
         from vllm.model_executor.layers.quantization.utils.humming.schema import (
@@ -129,7 +127,7 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
             if hasattr(layer, "input_size_per_partition")
             else layer.input_size
         )
-        self.layer_config = prepare_layer_config(
+        layer_config = prepare_layer_config(
             shape_n=sum(layer.output_partition_sizes),
             shape_k=in_features,
             weight_schema=weight_schema,
@@ -141,10 +139,11 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
             device=layer.weight.device,
         )
         retire_unused_humming_params(
-            layer, weight_schema, input_schema, layer_config=self.layer_config
+            layer, weight_schema, input_schema, layer_config=layer_config
         )
-        self.compute_config = get_humming_linear_compute_config()
-        self.locks = create_humming_locks(layer.weight.device)
+        self.humming = HummingLinearForward.from_layer(
+            layer, layer_config, weight_schema.hadamard_block_size
+        )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.weight_scale.data = layer.weight_scale.data.view(torch.float8_e8m0fnu)
@@ -153,21 +152,28 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
         convert_linear_layer_to_humming_standard(layer=layer, name_map=name_map)
         act_key = self.config.activation_quant_key
         input_schema = quant_key_to_input_schema(act_key)
-        self.layer_config = prepare_humming_linear_layer_config(
+        self.humming = prepare_humming_linear(
             layer,
             self.weight_quant_config,
             input_schema=input_schema,
             allow_input_schema_fallback=self._allows_input_schema_fallback(act_key),
         )
-        self.compute_config = get_humming_linear_compute_config()
-        self.locks = create_humming_locks(layer.weight.device)
 
     def supports_prequantized_humming_mxfp8(self, layer: torch.nn.Module) -> bool:
         """Whether this kernel directly accepts row-major MXFP8 `QuantizedActivation`
         (FP8 E4M3 data + packed int32 UE8M0 group-32 scales) without padding or
         input Hadamard rotation."""
-        layer_config = getattr(self, "layer_config", None)
-        compute_config = getattr(self, "compute_config", None)
+        humming = getattr(self, "humming", None)
+        layer_config = (
+            humming.layer_config
+            if humming is not None
+            else getattr(self, "layer_config", None)
+        )
+        compute_config = (
+            humming.compute_config
+            if humming is not None
+            else getattr(self, "compute_config", None)
+        )
         if layer_config is None or compute_config is None:
             return False
         in_features = int(
@@ -194,11 +200,4 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
         x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return apply_humming_linear(
-            layer,
-            x,
-            skip_bias_add=bias is None,
-            layer_config=self.layer_config,
-            compute_config=self.compute_config,
-            locks=self.locks,
-        )
+        return self.humming(x, skip_bias_add=bias is None)

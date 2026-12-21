@@ -82,8 +82,8 @@ _NVFP4_LOCAL_PARTIAL_REDUCTIONS = (
     _NVFP4_LOCAL_PARTIAL_REDUCTION,
     _NVFP4_LOCAL_PARTIAL_PLANNED_REDUCTION,
 )
-# Shared-expert prequantized MXFP8 handoff threshold (matches SM12X_DECODE_GEMV).
-_SHARED_EXPERT_PREQUANT_MIN_ROWS = 32
+# Shared-expert prequantized MXFP8 threshold (matches SM12X_DECODE_GEMV.max_rows=24).
+_SHARED_EXPERT_PREQUANT_MIN_ROWS = 24
 _ADAPTIVE_CHUNK_ALIGNMENT = 128
 # Maximum CTA grid size of FlashInfer PCIe IPC AG/RS (`ipc::kMaxBlocks = 64`).
 # Overlapping cooperative RDMA comm with an intra-node TP collective requires
@@ -1063,7 +1063,8 @@ def split_wave_counts_topk_ids(
     num_waves = len(wave_local_counts)
     if num_waves < 2 or any(c <= 0 for c in wave_local_counts):
         raise ValueError(
-            f"wave_local_counts must have >=2 positive entries, got {wave_local_counts}."
+            "wave_local_counts must have >=2 positive entries, "
+            f"got {wave_local_counts}."
         )
     if sum(wave_local_counts) != num_local_experts:
         raise ValueError(
@@ -1623,8 +1624,9 @@ def _quantize_mxfp8_packed(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     num_rows, hidden = x.shape
     assert hidden % (RDMA_MXFP8_GROUP_SIZE * 4) == 0
     packed_groups = hidden // (RDMA_MXFP8_GROUP_SIZE * 4)
-    # VLLM_MXFP8_CUBLAS_M16_ZEROPAD: pad large-M unaligned MXFP8 codes for shared_gu single-launch cuBLASLt
-    # while keeping exact logical `[num_rows, hidden]` shape for RDMA dispatch.
+    # VLLM_MXFP8_CUBLAS_M16_ZEROPAD: pad large-M unaligned MXFP8 codes for
+    # shared_gu single-launch cuBLASLt while keeping exact logical
+    # `[num_rows, hidden]` shape for RDMA dispatch.
     out: torch.Tensor | None = None
     if (
         num_rows >= 4096
@@ -1955,7 +1957,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if len(buffers) not in allowed_lens:
                     expected = "2 or 3" if chunk_pipeline else "2"
                     raise ValueError(
-                        f"buffers tuple must have length {expected}, got {len(buffers)}."
+                        f"buffers tuple must have length {expected}, "
+                        f"got {len(buffers)}."
                     )
             if (expert_pipeline or chunk_pipeline) and len(
                 {id(b) for b in buffers}
@@ -2773,8 +2776,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def _disable_compact_dispatch_fallback(self, reason: str) -> None:
         logger.warning_once(
-            "VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH=1 %s; falling back to padded "
-            "dispatch layout.",
+            "VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH=1 %s; falling back "
+            "to padded dispatch layout.",
             reason,
         )
         self._compact_dispatch = False
@@ -4436,11 +4439,11 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             compute GreenCtx `moe_stream` (and optionally C1 on `disp_stream`
             after D2) into persistent per-wave BF16 staging buffers, followed
             by 1-kernel FP32-accumulated BF16 reduction.
-          - `VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED`: isolates low-M `shared_experts`
-            (e.g. Track 1B `Fp8Gemv`) onto `moe_stream` (`ctx=3`) so D0 starts
-            immediately on `disp_stream` (`ctx=2`).
-          - `VLLM_FLASHINFER_RDMA_DRAFT_EXPERT_PIPELINE`: supports uneven wave local counts
-            such as `(4, 3)` for EP24 Draft 3L (`E_local=7`).
+          - `VLLM_FLASHINFER_RDMA_DISPATCH_BEFORE_SHARED`: isolates low-M
+            `shared_experts` (e.g. Track 1B `Fp8Gemv`) onto `moe_stream` (`ctx=3`)
+            so D0 starts immediately on `disp_stream` (`ctx=2`).
+          - `VLLM_FLASHINFER_RDMA_DRAFT_EXPERT_PIPELINE`: supports uneven wave
+            local counts such as `(4, 3)` for EP24 Draft 3L (`E_local=7`).
         """
         prequantized_mxfp8 = a1_scale is not None
         if prequantized_mxfp8:
@@ -6647,7 +6650,18 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 expert_offsets=expert_offsets_c,
             )
 
-            def _run_chunk_moe() -> torch.Tensor:
+            def _run_chunk_moe(
+                *,
+                c: int = c,
+                buf_slot: int = buf_slot,
+                ws_slot: int = ws_slot,
+                d_c: Any = d_c,
+                chunk_c: Any = chunk_c,
+                topk_ids_c: torch.Tensor = topk_ids_c,
+                topk_weights_c: torch.Tensor = topk_weights_c,
+                expert_offsets_c: Any = expert_offsets_c,
+                expert_tokens_meta_c: mk.ExpertTokensMetadata = expert_tokens_meta_c,
+            ) -> torch.Tensor:
                 nonlocal ws13_slots, workspace2, expert_out_slots
                 if use_cuda_streams:
                     assert moe_stream is not None

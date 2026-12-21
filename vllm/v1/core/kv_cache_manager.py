@@ -900,9 +900,7 @@ class KVCacheManager:
         return self.create_kv_cache_blocks(new_blocks)
 
     def free(self, request: Request) -> None:
-        """Free the blocks allocated for the request.
-        We free the blocks in reverse order so that the tail blocks are evicted
-        first when caching is enabled.
+        """Free the request's blocks in tail-first eviction order.
 
         Args:
             request: The request to free the blocks.
@@ -932,16 +930,9 @@ class KVCacheManager:
         )
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        """Pop the request's bookkeeping and return its blocks without
-        returning them to the block pool. The caller must eventually free
-        them in reverse order (so that tail blocks are evicted first).
+        """Detach the request's blocks without releasing their references.
 
-        Args:
-            request: The request to pop the blocks for.
-
-        Returns:
-            The request's blocks in allocation order.
-
+        Pass the result to `block_pool.free_blocks` in the returned order.
         """
         return self.coordinator.pop_blocks_for_free(request)
 
@@ -1021,7 +1012,11 @@ class KVCacheManager:
         """Get block ids covering the request's computed tokens."""
         block_ids = self.get_block_ids(request_id)
         clipped_block_ids: list[list[int]] = []
-        for group, ids in zip(self.kv_cache_config.kv_cache_groups, block_ids):
+        for group, manager, ids in zip(
+            self.kv_cache_config.kv_cache_groups,
+            self.coordinator.single_type_managers,
+            block_ids,
+        ):
             is_attention = all(
                 isinstance(spec, AttentionSpec) for spec in group.distinct_specs
             )
@@ -1029,7 +1024,7 @@ class KVCacheManager:
                 clipped_block_ids.append(ids)
                 continue
 
-            num_valid_blocks = cdiv(num_computed_tokens, group.block_size)
+            num_valid_blocks = cdiv(num_computed_tokens, manager.block_size)
             clipped_block_ids.append(ids[:num_valid_blocks])
         return tuple(clipped_block_ids)
 

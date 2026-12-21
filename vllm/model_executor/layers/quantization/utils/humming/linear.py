@@ -4,10 +4,12 @@
 
 import functools
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.utils.humming as _hm
 from vllm import envs
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import LinearBase
@@ -128,14 +130,14 @@ def convert_linear_layer_to_humming_standard(
         replace_parameter(layer, name, tensor)
 
 
-def prepare_humming_linear_layer_config(
+def prepare_humming_linear(
     layer: LinearBase,
     quant_config: dict,
     input_quant_config: dict | None = None,
     *,
     input_schema: "BaseInputSchema | None" = None,
     allow_input_schema_fallback: bool = True,
-) -> "LayerConfig":
+) -> "HummingLinearForward":
     from vllm.utils.humming import (
         BaseInputSchema,
         BaseWeightSchema,
@@ -221,7 +223,9 @@ def prepare_humming_linear_layer_config(
         layer.register_buffer("zero_bias", zero_bias)
     replace_layer_parameters(layer, tensors, list(layer._parameters))
 
-    return config
+    return HummingLinearForward.from_layer(
+        layer, config, weight_schema.hadamard_block_size
+    )
 
 
 def retire_unused_humming_params(
@@ -274,6 +278,151 @@ def get_humming_linear_compute_config() -> str:
     )
 
 
+def _validate_prequantized_humming_mxfp8(
+    x: QuantizedActivation,
+    layer_config: "LayerConfig",
+    compute_config: str,
+    hadamard_block_size: int | None,
+) -> tuple[torch.Tensor, torch.Tensor, tuple[int, ...]]:
+    mode = layer_config.input_quant_mode
+    if x.quant_key != kMxfp8Dynamic:
+        raise ValueError(
+            "apply_humming_linear only supports kMxfp8Dynamic pre-quantized "
+            f"activations, got {x.quant_key}"
+        )
+    if not (
+        mode.should_quantize
+        and mode.has_group_scale
+        and not mode.has_secondary_scale
+        and str(getattr(layer_config, "a_dtype", "")) == "float8e4m3"
+        and str(getattr(layer_config, "as_dtype", "")) == "float8e8m0"
+        and getattr(layer_config, "input_scale_group_size", 0) == 32
+    ):
+        raise ValueError(
+            "apply_humming_linear received pre-quantized MXFP8 activation "
+            f"for incompatible layer_config={layer_config}"
+        )
+    expected_scale_cols = (x.data.size(-1) // 32 + 3) // 4
+    if (
+        x.data.dtype != torch.float8_e4m3fn
+        or x.scale.dtype != torch.int32
+        or x.scale.ndim != x.data.ndim
+        or x.scale2 is not None
+        or not x.data.is_contiguous()
+        or not x.scale.is_contiguous()
+        or x.scale.size(-1) != expected_scale_cols
+    ):
+        raise ValueError(
+            "apply_humming_linear requires contiguous row-major FP8 data and "
+            "packed int32 UE8M0 scales "
+            f"(expected scale_cols={expected_scale_cols}), got "
+            f"data={x.data.dtype}/{x.data.shape} "
+            f"(contig={x.data.is_contiguous()}), "
+            f"scale={x.scale.dtype}/{x.scale.shape} "
+            f"(contig={x.scale.is_contiguous()}), scale2={x.scale2}"
+        )
+    if int(getattr(layer_config, "pad_shape_k", 0)) != 0 or x.data.size(-1) != int(
+        layer_config.shape_k
+    ):
+        raise ValueError(
+            "apply_humming_linear pre-quantized input K mismatch: "
+            f"data_k={x.data.size(-1)}, shape_k={layer_config.shape_k}, "
+            f"pad_shape_k={getattr(layer_config, 'pad_shape_k', 0)}"
+        )
+    if hadamard_block_size is not None and hadamard_block_size > 1:
+        raise ValueError(
+            "apply_humming_linear cannot accept pre-quantized inputs with "
+            f"hadamard_block_size={hadamard_block_size}"
+        )
+    if _compute_config_uses_m_major(compute_config):
+        raise ValueError(
+            "apply_humming_linear pre-quantized MXFP8 path requires "
+            "row-major input scales (use_m_major_input_scale=False)"
+        )
+    return (
+        x.data.reshape(-1, x.data.size(-1)),
+        x.scale.reshape(-1, x.scale.size(-1)),
+        tuple(x.orig_shape[:-1]),
+    )
+
+
+@dataclass(frozen=True)
+class HummingLinearForward:
+    """The forward of one Humming linear layer, with its arguments resolved once
+    `process_weights_after_loading` has settled the layer's parameters."""
+
+    layer_config: "LayerConfig"
+    compute_config: str
+    locks: torch.Tensor
+    tensors: dict[str, torch.Tensor | None]
+    weight_tensors: dict[str, torch.Tensor | None]
+    bias: torch.Tensor | None
+    zero_bias: torch.Tensor | None
+    hadamard_block_size: int | None
+
+    @classmethod
+    def from_layer(
+        cls,
+        layer: torch.nn.Module,
+        layer_config: "LayerConfig",
+        hadamard_block_size: int | None,
+    ) -> "HummingLinearForward":
+        mode = layer_config.input_quant_mode
+        weight_tensors = {
+            name: get_live_param(layer, name)
+            for name in ("weight", "weight_scale", "zero_point", "weight_scale_2")
+        }
+        tensors = dict(weight_tensors)
+        tensors["input_scale"] = (
+            get_live_param(layer, "input_scale") if mode.should_quantize else None
+        )
+        tensors["input_scale_2"] = (
+            get_live_param(layer, "input_scale_2") if mode.has_secondary_scale else None
+        )
+        return cls(
+            layer_config=layer_config,
+            compute_config=get_humming_linear_compute_config(),
+            locks=_hm.create_humming_locks(layer.weight.device),
+            tensors=tensors,
+            weight_tensors=weight_tensors,
+            bias=get_live_param(layer, "bias"),
+            zero_bias=get_live_param(layer, "zero_bias"),
+            hadamard_block_size=hadamard_block_size,
+        )
+
+    def __call__(
+        self, x: torch.Tensor | QuantizedActivation, skip_bias_add: bool
+    ) -> torch.Tensor:
+        if isinstance(x, QuantizedActivation):
+            flatten_inputs, input_scale, out_prefix = (
+                _validate_prequantized_humming_mxfp8(
+                    x, self.layer_config, self.compute_config, self.hadamard_block_size
+                )
+            )
+            output = _hm.humming_forward(
+                self.layer_config,
+                inputs=flatten_inputs,
+                bias=self.zero_bias if skip_bias_add else self.bias,
+                input_scale=input_scale,
+                input_scale_2=None,
+                hadamard_block_size=None,
+                locks=self.locks,
+                compute_config=self.compute_config,
+                **self.weight_tensors,
+            )
+            return output.view(*out_prefix, output.size(-1))
+        output = _hm.humming_forward(
+            self.layer_config,
+            inputs=x.reshape(-1, x.size(-1)),
+            bias=self.zero_bias if skip_bias_add else self.bias,
+            hadamard_block_size=self.hadamard_block_size,
+            locks=self.locks,
+            compute_config=self.compute_config,
+            **self.tensors,
+        )
+        return output.view(*x.shape[:-1], output.size(-1))
+
+
 def apply_humming_linear(
     layer: LinearBase,
     x: torch.Tensor | QuantizedActivation,
@@ -286,69 +435,14 @@ def apply_humming_linear(
     from vllm.utils.humming import humming_forward
 
     if isinstance(x, QuantizedActivation):
-        mode = layer_config.input_quant_mode
-        if x.quant_key != kMxfp8Dynamic:
-            raise ValueError(
-                "apply_humming_linear only supports kMxfp8Dynamic pre-quantized "
-                f"activations, got {x.quant_key}"
-            )
-        if not (
-            mode.should_quantize
-            and mode.has_group_scale
-            and not mode.has_secondary_scale
-            and str(getattr(layer_config, "a_dtype", "")) == "float8e4m3"
-            and str(getattr(layer_config, "as_dtype", "")) == "float8e8m0"
-            and getattr(layer_config, "input_scale_group_size", 0) == 32
-        ):
-            raise ValueError(
-                "apply_humming_linear received pre-quantized MXFP8 activation "
-                f"for incompatible layer_config={layer_config}"
-            )
-        expected_scale_cols = (x.data.size(-1) // 32 + 3) // 4
-        if (
-            x.data.dtype != torch.float8_e4m3fn
-            or x.scale.dtype != torch.int32
-            or x.scale.ndim != x.data.ndim
-            or x.scale2 is not None
-            or not x.data.is_contiguous()
-            or not x.scale.is_contiguous()
-            or x.scale.size(-1) != expected_scale_cols
-        ):
-            raise ValueError(
-                "apply_humming_linear requires contiguous row-major FP8 data and "
-                "packed int32 UE8M0 scales "
-                f"(expected scale_cols={expected_scale_cols}), got "
-                f"data={x.data.dtype}/{x.data.shape} "
-                f"(contig={x.data.is_contiguous()}), "
-                f"scale={x.scale.dtype}/{x.scale.shape} "
-                f"(contig={x.scale.is_contiguous()}), scale2={x.scale2}"
-            )
-        if int(getattr(layer_config, "pad_shape_k", 0)) != 0 or x.data.size(-1) != int(
-            layer_config.shape_k
-        ):
-            raise ValueError(
-                "apply_humming_linear pre-quantized input K mismatch: "
-                f"data_k={x.data.size(-1)}, shape_k={layer_config.shape_k}, "
-                f"pad_shape_k={getattr(layer_config, 'pad_shape_k', 0)}"
-            )
         hadamard = getattr(
             getattr(layer, "weight_schema", None), "hadamard_block_size", None
         )
-        if hadamard is not None and hadamard > 1:
-            raise ValueError(
-                "apply_humming_linear cannot accept pre-quantized inputs with "
-                f"hadamard_block_size={hadamard}"
-            )
-        if _compute_config_uses_m_major(compute_config):
-            raise ValueError(
-                "apply_humming_linear pre-quantized MXFP8 path requires "
-                "row-major input scales (use_m_major_input_scale=False)"
-            )
-        flatten_inputs = x.data.reshape(-1, x.data.size(-1))
-        input_scale = x.scale.reshape(-1, x.scale.size(-1))
+        flatten_inputs, input_scale, out_prefix = _validate_prequantized_humming_mxfp8(
+            x, layer_config, compute_config, hadamard
+        )
         input_scale_2 = None
         hadamard_block_size = None
-        out_prefix = x.orig_shape[:-1]
     else:
         mode = layer_config.input_quant_mode
         input_scale = (

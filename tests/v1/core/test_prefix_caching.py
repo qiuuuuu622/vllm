@@ -44,6 +44,7 @@ from vllm.multimodal.inputs import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
@@ -1175,7 +1176,7 @@ def test_hisparse_deferred_free_retains_host_blocks_until_fence():
     blocks = manager.pop_blocks_for_free(request)
     assert host_pool.get_num_free_blocks() < host_free
     assert blocks and any(host_pool.blocks[b.block_id] is b for b in blocks)
-    manager.block_pool.free_blocks(reversed(blocks))
+    manager.block_pool.free_blocks(blocks)
     assert host_pool.get_num_free_blocks() == host_free
     assert manager.block_pool.get_num_free_blocks() == device_free
 
@@ -1204,7 +1205,7 @@ def test_hisparse_host_cow_copy_is_drained_without_a_gpu_pool():
     assert len(copies) == 1
     assert copies[0].src_block_id == source_block.block_id
     assert copies[0].dst_block_id == new_blocks[0].block_id
-    source_manager.free("cow")
+    source_manager.block_pool.free_blocks(source_manager.pop_blocks_for_free("cow"))
     assert source_block.ref_cnt > 0 and new_blocks[0].ref_cnt > 0
     assert coordinator.has_pending_work()
     connector.update_connector_output(
@@ -2480,6 +2481,31 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded):
     manager.free(req1)
 
 
+@pytest.mark.parametrize("dcp", [1, 2, 4])
+def test_block_ids_for_computed_tokens_use_dcp_block_size(dcp):
+    """The block ids handed to a KV connector cover the computed tokens in
+    DCP-scaled blocks and leave out the lookahead block, which a receiver
+    allocated without lookahead does not have."""
+    block_size = 16 * dcp
+    manager = KVCacheManager(
+        make_kv_cache_config(16, 64),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        scheduler_block_size=block_size,
+        dcp_world_size=dcp,
+    )
+    # 3 lookahead tokens push the 62 prompt tokens into one more block.
+    req = make_request("0", list(range(62)), block_size, sha256)
+    assert manager.allocate_slots(req, 62, num_lookahead_tokens=3) is not None
+    (block_ids,) = manager.get_block_ids("0")
+    num_computed_blocks = cdiv(62, block_size)
+    assert len(block_ids) == num_computed_blocks + 1
+    assert manager.get_block_ids_for_computed_tokens("0", 62) == (
+        block_ids[:num_computed_blocks],
+    )
+
+
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
 def test_prefill(hash_fn):
     block_size = 16
@@ -2578,6 +2604,18 @@ def test_prefill(hash_fn):
     assert len([b for b in free_block_queue.get_all_free_blocks()]) == 6
 
     manager.free(req2)
+    assert [b.block_id for b in free_block_queue.get_all_free_blocks()] == [
+        5,
+        4,
+        6,
+        7,
+        8,
+        9,
+        10,
+        3,
+        2,
+        1,
+    ]
 
     # Cache miss and eviction.
     req3 = make_request("3", [99] * (16 * 10), block_size, hash_fn)
@@ -2587,9 +2625,8 @@ def test_prefill(hash_fn):
     blocks = manager.allocate_slots(
         req3, 16 * 10, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    # This block ID order also checks the eviction order.
     assert blocks is not None and blocks.get_block_ids() == (
-        [5, 4, 6, 7, 8, 9, 10, 3, 2, 1],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     )
 
     assert free_block_queue.num_free_blocks == 0
@@ -3502,6 +3539,53 @@ def test_evict():
     assert manager.block_pool.free_block_queue.num_free_blocks == 7
 
 
+def test_hybrid_eviction_keeps_a_prefix_every_group_can_hit():
+    """Evicting half the cached blocks should preserve half the prefix."""
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(16, 28, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=16,
+    )
+    prompt = list(range(129))
+    req = make_request("0", prompt, 16, sha256)
+    assert manager.allocate_slots(req, len(prompt)) is not None
+    manager.free(req)
+
+    # Five blocks per group consume one partial block and four cached blocks.
+    pressure = make_request("1", [999] * 80, 16, sha256)
+    assert manager.allocate_slots(pressure, pressure.num_tokens) is not None
+    replay = make_request("2", prompt, 16, sha256)
+    assert manager.get_computed_blocks(replay)[1] == 64
+
+
+def test_hybrid_eviction_preserves_swa_positions_after_chunked_prefill():
+    """A skipped SWA prefix must not shift its blocks relative to FA."""
+    config = make_kv_cache_config(block_size=32, num_blocks=16)
+    swa = _swa_layer(
+        block_size=16,
+        sliding_window=32,
+        num_kv_heads=2,
+        head_size=1,
+        dtype=torch.float32,
+    )
+    config.kv_cache_groups.append(new_kv_cache_group(["swa"], swa))
+    manager = make_kv_cache_manager(config, max_model_len=8192, hash_block_size=16)
+    prompt = list(range(129))
+    req = make_request("0", prompt, 16, sha256)
+    assert manager.allocate_slots(req, 64) is not None
+    req.num_computed_tokens = 64
+    # The second chunk releases the first two SWA blocks.
+    assert manager.allocate_slots(req, len(prompt) - 64) is not None
+    manager.free(req)
+
+    # Eight allocations consume one unused block, both partial blocks, the
+    # two skipped SWA blocks and the last 32 tokens (one FA and two SWA).
+    pressure = make_request("1", [999] * 80, 16, sha256)
+    assert manager.allocate_slots(pressure, pressure.num_tokens) is not None
+    replay = make_request("2", prompt, 16, sha256)
+    assert manager.get_computed_blocks(replay)[1] == 96
+
+
 def test_hash_block_correct_reuse():
     """This tests when a previously cached block is reused as a new block,
     its hash metadata should be correctly reset.
@@ -3666,6 +3750,19 @@ def test_prefix_cache_hit_limit(kwargs, expected_limit):
     )
     assert request.prefix_cache_hit_limit == expected_limit
     assert request.skip_reading_external_kv == (expected_limit is not None)
+
+
+def test_attention_free_request_has_no_blocks_to_release():
+    manager = make_kv_cache_manager(
+        KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[]),
+        max_model_len=128,
+        enable_caching=False,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    req = make_request("0", list(range(32)), 16, sha256)
+    assert manager.allocate_slots(req, req.num_tokens) is not None
+    assert manager.pop_blocks_for_free(req) == []
 
 
 def test_basic_prefix_caching_disabled():

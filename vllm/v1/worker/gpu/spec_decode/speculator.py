@@ -55,6 +55,7 @@ from vllm.v1.worker.utils import (
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu.sample.sampler import Sampler
+    from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
 
 logger = init_logger(__name__)
 
@@ -291,6 +292,8 @@ class DraftModelSpeculator(BaseSpeculator):
         )
         self.last_num_proposed_tokens: int = self.num_speculative_steps
         self.step_draft_confidence: torch.Tensor | None = None
+        # Set by autoregressive drafters with draft_early_exit.
+        self.early_exit: DraftEarlyExit | None = None
 
         # Pre-temperature logits, cached from the previous decode step.
         # Allocated in load_model. See _init_draft_logits.
@@ -799,6 +802,13 @@ class DraftModelSpeculator(BaseSpeculator):
     ) -> None:
         """Per-step work between verifying the last drafts and the next
         `propose`."""
+        if self.early_exit is not None and input_batch.num_draft_tokens > 0:
+            num_rejected = self.early_exit.graded_rejections(
+                num_rejected,
+                input_batch.cu_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+                input_batch.idx_mapping,
+            )
         self.observe_verification(input_batch.idx_mapping, num_sampled, num_rejected)
         if isinstance(sampler, GPUWatermarkSampler):
             self.prepare_watermarking(sampler, input_batch.idx_mapping)
@@ -892,8 +902,8 @@ class DraftModelSpeculator(BaseSpeculator):
             )
         from vllm.v1.attention.backends.mla.sparse_swa import (
             DeepseekSparseSWAMetadataBuilder,
-            batch_update_draft_decode_swa_metadata,
             batch_swa_metadata_enabled,
+            batch_update_draft_decode_swa_metadata,
         )
 
         if batch_swa_metadata_enabled():

@@ -37,7 +37,6 @@ from vllm.utils import cuda_green_ctx
 from vllm.utils.cuda_green_ctx import (
     get_or_create_comm_green_streams,
     get_or_create_compute_aux_stream,
-    maybe_create_comm_compute_green_ctx,
 )
 from vllm.utils.math_utils import cdiv
 
@@ -226,7 +225,7 @@ def _plan_expert_pipeline_waves(
         return None
     mode = draft_mode.strip().lower()
     draft_enabled = mode not in ("", "0", "false", "no", "off")
-    is_draft_layer = experts_per_token <= 4 and num_local_experts <= 8
+    is_draft_layer = experts_per_token <= 4 and num_local_experts <= 18
     uniform_ok = (
         num_local_experts >= target_waves
         and num_local_experts % target_waves == 0
@@ -780,7 +779,7 @@ def maybe_make_prepare_finalize(
 
         if use_expert_pipeline:
             assert pipeline_wave_local_counts is not None
-            is_draft_layer = moe.experts_per_token <= 4 and moe.num_local_experts <= 8
+            is_draft_layer = moe.experts_per_token <= 4 and moe.num_local_experts <= 18
             has_chunk_split_policy = (
                 (0 < max_chunk_tokens < raw_unclamped_capacity)
                 or envs.VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_ADAPTIVE_CHUNKS
@@ -1003,8 +1002,9 @@ def maybe_make_prepare_finalize(
                             clamped_comb = max(1, ep_green_ctx.comm_sms - disp_sms)
                             logger.warning_once(
                                 "N-wave expert pipeline disp_sms (%d) + comb_sms (%d) "
-                                "exceeds comm GreenCtx (%d SMs); clamping comb_sms to %d "
-                                "to guarantee deadlock-free full-duplex overlap.",
+                                "exceeds comm GreenCtx (%d SMs); clamping "
+                                "comb_sms to %d to guarantee deadlock-free "
+                                "full-duplex overlap.",
                                 disp_sms,
                                 comb_sms,
                                 ep_green_ctx.comm_sms,
@@ -1836,7 +1836,8 @@ def maybe_make_prepare_finalize(
                 chunk_pipeline_comm_sms[1],
                 "disp_stream+comb_stream" if full_duplex else "comm_stream",
                 (
-                    f"3-way disjoint GreenCtx disp={chunk_green_ctx.disjoint_comm_sms[0]}/"
+                    "3-way disjoint GreenCtx "
+                    f"disp={chunk_green_ctx.disjoint_comm_sms[0]}/"
                     f"comb={chunk_green_ctx.disjoint_comm_sms[1]}/"
                     f"moe={chunk_green_ctx.compute_sms} SMs"
                     if chunk_green_ctx is not None and chunk_disjoint_active
@@ -2103,18 +2104,18 @@ def maybe_make_prepare_finalize(
                 )
             elif not FlashInferRdmaPrepareAndFinalize.supports_compact_dispatch():
                 logger.warning_once(
-                    "VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH=1 requires FlashInfer "
-                    "RdmaMoeAlltoAll.dispatch(..., compact=True); falling back "
-                    "to padded dispatch layout."
+                    "VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH=1 requires "
+                    "FlashInfer RdmaMoeAlltoAll.dispatch(..., compact=True); "
+                    "falling back to padded dispatch layout."
                 )
             elif prealloc_output_dtype == "bf16" and dispatch_dtype in (
                 "fp8",
                 "nvfp4",
             ):
                 logger.warning_once(
-                    "VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH=1 requires wire-format "
-                    "or BF16 dispatch (got dispatch_dtype=%s, output_dtype=%s); "
-                    "falling back to padded dispatch layout.",
+                    "VLLM_FLASHINFER_RDMA_COMPACT_PREFILL_DISPATCH=1 requires "
+                    "wire-format or BF16 dispatch (got dispatch_dtype=%s, "
+                    "output_dtype=%s); falling back to padded dispatch layout.",
                     dispatch_dtype,
                     prealloc_output_dtype,
                 )

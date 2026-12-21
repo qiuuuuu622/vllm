@@ -3,8 +3,8 @@
 """Dispatch DSV4.1 mHC operations and overlap coefficient generation."""
 
 import inspect
-import weakref
 import sys
+import weakref
 from collections.abc import Callable
 from contextlib import suppress
 from functools import cache, partial
@@ -102,6 +102,46 @@ SM90_MHC_ALL_REDUCE_MAX_TOKENS = 12
 # 48 rows over the separate top-k sum, shared add and all-reduce; decode
 # steps of 16 requests with five drafts each.
 MOE_ALL_REDUCE_MAX_TOKENS = 96
+
+
+def _m16_zeropad_min_rows() -> int:
+    """Minimum row count for M16 zero-padding on prefill mHC MXFP8 buffers.
+
+    Matches cuBLASLt's M=1024 activation threshold when `VLLM_PREFILL_QUANT_FUSION`
+    is enabled so unaligned mixed/prefill batches in [1025, 4095] avoid 2-launch
+    tail splits; retains the legacy 4096 threshold otherwise.
+    """
+    return 1024 if envs.VLLM_PREFILL_QUANT_FUSION else 4096
+
+
+def _alloc_m16_zeropad_mxfp8_codes(
+    num_rows: int, hidden_size: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Allocate MXFP8 codes buffer with optional M16 zero-padding."""
+    m_pad = num_rows
+    if (
+        num_rows >= _m16_zeropad_min_rows()
+        and (num_rows % 16) != 0
+        and device.type == "cuda"
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _m16_zeropad_enabled,
+        )
+
+        if _m16_zeropad_enabled():
+            m_pad = (num_rows + 15) & ~15
+    codes_buf = torch.empty(
+        (m_pad, hidden_size), dtype=torch.float8_e4m3fn, device=device
+    )
+    codes_view = codes_buf[:num_rows]
+    if m_pad > num_rows:
+        from vllm.model_executor.kernels.linear.mxfp8.b12x import (
+            _attach_m16_padded_2d,
+        )
+
+        _attach_m16_padded_2d(codes_view, codes_buf, scales_clean=True)
+    return codes_buf, codes_view, m_pad
 
 
 @cache
@@ -519,10 +559,10 @@ def _sm12x_prefill_shifted_post_pre_chunk(
     from ..specialized_decode.ampere.mhc.common import HC, MMA_SLICE, VEC
     from ..specialized_decode.ampere.mhc.kernels import (
         TAIL_P2_MAX_ROWS,
+        _dbo_enabled,
         _fused_max_rows,
         _mhc_post_v2_prefetch_enabled,
         _mhc_post_v2_prefetch_full_m_enabled,
-        _dbo_enabled,
         _prefill_mhc_prenorm_mode,
     )
     from ..specialized_decode.ampere.mhc.ops import mhc_post_collapse, mhc_stats_finish
@@ -906,30 +946,9 @@ def _sm12x_prefill_shifted_post_pre(
         torch.Tensor,
         int,
     ]:
-        use_pad = (
-            seg_rows >= 4096
-            and (seg_rows % 16) != 0
-            and residual.is_cuda
-            and not torch.cuda.is_current_stream_capturing()
+        codes_buf, codes_view, m_pad = _alloc_m16_zeropad_mxfp8_codes(
+            seg_rows, hidden_size, residual.device
         )
-        m_pad = seg_rows
-        if use_pad:
-            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                _m16_zeropad_enabled,
-            )
-
-            if _m16_zeropad_enabled():
-                m_pad = (seg_rows + 15) & ~15
-        codes_buf = torch.empty(
-            (m_pad, hidden_size), dtype=torch.float8_e4m3fn, device=residual.device
-        )
-        codes_view = codes_buf[:seg_rows]
-        if m_pad > seg_rows:
-            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                _attach_m16_padded_2d,
-            )
-
-            _attach_m16_padded_2d(codes_view, codes_buf, scales_clean=True)
         scales_compact = (
             torch.empty(
                 (seg_rows, hidden_size // 32), dtype=torch.uint8, device=residual.device
@@ -1278,19 +1297,19 @@ def mhc_engram_fused_post_pre(
     lower peak VRAM.
     """
     from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
-    from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
-
     from vllm.models.deepseek_v41.common.engram import (
         fused_mhc_post_engram_collapse_norm,
     )
+    from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
+
     from ..specialized_decode.ampere.mhc.common import (
         MMA_SLICE,
         _mxfp8_scale_bytes,
     )
     from ..specialized_decode.ampere.mhc.kernels import (
         TAIL_P2_MAX_ROWS,
-        _mhc_post_v2_prefetch_full_m_enabled,
         _dbo_enabled,
+        _mhc_post_v2_prefetch_full_m_enabled,
         _prefill_mhc_prenorm_mode,
     )
     from ..specialized_decode.ampere.mhc.ops import mhc_stats_finish
@@ -1354,30 +1373,9 @@ def mhc_engram_fused_post_pre(
     mxfp8_scales_swiz: torch.Tensor | None = None
     mxfp8_m_pad = num_tokens
     if emit_mxfp8:
-        if (
-            num_tokens >= 4096
-            and (num_tokens % 16) != 0
-            and residual.is_cuda
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                _m16_zeropad_enabled,
-            )
-
-            if _m16_zeropad_enabled():
-                mxfp8_m_pad = (num_tokens + 15) & ~15
-        mxfp8_codes_buf = torch.empty(
-            (mxfp8_m_pad, hidden_size),
-            dtype=torch.float8_e4m3fn,
-            device=residual.device,
+        mxfp8_codes_buf, mxfp8_codes_view, mxfp8_m_pad = (
+            _alloc_m16_zeropad_mxfp8_codes(num_tokens, hidden_size, residual.device)
         )
-        mxfp8_codes_view = mxfp8_codes_buf[:num_tokens]
-        if mxfp8_m_pad > num_tokens:
-            from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                _attach_m16_padded_2d,
-            )
-
-            _attach_m16_padded_2d(mxfp8_codes_view, mxfp8_codes_buf, scales_clean=True)
         mxfp8_scales_swiz = torch.empty(
             (_mxfp8_scale_bytes(num_tokens, hidden_size),),
             dtype=torch.uint8,
@@ -1653,31 +1651,9 @@ def mhc_pre_delayed_ampere(
             norm_w = norm_weight.contiguous()
             input_size = int(x_c.shape[1])
             mix_size = hc_mult * (hc_mult + 2)
-            m_pad = num_tokens
-            if (
-                num_tokens >= 4096
-                and (num_tokens % 16) != 0
-                and residual.is_cuda
-                and not torch.cuda.is_current_stream_capturing()
-            ):
-                from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                    _m16_zeropad_enabled,
-                )
-
-                if _m16_zeropad_enabled():
-                    m_pad = (num_tokens + 15) & ~15
-            codes_buf = torch.empty(
-                (m_pad, hidden_size),
-                dtype=torch.float8_e4m3fn,
-                device=residual.device,
+            codes_buf, codes_view, m_pad = _alloc_m16_zeropad_mxfp8_codes(
+                num_tokens, hidden_size, residual.device
             )
-            codes_view = codes_buf[:num_tokens]
-            if m_pad > num_tokens:
-                from vllm.model_executor.kernels.linear.mxfp8.b12x import (
-                    _attach_m16_padded_2d,
-                )
-
-                _attach_m16_padded_2d(codes_view, codes_buf, scales_clean=True)
             scales_swiz = torch.empty(
                 (_mxfp8_scale_bytes(num_tokens, hidden_size),),
                 dtype=torch.uint8,
