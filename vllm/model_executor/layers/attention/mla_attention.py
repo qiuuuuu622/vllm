@@ -1049,6 +1049,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         q_dcp_replicated: torch.Tensor | None = None,
         mqa_q_prepared: torch.Tensor | None = None,
         output_gate: torch.Tensor | None = None,
+        skip_kv_cache_update: bool = False,
     ) -> torch.Tensor:
         if self.use_direct_call:
             forward_context: ForwardContext = get_forward_context()
@@ -1069,9 +1070,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 f"Expected slot_mapping to be a dict, got {type(slot_mapping)}. "
             )
             layer_slot_mapping = slot_mapping.get(self.layer_name)
-            if mqa_q_prepared is None:
+            if mqa_q_prepared is None and not skip_kv_cache_update:
                 self.prepare_kv_cache_update(attn_metadata)
-            if self.writes_kv_cache and mqa_q_prepared is None:
+            if (
+                self.writes_kv_cache
+                and mqa_q_prepared is None
+                and not skip_kv_cache_update
+            ):
                 self.update_kv_cache(
                     kv_c_normed,
                     k_pe,
@@ -1099,7 +1104,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         else:
             encoded = _encode_layer_name(self.layer_name)
             kv_cache_dummy_dep = None
-            if self.writes_kv_cache and mqa_q_prepared is None:
+            if (
+                self.writes_kv_cache
+                and mqa_q_prepared is None
+                and not skip_kv_cache_update
+            ):
                 kv_cache_dummy_dep = torch.ops.vllm.unified_mla_kv_cache_update(
                     kv_c_normed,
                     k_pe,

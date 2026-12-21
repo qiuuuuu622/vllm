@@ -901,6 +901,9 @@ NOT_COMPILE_FACTORS: dict[str, str] = {
     "VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS": "Eager-only minimum per-rank shard "
     "row threshold for Kimi-K3 ring-hop overlap (default 1024); never runs "
     "during torch.compile or CUDA Graph capture/warmup.",
+    "VLLM_SM120_DSA_OVERLAP_MLA_KV_GATHER": "Eager-only opt-in side-stream "
+    "overlap of SM120 DSA MLA KV all_gather_into on the shared PcieDmaRing; "
+    "guarded out of torch.compile and CUDA Graph capture/warmup.",
     "VLLM_KIMI_K3_EMBED_STREAMED_RS": "Eager-only opt-in streamed lossless BF16 "
     "reduce-scatter for Kimi-K3 SP embed_tokens; guarded out of torch.compile "
     "and CUDA Graph capture/warmup and does not alter compiled graphs, kernels, "
