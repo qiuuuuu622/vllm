@@ -77,21 +77,21 @@ _ATTENTION_RUNTIME_FIELDS = (
     "flex_attn_kv_block_size",
 )
 # vLLM sources that build modules and prepare weights, relative to the package.
+# Pure runtime attention backends, kernel utilities, warmup scripts, and
+# snapshot plumbing are intentionally excluded so runtime/JIT fixes do not
+# invalidate populated disk or VRAM weight snapshots.
 _CODE_SCOPE = (
     "model_executor",
     "models",
-    "v1/attention",
     "kernels",
     "platforms",
-    "utils",
-    "cute_utils",
-    "tilelang_utils",
-    "triton_utils",
-    "vllm_flash_attn",
-    "third_party",
-    "envs.py",
     "_custom_ops.py",
     "scalar_type.py",
+)
+_EXCLUDED_CODE_PREFIXES = (
+    "model_executor/warmup/",
+    "model_executor/model_loader/weight_snapshot",
+    "model_executor/model_loader/vram_weight_holder.py",
 )
 _VLLM_ENV = re.compile(r"\b(VLLM_[A-Z0-9_]+)\b")
 _RAW_ENV = re.compile(
@@ -279,12 +279,25 @@ def checkpoint_identity(src: str) -> list[tuple]:
     return result
 
 
+def _is_excluded_code_file(package: Path, path: Path) -> bool:
+    rel = path.relative_to(package).as_posix()
+    if any(rel.startswith(prefix) for prefix in _EXCLUDED_CODE_PREFIXES):
+        return True
+    if "warmup" in path.stem:
+        return True
+    return rel.startswith("models/") and "/ops/" in rel
+
+
 def _code_files(package: Path) -> list[Path]:
     files: list[Path] = []
     for name in _CODE_SCOPE:
         path = package / name
         files += sorted(path.rglob("*.py")) if path.is_dir() else [path]
-    return [path for path in files if path.is_file()]
+    return [
+        path
+        for path in files
+        if path.is_file() and not _is_excluded_code_file(package, path)
+    ]
 
 
 @functools.cache
@@ -351,8 +364,7 @@ def env_identity(names: frozenset[str] | None) -> dict[str, Any]:
     else:
         selected = (names & WEIGHT_SHAPING_ENV_ALLOWLIST) | extra
     return {
-        name: _resolve_env_value(name, compiled, known)
-        for name in sorted(selected)
+        name: _resolve_env_value(name, compiled, known) for name in sorted(selected)
     }
 
 
@@ -495,6 +507,8 @@ def orthogonal_env_normalized_identity(identity: dict[str, Any]) -> dict[str, An
     without weakening any weight-shaping field check.
     """
     result = dict(identity)
+    if "code" in result:
+        result["code"] = "ignored"
     env = result.get("env")
     if isinstance(env, dict):
         allowlist = _effective_weight_shaping_allowlist()

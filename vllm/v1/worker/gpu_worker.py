@@ -274,6 +274,9 @@ class Worker(WorkerBase):
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
         self.gc_controller = WorkerGCController.from_env()
+        # Tracks whether serving-shaped warmup deferred to `extend_kv_cache`
+        # because bootstrap extensible KV/SSM blocks were too small.
+        self._serving_warmup_deferred_for_kv = False
 
     def _validate_triton(self) -> None:
         """Validate Triton availability for the runner used by this worker."""
@@ -1162,6 +1165,24 @@ class Worker(WorkerBase):
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.
             self.model_runner.profile_adaptive_verification()
+        if getattr(self, "_serving_warmup_deferred_for_kv", False):
+            from vllm.v1.worker.gpu.warmup import run_deferred_serving_warmup
+
+            self._serving_warmup_deferred_for_kv = False
+            with self.model_runner.eplb.suppress():
+                run_deferred_serving_warmup(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
+            self.model_runner.block_tables.clear_input_block_tables()
+            set_random_seed(
+                self.model_config.seed, self.parallel_config.data_parallel_index
+            )
+            gc.collect()
+            torch.accelerator.empty_cache()
+            # Arm JIT monitor & GPU sync check AFTER post-extension warmup
+            # finishes compiling serving-shaped Triton/CuTe kernels.
+            self._maybe_activate_jit_monitor()
+            enable_gpu_sync_check()
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -1263,12 +1284,28 @@ class Worker(WorkerBase):
 
         # An extensible KV cache is sized from the peak of these full-batch
         # steps, so they also run when JIT warmup is off (enforce_eager).
+        self._serving_warmup_deferred_for_kv = False
+        warmup_deferred = False
         if (
             self.vllm_config.kernel_config.enable_jit_warmup
             or self.cache_config.enable_extensible_kv_cache
         ):
             # A workspace resize after capture frees what the graphs point at.
-            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+            warmup_deferred = bool(
+                warmup_kernels(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
+            )
+        if (
+            self.cache_config.enable_extensible_kv_cache
+            and self.vllm_config.kernel_config.enable_jit_warmup
+            and warmup_deferred
+        ):
+            self._serving_warmup_deferred_for_kv = True
+            logger.info(
+                "Deferring serving-shaped warmup and JIT monitor activation "
+                "until extensible KV/SSM cache extension completes."
+            )
         if self.cache_config.enable_extensible_kv_cache:
             kv_cache = self.model_runner.extensible_kv_cache
             ssm_kv_cache = getattr(self.model_runner, "ssm_extensible_kv_cache", None)
@@ -1461,8 +1498,10 @@ class Worker(WorkerBase):
         log_cute_dsl_cache_stats()
 
         # All warmup is done — start monitoring for unexpected JIT
-        # compilations that would cause latency spikes during inference.
-        self._maybe_activate_jit_monitor()
+        # compilations that would cause latency spikes during inference
+        # (unless serving warmup deferred to `Worker.extend_kv_cache`).
+        if not self._serving_warmup_deferred_for_kv:
+            self._maybe_activate_jit_monitor()
 
         # Unfreeze and run GC (also frees cyclic garbage objects since init_device),
         # then refreeze so that GC skips static objects (model weights, KV caches,
@@ -1476,8 +1515,11 @@ class Worker(WorkerBase):
         maybe_attach_gc_debug_callback()
 
         # Warmup / first-compile is done — activate the `VLLM_GPU_SYNC_CHECK`
-        # gate so subsequent `execute_model` / `sample_tokens` calls enforce it.
-        enable_gpu_sync_check()
+        # gate so subsequent `execute_model` / `sample_tokens` calls enforce it
+        # (deferred alongside JIT monitor when serving warmup runs in
+        # `Worker.extend_kv_cache`).
+        if not self._serving_warmup_deferred_for_kv:
+            enable_gpu_sync_check()
 
         num_kv_blocks = None
         ssm_num_kv_blocks = None

@@ -13,27 +13,42 @@ from vllm.v1.attention.backends.utils import (
 FP8_DTYPE = current_platform.fp8_dtype()
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "rows",
+        "width",
+        "logits_stride0",
+        "indices_stride0",
+        "starts_stride",
+    ],
+    do_not_specialize_on_alignment=[
+        "rows",
+        "width",
+        "logits_stride0",
+        "indices_stride0",
+        "starts_stride",
+    ],
+)
 def _pack_candidates_kernel(
     logits,
     indices,
     row_starts,
     output,
     rank,
-    rows: tl.constexpr,
+    rows,
     k: tl.constexpr,
-    width: tl.constexpr,
-    logits_stride0: tl.constexpr,
+    width,
+    logits_stride0,
     logits_stride1: tl.constexpr,
-    indices_stride0: tl.constexpr,
+    indices_stride0,
     indices_stride1: tl.constexpr,
-    starts_stride: tl.constexpr,
+    starts_stride,
     world_size: tl.constexpr,
     interleave: tl.constexpr,
     has_offsets: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offsets = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     row, col = offsets // k, offsets % k
     mask = row < rows
     local = tl.load(
@@ -43,7 +58,9 @@ def _pack_candidates_kernel(
     ).to(tl.int64)
     column = local
     if has_offsets:
-        column += tl.load(row_starts + row * starts_stride, mask=mask, other=0)
+        column += tl.load(row_starts + row * starts_stride, mask=mask, other=0).to(
+            tl.int64
+        )
     valid = mask & (local >= 0) & (column >= 0) & (column < width)
     score = tl.load(
         logits + row * logits_stride0 + column * logits_stride1,
@@ -95,19 +112,22 @@ def pack_dcp_candidates(
     return output
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["Count", "KS", "OS"],
+    do_not_specialize_on_alignment=["Count", "KS", "OS"],
+)
 def _decode_selected_candidates(
     Keys,
     Output,
     Width: tl.constexpr,
-    Count: tl.constexpr,
-    KS: tl.constexpr,
-    OS: tl.constexpr,
+    Count,
+    KS,
+    OS,
     OCOL: tl.constexpr,
     B: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    col = tl.program_id(1) * B + tl.arange(0, B)
+    row = tl.program_id(0).to(tl.int64)
+    col = (tl.program_id(1) * B + tl.arange(0, B)).to(tl.int64)
     keys = tl.load(Keys + row * KS + col, col < Count, other=-9223372036854775808)
     ids = 0xFFFFFFFF - (keys & 0xFFFFFFFF)
     ids = tl.where(keys != -9223372036854775808, ids, -1)
@@ -180,9 +200,9 @@ def _gather_local_dcp_scores_kernel(
     ).to(tl.int64)
     column = local
     if has_offsets:
-        column += tl.load(
-            row_starts + row64 * starts_stride, mask=mask, other=0
-        ).to(tl.int64)
+        column += tl.load(row_starts + row64 * starts_stride, mask=mask, other=0).to(
+            tl.int64
+        )
     valid = mask & (local >= 0) & (column >= 0) & (column < width)
     score = tl.load(
         logits + row64 * logits_stride0 + column * logits_stride1,

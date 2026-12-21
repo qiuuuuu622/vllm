@@ -173,6 +173,8 @@ class _WarmupBlockIds:
             num_committable_ssm_kv_blocks(model_runner) or 0,
         ][:num_pools]
         self._num_allocated = [0] * num_pools
+        self._high_water = [0] * num_pools
+        self._free_ids: list[list[int]] = [[] for _ in range(num_pools)]
 
     def _blocks_per_pool(self, block_counts: Sequence[int]) -> list[int]:
         per_pool = [0] * len(self._capacities)
@@ -212,11 +214,38 @@ class _WarmupBlockIds:
             return tuple([0] * num_blocks for num_blocks in block_counts)
         block_ids = []
         for pool_id, num_blocks in zip(self._pool_ids, block_counts):
-            start = self._num_allocated[pool_id]
-            self._num_allocated[pool_id] += num_blocks
-            assert self._num_allocated[pool_id] < self._capacities[pool_id]
-            block_ids.append(list(range(1 + start, 1 + start + num_blocks)))
+            free_pool = self._free_ids[pool_id]
+            reused = min(num_blocks, len(free_pool))
+            ids: list[int] = []
+            if reused:
+                ids.extend(free_pool[-reused:])
+                del free_pool[-reused:]
+            fresh = num_blocks - reused
+            if fresh:
+                start = self._num_allocated[pool_id]
+                self._num_allocated[pool_id] += fresh
+                assert self._num_allocated[pool_id] < self._capacities[pool_id]
+                self._high_water[pool_id] = max(
+                    self._high_water[pool_id], self._num_allocated[pool_id]
+                )
+                ids.extend(range(1 + start, 1 + start + fresh))
+            block_ids.append(ids)
         return tuple(block_ids)
+
+    def free(self, block_ids_per_group: Sequence[Sequence[int]]) -> None:
+        """Recycle block IDs released by finished synthetic requests."""
+        if self.writes_to_null_block:
+            return
+        for pool_id, ids in zip(self._pool_ids, block_ids_per_group):
+            for bid in ids:
+                if bid > 0:
+                    self._free_ids[pool_id].append(bid)
+
+    def touched_block_ids(self, pool_id: int = 0) -> list[int]:
+        """Non-null block IDs allocated from `pool_id` across this warmup."""
+        if self.writes_to_null_block or pool_id >= len(self._high_water):
+            return []
+        return list(range(1, 1 + self._high_water[pool_id]))
 
 
 @contextmanager
@@ -595,9 +624,7 @@ def run_kv_cache_sizing_warmup(
     if model_runner.is_encoder_decoder:
         return
     if envs.VLLM_FAST_TUNE_WARMUP:
-        logger.info(
-            "Skipping KV cache sizing warmup (VLLM_FAST_TUNE_WARMUP=1)"
-        )
+        logger.info("Skipping KV cache sizing warmup (VLLM_FAST_TUNE_WARMUP=1)")
         return
     mixed_start = time.perf_counter()
     # Profiling skipped attention; measure it on the largest possible step,
@@ -675,21 +702,27 @@ def warmup_kernels(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
-) -> None:
+) -> bool:
     """Run scheduler-realistic prefill and decode steps to JIT compile kernels.
 
     We must call the provided worker's execute_model for pipeline parallel
     coordination. With JIT warmup, serving-shaped steps follow, and the
     Triton specializations and GEMV row counts their batches can move to are
     compiled after them.
+
+    Returns True when `run_serving_warmup` was skipped solely because the
+    pre-extension KV/SSM block budget was too small (so extensible KV cache
+    workers can run it immediately after `extend_kv_cache` before arming
+    `jit_monitor`).
     """
+    from vllm.v1.worker.gpu.residual_jit_warmup import (
+        warm_residual_serving_triton_kernels,
+    )
     from vllm.v1.worker.gpu.serving_warmup import run_serving_warmup
 
     jit_warmup = model_runner.vllm_config.kernel_config.enable_jit_warmup
     fast_tune_warmup = envs.VLLM_FAST_TUNE_WARMUP
-    skip_triton_spec = (
-        fast_tune_warmup or envs.VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP
-    )
+    skip_triton_spec = fast_tune_warmup or envs.VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP
     if fast_tune_warmup:
         logger.info(
             "Fast tuning warmup enabled (VLLM_FAST_TUNE_WARMUP=1): "
@@ -705,6 +738,7 @@ def warmup_kernels(
         enabled=jit_warmup and HAS_TRITON and not skip_triton_spec
     )
     serving_s = 0.0
+    serving_deferred = False
     with _fixed_draft_counts(model_runner), recorder:
         sampling_start = time.perf_counter()
         if fast_tune_warmup:
@@ -737,11 +771,19 @@ def warmup_kernels(
             greedy_s = time.perf_counter() - greedy_start
         if jit_warmup and not fast_tune_warmup:
             serving_start = time.perf_counter()
-            run_serving_warmup(model_runner, worker_execute_model, worker_sample_tokens)
+            model_runner._serving_warmup_skipped_for_kv_blocks = False  # type: ignore[attr-defined]
+            serving_ok = run_serving_warmup(
+                model_runner, worker_execute_model, worker_sample_tokens
+            )
+            serving_deferred = (not serving_ok) and (
+                getattr(model_runner, "_serving_warmup_skipped_for_kv_blocks", False)
+                is True
+            )
             serving_s = time.perf_counter() - serving_start
         if not fast_tune_warmup:
             _warmup_bf16_sampler_and_rejection_kernels(model_runner)
             _warmup_boundary_cache_loaders(model_runner)
+            warm_residual_serving_triton_kernels(model_runner)
     variants_start = time.perf_counter()
     num_triton = recorder.compile(_tp_all_gather() if recorder.enabled else None)
     if not fast_tune_warmup:
@@ -750,8 +792,14 @@ def warmup_kernels(
     decode_gemv = sys.modules.get("vllm.model_executor.kernels.linear.decode_gemv")
     if jit_warmup and not fast_tune_warmup and decode_gemv is not None:
         num_gemv = decode_gemv.warm_decode_gemv_rows()
-    num_lmhead = _warmup_bf16_lm_head_kernels() if jit_warmup else 0
-    num_gate = _warmup_sm120_gate_kernels(model_runner) if jit_warmup else 0
+    num_lmhead = (
+        _warmup_bf16_lm_head_kernels() if jit_warmup and not fast_tune_warmup else 0
+    )
+    num_gate = (
+        _warmup_sm120_gate_kernels(model_runner)
+        if jit_warmup and not fast_tune_warmup
+        else 0
+    )
     logger.info(
         "Scheduled warmup: sampling %.2f s, greedy %.2f s, serving %.2f s, "
         "specializations %.2f s (%d Triton, %d GEMV, %d SM120-LMHead, "
@@ -773,6 +821,54 @@ def warmup_kernels(
     )
     if acceptance_estimator is not None:
         acceptance_estimator.warmup()
+    return serving_deferred
+
+
+@torch.inference_mode()
+def run_deferred_serving_warmup(
+    model_runner: GPUModelRunner,
+    worker_execute_model: Callable[[SchedulerOutput], Any],
+    worker_sample_tokens: Callable[[GrammarOutput | None], Any],
+) -> bool:
+    """Run serving-shaped warmup once `extend_kv_cache` commits final blocks.
+
+    Executes BEFORE `activate_jit_monitor()` arms so attention, DCP all2all,
+    Mamba checkpoint, and Top-P/rejection Triton specializations that could not
+    fit in the bootstrap extensible KV cache compile during startup instead of
+    on the first live inference request.
+    """
+    from vllm.v1.worker.gpu.residual_jit_warmup import (
+        warm_residual_serving_triton_kernels,
+    )
+    from vllm.v1.worker.gpu.serving_warmup import run_serving_warmup
+
+    jit_warmup = model_runner.vllm_config.kernel_config.enable_jit_warmup
+    fast_tune_warmup = envs.VLLM_FAST_TUNE_WARMUP
+    if not jit_warmup or fast_tune_warmup:
+        return False
+    skip_triton_spec = envs.VLLM_SKIP_TRITON_SPECIALIZATION_WARMUP
+    recorder = TritonLaunchRecorder(enabled=HAS_TRITON and not skip_triton_spec)
+    start = time.perf_counter()
+    with _fixed_draft_counts(model_runner), recorder:
+        ran = run_serving_warmup(
+            model_runner,
+            worker_execute_model,
+            worker_sample_tokens,
+            shrink_context_to_fit=True,
+        )
+        warm_residual_serving_triton_kernels(model_runner)
+    serving_s = time.perf_counter() - start
+    spec_start = time.perf_counter()
+    num_triton = recorder.compile(_tp_all_gather() if recorder.enabled else None)
+    logger.info(
+        "Post-extend deferred serving warmup (%s): serving %.2f s, "
+        "specializations %.2f s (%d Triton compiled)",
+        "ok" if ran else "skipped",
+        serving_s,
+        time.perf_counter() - spec_start,
+        num_triton,
+    )
+    return ran
 
 
 def _warmup_bf16_lm_head_kernels() -> int:

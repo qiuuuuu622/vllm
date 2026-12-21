@@ -104,8 +104,10 @@ class KimiK3ForConditionalGeneration(
 
         multimodal_config = model_config.multimodal_config
         assert multimodal_config is not None
-        self.use_data_parallel = is_vit_use_data_parallel(
-            config.vision_config.num_attention_heads
+        self.use_data_parallel = (
+            False
+            if multimodal_config.get_limit_per_prompt("image") == 0
+            else is_vit_use_data_parallel(config.vision_config.num_attention_heads)
         )
         self.hidden_size = config.text_config.hidden_size
         self.device = current_platform.current_device()

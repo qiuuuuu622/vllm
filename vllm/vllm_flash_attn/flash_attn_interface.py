@@ -480,7 +480,12 @@ def flash_attn_varlen_func(
                 for t in (q_descale, k_descale, v_descale)
             )
 
+        from vllm.vllm_flash_attn._cute_aux_patch import (
+            ensure_fa4_aux_data_jit_argument,
+        )
         from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd
+
+        ensure_fa4_aux_data_jit_argument()
 
         # SM90 d512 accepts native FP16/BF16 Q and paged E4M3 K/V.
         # It uses compensated FP8 MMA with FP32 running accumulation.
@@ -556,10 +561,15 @@ def compile_flash_attn_varlen_func_from_specs(
         raise NotImplementedError("FA4 compile-only wrapper does not support dropout")
     del deterministic
 
+    from vllm.vllm_flash_attn._cute_aux_patch import (
+        ensure_fa4_aux_data_jit_argument,
+    )
     from vllm.vllm_flash_attn.cute.interface import (
         _flash_attn_fwd,
         _make_compile_only_tensor_spec,
     )
+
+    ensure_fa4_aux_data_jit_argument()
 
     real_window_size: tuple[int, int]
     if window_size is None:

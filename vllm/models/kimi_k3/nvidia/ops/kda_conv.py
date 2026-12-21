@@ -42,7 +42,20 @@ def _load_row(x_row, r, end, stride_x_token):
     return tl.load(x_row + r * stride_x_token, mask=r < end, other=0.0)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "num_seqs",
+        "search_steps",
+        "search_stride",
+        "stride_out_part",
+    ],
+    do_not_specialize_on_alignment=[
+        "num_seqs",
+        "search_steps",
+        "search_stride",
+        "stride_out_part",
+    ],
+)
 def _packed_causal_conv1d_fwd_kernel(
     x_ptr,  # (tokens, dim) channel-contiguous, any row stride
     w_ptr,  # (dim, 4), FP32

@@ -69,38 +69,41 @@ def _warm_attn_res(worker: Worker) -> None:
     dtype = worker.model_config.dtype
     device = torch.device("cuda")
     eps = float(config.rms_norm_eps)
-    prefix = torch.zeros((1, hidden_size), dtype=dtype, device=device)
-    delta = torch.zeros_like(prefix)
-    blocks = torch.zeros(
-        (1, max_blocks, hidden_size),
-        dtype=dtype,
-        device=device,
-    )
     norm_weight = torch.zeros(hidden_size, dtype=dtype, device=device)
     qk_weight = torch.zeros_like(norm_weight)
     output_norm_weight = torch.zeros_like(norm_weight)
 
-    for (
-        num_blocks,
-        has_delta,
-        block_write_idx,
-        apply_output_norm,
-    ) in schedule_warmup_items_for_rank(
-        get_attn_res_triton_warmup_profiles(max_blocks),
-        weight_fn=estimate_shape_compile_weight,
-    ):
-        attn_res(
-            prefix,
-            delta if has_delta else None,
-            blocks,
-            norm_weight,
-            qk_weight,
-            output_norm_weight if apply_output_norm else None,
-            num_blocks=num_blocks,
-            block_write_idx=block_write_idx,
-            eps=eps,
-            output_norm_eps=eps if apply_output_norm else 0.0,
+    # Warm M=1, non-pow2 unaligned tail M=33 (decode/chunked tail), and M=257
+    # (prefill BLOCK_L=1, num_warps=4 regime without %16 alignment).
+    for warm_m in (1, 33, 257):
+        prefix = torch.zeros((warm_m, hidden_size), dtype=dtype, device=device)
+        delta = torch.zeros_like(prefix)
+        blocks = torch.zeros(
+            (warm_m, max_blocks, hidden_size),
+            dtype=dtype,
+            device=device,
         )
+        for (
+            num_blocks,
+            has_delta,
+            block_write_idx,
+            apply_output_norm,
+        ) in schedule_warmup_items_for_rank(
+            get_attn_res_triton_warmup_profiles(max_blocks),
+            weight_fn=estimate_shape_compile_weight,
+        ):
+            attn_res(
+                prefix,
+                delta if has_delta else None,
+                blocks,
+                norm_weight,
+                qk_weight,
+                output_norm_weight if apply_output_norm else None,
+                num_blocks=num_blocks,
+                block_write_idx=block_write_idx,
+                eps=eps,
+                output_norm_eps=eps if apply_output_norm else 0.0,
+            )
 
     if (
         (
@@ -124,9 +127,7 @@ def _warm_attn_res(worker: Worker) -> None:
         p_pre = torch.zeros((prefill_m, hidden_size), dtype=dtype, device=device)
         d_pre = torch.zeros_like(p_pre)
         d2_pre = (
-            torch.zeros_like(p_pre)
-            if envs.VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD
-            else None
+            torch.zeros_like(p_pre) if envs.VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD else None
         )
         b_pre = torch.zeros(
             (prefill_m, max_blocks, hidden_size),
@@ -845,6 +846,48 @@ def _warm_rocm_sparse_mla_triton(worker: Worker) -> None:
             break
 
 
+def _warm_packed_kda_conv(
+    layer: KimiK3DeltaAttention, input_dtype: torch.dtype
+) -> None:
+    kv_cache = getattr(layer, "kv_cache", None)
+    part_dim = int(getattr(layer, "local_projection_size", 0) or 0)
+    if (
+        part_dim <= 0
+        or not isinstance(kv_cache, (list, tuple))
+        or len(kv_cache) < 1
+        or not isinstance(kv_cache[0], torch.Tensor)
+        or kv_cache[0].ndim != 3
+        or kv_cache[0].numel() == 0
+    ):
+        return
+    conv_cache = kv_cache[0]
+    width = int(conv_cache.shape[1])
+    state_len = int(conv_cache.shape[2])
+    if width != 3 * part_dim:
+        return
+
+    from vllm.models.kimi_k3.nvidia.ops.kda_conv import (
+        packed_causal_conv1d_fn,
+        packed_causal_conv1d_supported,
+    )
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    dev = conv_cache.device
+    scratch_conv = torch.zeros(
+        (2, width, state_len), dtype=conv_cache.dtype, device=dev
+    )
+    w_fp32 = torch.zeros((width, 4), dtype=torch.float32, device=dev)
+    x_probe = torch.zeros((5, width), dtype=input_dtype, device=dev)
+    if not packed_causal_conv1d_supported(x_probe, w_fp32, scratch_conv, part_dim):
+        return
+    qsl = torch.tensor([0, 2, 5], dtype=torch.int32, device=dev)
+    c_idx = torch.tensor([NULL_BLOCK_ID, 0], dtype=torch.int32, device=dev)
+    has_init = torch.tensor([False, True], dtype=torch.bool, device=dev)
+    packed_causal_conv1d_fn(
+        x_probe, w_fp32, None, scratch_conv, qsl, c_idx, has_init, part_dim
+    )
+
+
 @torch.inference_mode()
 def kimi_k3_triton_warmup(worker: Worker) -> None:
     """Warm Kimi-K3 Triton kernels reachable by this server."""
@@ -866,3 +909,4 @@ def kimi_k3_triton_warmup(worker: Worker) -> None:
     _warm_routed_norm_mxfp8(worker)
     _warm_situ_and_mul_mxfp8_swizzled(worker)
     _warm_recurrent_kda(layer, worker.model_config.dtype)
+    _warm_packed_kda_conv(layer, worker.model_config.dtype)

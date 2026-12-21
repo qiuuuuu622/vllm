@@ -707,6 +707,7 @@ def extend_kv_cache(
                 num_blocks,
             )
         kv_cache.commit(num_blocks, defragment=defragment, shrink=True)
+        kv_cache.warmup_committable_blocks = kv_cache.num_committed_blocks
         runner.kv_cache_config.num_blocks = kv_cache.num_committed_blocks
         logger.info(
             "Extended KV cache to %d blocks (%.2f GiB).",
@@ -726,6 +727,7 @@ def extend_kv_cache(
                 resolved_ssm_blocks,
             )
         ssm_kv_cache.commit(resolved_ssm_blocks, defragment=defragment, shrink=True)
+        ssm_kv_cache.warmup_committable_blocks = ssm_kv_cache.num_committed_blocks
         runner.kv_cache_config.ssm_num_blocks = ssm_kv_cache.num_committed_blocks
         logger.info(
             "Extended decoupled SSM state pool to %d slots (%.2f GiB).",
