@@ -395,6 +395,18 @@ def load_model_snapshot(
             "without LoRA"
         )
     root = envs.VLLM_WEIGHT_SNAPSHOT_DIR
+    if envs.VLLM_WEIGHT_SNAPSHOT_VRAM_SOCKET:
+        from vllm.model_executor.model_loader.weight_snapshot_vram import (
+            load_model_vram_snapshot,
+        )
+
+        vram_model = load_model_vram_snapshot(
+            loader, config, model_config, prefix, role=role
+        )
+        if vram_model is not None:
+            return vram_model
+        if not root:
+            return loader.load_model(config, model_config, prefix)
     assert root is not None
     world = get_world_group()
     source = model_config.model_weights or model_config.model

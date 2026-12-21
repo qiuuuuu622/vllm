@@ -503,6 +503,7 @@ def _register_processed_tensors(
             raise RuntimeError(f"Cached tensor {name} has no matching module")
         module._parameters.pop(leaf, None)
         module._buffers.pop(leaf, None)
+        module.__dict__.pop(leaf, None)
         if is_param:
             obj: torch.Tensor = (
                 tensor

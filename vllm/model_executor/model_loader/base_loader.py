@@ -44,6 +44,12 @@ class BaseModelLoader(ABC):
     def get_external_weight_memory(self, vllm_config: VllmConfig) -> int:
         """Get weights memory from external process;
         0 when the weights are not external."""
+        if envs.VLLM_WEIGHT_SNAPSHOT_VRAM_SOCKET:
+            from vllm.model_executor.model_loader.weight_snapshot_vram import (
+                query_vram_snapshot_memory,
+            )
+
+            return query_vram_snapshot_memory(vllm_config)
         return 0
 
     @abstractmethod

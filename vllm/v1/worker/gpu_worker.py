@@ -661,7 +661,23 @@ class Worker(WorkerBase):
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 
-        if self._external_weight_charges.fallback_bytes:
+        if self._external_weight_charges.evicted_bytes:
+            evicted = self._external_weight_charges.evicted_bytes
+            self._external_weight_charges.evicted_bytes = 0
+            self.init_snapshot.free_memory += evicted
+            self.init_snapshot.non_torch_memory = max(
+                0, self.init_snapshot.non_torch_memory - evicted
+            )
+            if hasattr(self, "init_free_memory"):
+                self.init_free_memory += evicted
+            self.requested_memory = self._resolve_requested_memory()
+            logger.info(
+                "Updated engine memory budget after VRAM snapshot eviction "
+                "(+%s GiB free): %s GiB",
+                format_gib(evicted),
+                format_gib(self.requested_memory),
+            )
+        elif self._external_weight_charges.fallback_bytes:
             self.requested_memory = self._resolve_requested_memory()
             logger.info(
                 "Updated engine memory budget after disk fallback: %s GiB",

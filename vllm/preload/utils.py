@@ -34,6 +34,7 @@ class ExternalWeightCharges:
     """Track a worker's external weight charges and those freed by disk fallback."""
 
     fallback_bytes: int = field(default=0, init=False)
+    evicted_bytes: int = field(default=0, init=False)
     _charges: dict[str, int] = field(default_factory=dict, init=False)
 
     @property
@@ -63,6 +64,12 @@ def record_external_weight_charge(socket_path: str, memory_bytes: int) -> None:
 def record_external_weight_fallback(socket_path: str) -> None:
     if accounting := _active_external_weight_charges.get():
         accounting.fallback_bytes += accounting._charges.pop(socket_path, 0)
+
+
+def record_external_weight_eviction(socket_path: str, evicted_bytes: int) -> None:
+    if accounting := _active_external_weight_charges.get():
+        charged = accounting._charges.pop(socket_path, 0)
+        accounting.evicted_bytes += charged if charged > 0 else evicted_bytes
 
 
 DaemonRole = Literal["target", "draft"]

@@ -43,7 +43,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
     mxfp4_quantize,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 
 # MXFP4 block size (elements per shared e8m0 scale), same as the checkpoint
 # and MoE oracle paths.
@@ -89,6 +89,15 @@ class Mxfp4OnlineLinearMethod(OnlineLinearBase, InputHadamardFusable):
     activation_quant_key: "QuantKey | None" = kMxfp4Dynamic
     accepts_activation_override = True
 
+    @property
+    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+        kernel = getattr(self, "kernel", None)
+        return (
+            self.requantization_source is None
+            and kernel is not None
+            and getattr(kernel, "supports_pre_processed_weights", False)
+        )
+
     def __init__(self, activation_quant_key: "QuantKey | None" = kMxfp4Dynamic):
         super().__init__()
         self.activation_quant_key = self.resolve_activation_quant_key(
@@ -126,6 +135,16 @@ class Mxfp4OnlineLinearMethod(OnlineLinearBase, InputHadamardFusable):
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:
+        if is_weights_pre_processed():
+            if not self.supports_pre_processed_weights:
+                raise RuntimeError(
+                    "Online MXFP4 backend cannot use pre-processed weights"
+                )
+            layer.input_scale = None
+            self.kernel.restore_pre_processed_weights(layer)
+            layer._already_called_process_weights_after_loading = True
+            return
+
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
 
@@ -332,6 +351,16 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:
+        if is_weights_pre_processed():
+            if not self.supports_pre_processed_weights:
+                raise RuntimeError(
+                    "Online MXFP4 backend cannot use pre-processed weights"
+                )
+            layer.input_scale = None
+            self.kernel.restore_pre_processed_weights(layer)
+            layer._already_called_process_weights_after_loading = True
+            return
+
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
 

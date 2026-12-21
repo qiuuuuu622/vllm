@@ -152,7 +152,7 @@ def get_model(
     loader = get_model_loader(load_config or vllm_config.load_config)
     if model_config is None:
         model_config = vllm_config.model_config
-    if envs.VLLM_WEIGHT_SNAPSHOT_DIR:
+    if envs.VLLM_WEIGHT_SNAPSHOT_VRAM_SOCKET or envs.VLLM_WEIGHT_SNAPSHOT_DIR:
         from vllm.model_executor.model_loader.weight_snapshot import load_model_snapshot
 
         return load_model_snapshot(loader, vllm_config, model_config, prefix)
