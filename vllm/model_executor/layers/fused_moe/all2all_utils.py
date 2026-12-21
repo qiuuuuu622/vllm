@@ -260,6 +260,97 @@ def _plan_expert_pipeline_waves(
     return tuple(q + (1 if i < r else 0) for i in range(eff_waves))
 
 
+def _ep_disjoint_legacy_sm_floor_exceeded(
+    *,
+    wave_global_counts: tuple[int, ...],
+    disjoint_req: tuple[int, int],
+    capacity: int,
+    dispatch_dtype: str,
+    comm_mode: str | None,
+    dispatch_mode: str | None,
+    combine_mode: str | None,
+    combine_reduction: str | None,
+) -> tuple[str, int, tuple[int, ...], int] | None:
+    """Check whether N-wave expert-pipeline legacy expert-tiled kernels require
+    more SMs than a hardware-aligned disjoint ``(disp_sms, comb_sms)`` GreenCtx.
+
+    Mirrors ``FlashInferRdmaAll2AllManager._build_config``:
+    - Combine enforces ``ceil(E / sms) < 15`` on waves ``0..N-2`` when combine
+      runs in legacy mode with a non-``nvfp4_local_partial*`` reduction.
+    - Dispatch uses rank-packet (exempt from the legacy SM floor) only for
+      ``fp8``/``mxfp8`` in legacy mode with ``capacity > 32``. When
+      ``capacity <= 32`` (low-cap non-rank-packet fallback) or using other
+      dispatch dtypes in legacy mode, dispatch falls back to expert-tiled
+      legacy and enforces the same floor across all waves (except ``mxfp8``
+      with ``comm_mode="auto"``, ``dispatch_mode=None``, ``capacity <= 32``,
+      which ``_build_config`` promotes to ``"coalesced"``).
+
+    Returns ``(op, min_sms, checked_counts, partition_sms)`` if exceeded, else
+    ``None``.
+    """
+    comm_mode_raw = (comm_mode or "auto").strip().lower() or "auto"
+    effective_comm_mode = "legacy" if comm_mode_raw == "auto" else comm_mode_raw
+    disp_mode_override = (dispatch_mode or "").strip().lower() or None
+    comb_mode_override = (combine_mode or "").strip().lower() or None
+    combine_red = (combine_reduction or "").strip().lower()
+
+    comb_mode_eff = comb_mode_override or effective_comm_mode
+    combine_legacy_tiled = comb_mode_eff in (
+        "",
+        "auto",
+        "legacy",
+    ) and combine_red not in (
+        "nvfp4_local_partial",
+        "nvfp4_local_partial_planned",
+    )
+    if combine_legacy_tiled and len(wave_global_counts) >= 2:
+        comb_counts = tuple(wave_global_counts[:-1])
+        min_legacy_comb_sms = max(
+            (
+                cuda_green_ctx.min_comm_sms_for_rdma_legacy(e)
+                for e in comb_counts
+                if e >= 2
+            ),
+            default=0,
+        )
+        if min_legacy_comb_sms > disjoint_req[1]:
+            return ("combine", min_legacy_comb_sms, comb_counts, disjoint_req[1])
+
+    opaque_small_cap = (
+        dispatch_dtype == "mxfp8"
+        and capacity <= 32
+        and comm_mode_raw == "auto"
+        and disp_mode_override is None
+    )
+    disp_mode_eff = (
+        "coalesced"
+        if opaque_small_cap
+        else (disp_mode_override or effective_comm_mode)
+    )
+    dispatch_rank_packet = (
+        dispatch_dtype in ("fp8", "mxfp8")
+        and disp_mode_eff == "legacy"
+        and capacity > 32
+    )
+    dispatch_legacy_tiled = (
+        disp_mode_eff in ("", "auto", "legacy") and not dispatch_rank_packet
+    )
+    if dispatch_legacy_tiled and len(wave_global_counts) >= 1:
+        disp_counts = tuple(wave_global_counts)
+        min_legacy_disp_sms = max(
+            (
+                cuda_green_ctx.min_comm_sms_for_rdma_legacy(e)
+                for e in disp_counts
+                if e >= 2
+            ),
+            default=0,
+        )
+        if min_legacy_disp_sms > disjoint_req[0]:
+            return ("dispatch", min_legacy_disp_sms, disp_counts, disjoint_req[0])
+
+    return None
+
+
 def maybe_make_prepare_finalize(
     moe: FusedMoEConfig,
     quant_config: FusedMoEQuantConfig | None,
@@ -871,50 +962,54 @@ def maybe_make_prepare_finalize(
                             ep_green_req,
                         )
                         disjoint_req = None
-                    legacy_comb_floor_downgraded = False
-                    if disjoint_req is not None:
-                        _combine_red = (
-                            envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION or ""
-                        ).strip().lower()
-                        _combine_mode_eff = (
-                            envs.VLLM_FLASHINFER_RDMA_COMBINE_MODE or ""
-                        ).strip().lower() or (
-                            envs.VLLM_FLASHINFER_RDMA_COMM_MODE or ""
-                        ).strip().lower()
-                        _combine_legacy_tiled = (
-                            _combine_mode_eff in ("", "auto", "legacy")
-                            and _combine_red
-                            not in (
-                                "nvfp4_local_partial",
-                                "nvfp4_local_partial_planned",
-                            )
+                    legacy_floor_downgraded = False
+                    if (
+                        disjoint_req is not None
+                        and want_ep_disjoint_comm_ctx
+                        and not want_hybrid_disjoint_comm_ctx
+                    ):
+                        _legacy_floor_hit = _ep_disjoint_legacy_sm_floor_exceeded(
+                            wave_global_counts=wave_global_counts,
+                            disjoint_req=disjoint_req,
+                            capacity=capacity,
+                            dispatch_dtype=dispatch_dtype,
+                            comm_mode=envs.VLLM_FLASHINFER_RDMA_COMM_MODE,
+                            dispatch_mode=envs.VLLM_FLASHINFER_RDMA_DISPATCH_MODE,
+                            combine_mode=envs.VLLM_FLASHINFER_RDMA_COMBINE_MODE,
+                            combine_reduction=envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION,
                         )
-                        if (
-                            want_ep_disjoint_comm_ctx
-                            and not want_hybrid_disjoint_comm_ctx
-                            and _combine_legacy_tiled
-                            and len(wave_global_counts) >= 2
-                        ):
-                            _min_legacy_comb_sms = max(
-                                cuda_green_ctx.min_comm_sms_for_rdma_legacy(e)
-                                for e in wave_global_counts[:-1]
-                            )
-                            if _min_legacy_comb_sms > disjoint_req[1]:
-                                logger.warning_once(
-                                    "N-wave expert pipeline legacy combine SM floor "
-                                    "(%d SMs for wave_global_counts=%s, "
-                                    "combine_reduction=%s) exceeds disjoint comb "
-                                    "GreenCtx (%d SMs); using shared %d-SM comm "
-                                    "GreenCtx instead of disjoint %s.",
-                                    _min_legacy_comb_sms,
-                                    wave_global_counts[:-1],
-                                    _combine_red or "default",
-                                    disjoint_req[1],
-                                    ep_green_req,
-                                    disjoint_req,
+                        if _legacy_floor_hit is not None:
+                            (
+                                _floor_op,
+                                _floor_min_sms,
+                                _floor_counts,
+                                _floor_part_sms,
+                            ) = _legacy_floor_hit
+                            logger.warning_once(
+                                "N-wave expert pipeline legacy %s SM floor "
+                                "(%d SMs for wave_global_counts=%s, "
+                                "capacity=%d, dispatch_dtype=%s, "
+                                "combine_reduction=%s) exceeds disjoint %s "
+                                "GreenCtx (%d SMs); using shared %d-SM comm "
+                                "GreenCtx instead of disjoint %s.",
+                                _floor_op,
+                                _floor_min_sms,
+                                _floor_counts,
+                                capacity,
+                                dispatch_dtype,
+                                (
+                                    envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION or ""
                                 )
-                                disjoint_req = None
-                                legacy_comb_floor_downgraded = True
+                                .strip()
+                                .lower()
+                                or "default",
+                                _floor_op,
+                                _floor_part_sms,
+                                ep_green_req,
+                                disjoint_req,
+                            )
+                            disjoint_req = None
+                            legacy_floor_downgraded = True
                     if disjoint_req is not None:
                         ep_green_ctx = (
                             cuda_green_ctx.maybe_create_comm_compute_green_ctx(
@@ -923,7 +1018,7 @@ def maybe_make_prepare_finalize(
                                 force_enable=True,
                             )
                         )
-                    elif not exact_asym_clamped and not legacy_comb_floor_downgraded:
+                    elif not exact_asym_clamped and not legacy_floor_downgraded:
                         logger.warning_once(
                             "Cannot partition comm GreenCtx (%d SMs, disp=%s, "
                             "comb=%s) into two hardware-aligned disjoint comm "

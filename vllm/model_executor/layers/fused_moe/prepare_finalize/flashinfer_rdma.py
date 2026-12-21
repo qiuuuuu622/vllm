@@ -91,7 +91,7 @@ _ADAPTIVE_CHUNK_ALIGNMENT = 128
 # simultaneous SM co-residency across all ranks (zero AB-BA deadlock).
 _PCIE_IPC_MAX_BLOCKS = 64
 _DEFAULT_1WAVE_SP_COMBINE_SMS = 64
-_DEFAULT_1WAVE_SP_DISPATCH_SMS = 48
+_DEFAULT_1WAVE_SP_DISPATCH_SMS = 30
 
 
 def resolve_1wave_shared_overlap_mode(raw: str | None = None) -> str:
@@ -2749,23 +2749,29 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             # the SM120 188-SM budget (`<= 124` SMs) conservatively.
             device_sms = 188
         if op == "combine":
+            multi_cta_per_sm = (
+                getattr(buf, "combine_reduction", None)
+                in _NVFP4_LOCAL_PARTIAL_REDUCTIONS
+            )
+            # `_NVFP4_LOCAL_PARTIAL_REDUCTIONS` combine kernels launch up to
+            # 4 CTAs/SM (`__launch_bounds__(256, 4)`), which hardware spreads
+            # round-robin across SMs unless confined by a GreenCtx.
+            raw_worst_case_sms = (
+                min(256, sms_budget * 4) if multi_cta_per_sm else sms_budget
+            )
             if green_ctx_sms is not None and green_ctx_sms > 0:
-                worst_case_sms = min(sms_budget, green_ctx_sms)
+                worst_case_sms = min(raw_worst_case_sms, green_ctx_sms)
             else:
-                multi_cta_per_sm = (
-                    getattr(buf, "combine_reduction", None)
-                    in _NVFP4_LOCAL_PARTIAL_REDUCTIONS
-                )
-                worst_case_sms = (
-                    min(256, sms_budget * 2) if multi_cta_per_sm else sms_budget
-                )
+                worst_case_sms = min(device_sms, raw_worst_case_sms)
         else:
+            # `dispatch_channels_rank_packet` launches up to 4 CTAs/SM
+            # (`__launch_bounds__(256, 4)`), which hardware spreads
+            # round-robin across SMs unless confined by a GreenCtx.
+            raw_worst_case_sms = min(256, sms_budget * 4)
             if green_ctx_sms is not None and green_ctx_sms > 0:
-                worst_case_sms = min(sms_budget, green_ctx_sms)
+                worst_case_sms = min(raw_worst_case_sms, green_ctx_sms)
             else:
-                # Rank-packet dispatch can pack >=2 CTAs/SM which hardware
-                # spreads round-robin across SMs.
-                worst_case_sms = min(256, sms_budget * 2)
+                worst_case_sms = min(device_sms, raw_worst_case_sms)
         return (worst_case_sms + _PCIE_IPC_MAX_BLOCKS) <= device_sms
 
     def supports_sync_single_launch(self) -> bool:

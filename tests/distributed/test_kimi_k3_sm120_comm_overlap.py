@@ -762,6 +762,10 @@ def test_expert_pipeline_sp_sharded_shared_overlap_sm_guards() -> None:
             "torch": fake_torch,
             "dbo_enabled": lambda: dbo_state[0],
             "_PCIE_IPC_MAX_BLOCKS": 64,
+            "_NVFP4_LOCAL_PARTIAL_REDUCTIONS": (
+                "nvfp4_local_partial",
+                "nvfp4_local_partial_planned",
+            ),
             "logger": SimpleNamespace(
                 warning_once=lambda msg, *a: warnings.append(msg % a if a else msg)
             ),
@@ -824,11 +828,19 @@ def test_expert_pipeline_sp_sharded_shared_overlap_sm_guards() -> None:
     pf_green = _FakePF(allow_sp=True, disp_sms=64, green_sms=32)
     assert pf_green.supports_sp_sharded_shared_overlap() is True
 
-    # Opt-in ON + no GreenCtx + 24 dispatch SMs -> 2*24 + 64 = 112 <= 188 -> True.
+    # Opt-in ON + no GreenCtx + 24 dispatch SMs -> 4*24 + 64 = 160 <= 188 -> True.
     pf_capped = _FakePF(allow_sp=True, disp_sms=24, green_sms=None)
     assert pf_capped.supports_sp_sharded_shared_overlap() is True
 
-    # Opt-in ON + no GreenCtx + 64 dispatch SMs -> 2*64 + 64 = 192 > 188 -> False!
+    # Opt-in ON + no GreenCtx + 31 dispatch SMs -> 4*31 + 64 = 188 <= 188 -> True.
+    pf_edge_safe = _FakePF(allow_sp=True, disp_sms=31, green_sms=None)
+    assert pf_edge_safe.supports_sp_sharded_shared_overlap() is True
+
+    # Opt-in ON + no GreenCtx + 32 dispatch SMs -> 4*32 + 64 = 192 > 188 -> False!
+    pf_edge_unsafe = _FakePF(allow_sp=True, disp_sms=32, green_sms=None)
+    assert pf_edge_unsafe.supports_sp_sharded_shared_overlap() is False
+
+    # Opt-in ON + no GreenCtx + 64 dispatch SMs -> min(188, 4*64) + 64 > 188 -> False!
     pf_unsafe = _FakePF(allow_sp=True, disp_sms=64, green_sms=None)
     assert pf_unsafe.supports_sp_sharded_shared_overlap() is False
     assert warnings, "Unsafe SM budget should emit a warning_once diagnostic"

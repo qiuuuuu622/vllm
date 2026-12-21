@@ -11,7 +11,7 @@ Verifies:
    new/modified paths).
 2. `all2all_utils.py` 1-wave wiring for `"combine"` (uncontended full-SM
    dispatch + auto-capped `combine_num_sms=64` + optional comm-only GreenCtx)
-   and `"split"` (auto-capped `dispatch_num_sms=48` + `combine_num_sms=64` +
+   and `"split"` (auto-capped `dispatch_num_sms=30` + `combine_num_sms=64` +
    explicit overrides) plus mutual exclusion with expert/chunk pipelines & DBO.
 3. Deadlock-freedom SM co-residency guard
    (`_comm_op_safe_for_sp_collective_overlap`): guarantees
@@ -561,7 +561,7 @@ def test_all2all_utils_combine_only_mode_wiring(
 def test_all2all_utils_split_mode_dispatch_sms_and_mutual_exclusion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # MODE=split auto-caps dispatch=48 and combine=64.
+    # MODE=split auto-caps dispatch=30 and combine=64.
     pf_split, handles_split, _ = _run_all2all_utils_1wave(
         monkeypatch,
         overlap_mode_env="split",
@@ -633,19 +633,34 @@ def test_all2all_utils_split_mode_dispatch_sms_and_mutual_exclusion(
         ("combine", 124, "fp32", None, True),
         ("combine", 125, "fp32", None, False),
         ("combine", 180, "fp32", None, False),
-        # Multi-CTA nvfp4_local_partial combine: 2 CTAs/SM unless GreenCtx-confined
+        # Multi-CTA nvfp4_local_partial combine: 4 CTAs/SM
+        # (__launch_bounds__(256, 4)) unless GreenCtx-confined -> <= 31 SMs safe
+        ("combine", 31, "nvfp4_local_partial", None, True),
+        ("combine", 32, "nvfp4_local_partial", None, False),
+        ("combine", 60, "nvfp4_local_partial", None, False),
         ("combine", 64, "nvfp4_local_partial", None, False),
-        ("combine", 60, "nvfp4_local_partial", None, True),
+        ("combine", 31, "nvfp4_local_partial_planned", None, True),
+        ("combine", 32, "nvfp4_local_partial_planned", None, False),
         ("combine", 64, "nvfp4_local_partial", 64, True),
-        # Dispatch rank-packet (2 CTAs/SM spread round-robin): <= 62 SMs safe
+        ("combine", 64, "nvfp4_local_partial", 124, True),
+        ("combine", 64, "nvfp4_local_partial", 128, False),
+        ("combine", 40, "nvfp4_local_partial", 140, False),
+        # Dispatch rank-packet (4 CTAs/SM spread round-robin): <= 31 SMs safe
         ("dispatch", None, "fp32", None, False),
         ("dispatch", 0, "fp32", None, False),
-        ("dispatch", 32, "fp32", None, True),
-        ("dispatch", 48, "fp32", None, True),
-        ("dispatch", 60, "fp32", None, True),
-        ("dispatch", 62, "fp32", None, True),
+        ("dispatch", 24, "fp32", None, True),
+        ("dispatch", 30, "fp32", None, True),
+        ("dispatch", 31, "fp32", None, True),
+        ("dispatch", 32, "fp32", None, False),
+        ("dispatch", 48, "fp32", None, False),
+        ("dispatch", 60, "fp32", None, False),
+        ("dispatch", 62, "fp32", None, False),
         ("dispatch", 64, "fp32", None, False),
         ("dispatch", 188, "fp32", None, False),
+        ("dispatch", 64, "fp32", 32, True),
+        ("dispatch", 64, "fp32", 124, True),
+        ("dispatch", 64, "fp32", 128, False),
+        ("dispatch", 40, "fp32", 140, False),
     ],
 )
 def test_sp_collective_sm_coresidency_deadlock_guard(
@@ -825,7 +840,7 @@ def _build_decode_overlap_harness(
     allow_sp_sharded: bool = True,
     shard_sequence_parallel: bool = True,
     use_sp_ag_mxfp8: bool = False,
-    dispatch_num_sms: int | None = 48,
+    dispatch_num_sms: int | None = _DEFAULT_1WAVE_SP_DISPATCH_SMS,
     combine_num_sms: int | None = 64,
     separate_combine_stream: bool = False,
     combine_green_sms: int | None = None,
@@ -1327,7 +1342,7 @@ def test_e2e_split_sp_sharded_timeline_and_zero_ulp_parity(
     use_sp_ag_mxfp8: bool,
 ) -> None:
     """`MODE=split` with `shard_sp_shared_expert=True` and safe SM caps
-    (`DISPATCH_SMS=48`, `COMBINE_SMS=64`) splits SP-sharded `shared_experts`
+    (`DISPATCH_SMS=30`, `COMBINE_SMS=64`) splits SP-sharded `shared_experts`
     into Phase 1 (`sp_all_gather + gate_up + act` || `dispatch`) and Phase 2
     (`down_proj + sp_reduce_scatter` || `combine`)."""
     num_tokens = 8
@@ -1397,7 +1412,7 @@ def test_e2e_split_sp_sharded_timeline_and_zero_ulp_parity(
         allow_sp_sharded=True,
         shard_sequence_parallel=True,
         use_sp_ag_mxfp8=use_sp_ag_mxfp8,
-        dispatch_num_sms=48,
+        dispatch_num_sms=_DEFAULT_1WAVE_SP_DISPATCH_SMS,
         combine_num_sms=64,
     )
     cand_routed = cand.kernel.apply(
@@ -1746,7 +1761,9 @@ def test_cudagraph_warmup_capture_parity_sp_sharded(
         allow_sp_sharded=True,
         shard_sequence_parallel=True,
         use_sp_ag_mxfp8=True,
-        dispatch_num_sms=48 if overlap_mode == "split" else None,
+        dispatch_num_sms=(
+            _DEFAULT_1WAVE_SP_DISPATCH_SMS if overlap_mode == "split" else None
+        ),
         combine_num_sms=64,
     )
 
