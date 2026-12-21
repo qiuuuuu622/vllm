@@ -114,6 +114,7 @@ from vllm.model_executor.models.kimi_k25_vit import (
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     is_pp_missing_parameter,
@@ -780,17 +781,13 @@ class KimiMLP(nn.Module):
                 and int(getattr(padded_k_weight, "padded_in_features", 0))
                 == self._down_proj_padded_k
             )
-            if (
-                swizzled_mxfp8_in_features(
-                    self.down_proj,
-                    allow_flashinfer_cutlass=allow_flashinfer_cutlass,
-                )
-                is not None
-                or (
-                    packed_down is not None
-                    and type(down_kernel) is B12xMxfp8LinearKernel
-                    and padded_ok
-                )
+            if swizzled_mxfp8_in_features(
+                self.down_proj,
+                allow_flashinfer_cutlass=allow_flashinfer_cutlass,
+            ) is not None or (
+                packed_down is not None
+                and type(down_kernel) is B12xMxfp8LinearKernel
+                and padded_ok
             ):
                 self.down_proj.prequantized_input = True
                 self._can_fuse_down_proj_mxfp8 = True
@@ -1616,9 +1613,7 @@ class KimiMoE(nn.Module):
                 if self.enable_eplb
                 else 0
             )
-            self.n_physical_experts = (
-                self.n_logical_experts + self.n_redundant_experts
-            )
+            self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
             self.experts = FusedMoEFactory(
                 shared_experts=self.shared_experts,
                 num_experts=num_experts,
@@ -1704,10 +1699,7 @@ class KimiMoE(nn.Module):
         self.routed_expert_down_proj.prequantized_input = True
         self._can_down_proj_mxfp8_input = True
 
-        if (
-            self.shared_experts is None
-            or self.shared_experts.shard_sequence_parallel
-        ):
+        if self.shared_experts is None or self.shared_experts.shard_sequence_parallel:
             return
         shared_gate_up = self.shared_experts.gate_up_proj
         shared_in_feat = swizzled_mxfp8_in_features(
@@ -3127,9 +3119,7 @@ class KimiDecoderLayer(nn.Module):
                     shared_humming_mxfp8,
                     prefix_sum,
                     residual,
-                ) = self._post_attn_norm_dual_mxfp8(
-                    hidden_states, residual, prefix_sum
-                )
+                ) = self._post_attn_norm_dual_mxfp8(hidden_states, residual, prefix_sum)
                 hidden_states = self.mlp(
                     hidden_states,
                     prequantized_mxfp8=shared_mxfp8,
@@ -3141,9 +3131,7 @@ class KimiDecoderLayer(nn.Module):
                         hidden_states, residual, prefix_sum, fuse_mxfp8=True
                     )
                 )
-                hidden_states = self.mlp(
-                    hidden_states, prequantized_mxfp8=shared_mxfp8
-                )
+                hidden_states = self.mlp(hidden_states, prequantized_mxfp8=shared_mxfp8)
             return hidden_states, prefix_sum, residual
 
         hidden_states, prefix_sum, residual = self._post_attn_norm(
@@ -4092,8 +4080,10 @@ class KimiK3ForConditionalGeneration(
 
         multimodal_config = model_config.multimodal_config
         assert multimodal_config is not None
-        self.use_data_parallel = is_vit_use_data_parallel(
-            config.vision_config.num_attention_heads
+        self.use_data_parallel = (
+            False
+            if multimodal_config.get_limit_per_prompt("image") == 0
+            else is_vit_use_data_parallel(config.vision_config.num_attention_heads)
         )
         self.hidden_size = config.text_config.hidden_size
         self.device = current_platform.current_device()
@@ -4114,32 +4104,33 @@ class KimiK3ForConditionalGeneration(
                     device=self.device, dtype=model_config.dtype
                 )
 
-            vision_attn = self.vision_tower.encoder.blocks[0].attn
-            if vision_attn.is_flash_attn_backend and vision_attn._fa_version == 4:
-                from vllm.models.kimi_k3.nvidia.ops.vision_fa4_warmup import (
-                    KimiK3VisionFA4WarmupConfig,
-                    register_kimi_k3_vision_fa4_warmup,
-                )
-
-                merge_height, merge_width = config.vision_config.merge_kernel_size
-                mm_config = model_config.get_multimodal_config()
-                assert mm_config is not None
-                register_kimi_k3_vision_fa4_warmup(
-                    KimiK3VisionFA4WarmupConfig(
-                        num_heads=vision_attn.num_heads,
-                        head_dim=vision_attn.head_size,
-                        dtype=vision_attn.dtype,
-                        max_batch_size=(
-                            vllm_config.scheduler_config.max_num_seqs
-                            * mm_config.get_limit_per_prompt("image")
-                        ),
-                        max_seqlen=(
-                            vllm_config.scheduler_config.max_num_encoder_input_tokens
-                            * merge_height
-                            * merge_width
-                        ),
+            if not isinstance(self.vision_tower, StageMissingLayer):
+                vision_attn = self.vision_tower.encoder.blocks[0].attn
+                if vision_attn.is_flash_attn_backend and vision_attn._fa_version == 4:
+                    from vllm.models.kimi_k3.nvidia.ops.vision_fa4_warmup import (
+                        KimiK3VisionFA4WarmupConfig,
+                        register_kimi_k3_vision_fa4_warmup,
                     )
-                )
+
+                    merge_height, merge_width = config.vision_config.merge_kernel_size
+                    mm_config = model_config.get_multimodal_config()
+                    assert mm_config is not None
+                    register_kimi_k3_vision_fa4_warmup(
+                        KimiK3VisionFA4WarmupConfig(
+                            num_heads=vision_attn.num_heads,
+                            head_dim=vision_attn.head_size,
+                            dtype=vision_attn.dtype,
+                            max_batch_size=(
+                                vllm_config.scheduler_config.max_num_seqs
+                                * mm_config.get_limit_per_prompt("image")
+                            ),
+                            max_seqlen=(
+                                vllm_config.scheduler_config.max_num_encoder_input_tokens
+                                * merge_height
+                                * merge_width
+                            ),
+                        )
+                    )
 
             self.mm_projector = KimiK25MultiModalProjector(
                 config=config.vision_config,

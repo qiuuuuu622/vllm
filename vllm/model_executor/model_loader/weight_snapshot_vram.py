@@ -94,6 +94,20 @@ def _vram_chunk_bytes() -> int:
     return max(MIN_CHUNK_BYTES, min(mb << 20, MAX_CHUNK_BYTES))
 
 
+def _vram_ignore_code_hash() -> bool:
+    """Whether VRAM slab lookup matches on weight-shaping `norm_identity`.
+
+    Defaults to `True` for GPU-resident VRAM slabs so unrelated Python edits in
+    `vllm` never evict and cold-reload a populated multi-hundred-GiB weight
+    slab; set `VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH=0` for strict code-hash
+    matching.
+    """
+    raw = os.environ.get("VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 def _charge_key(socket_path: str, gpu_key: str, role: str) -> str:
     return f"vram_snapshot:{socket_path}:{gpu_key}:{role}"
 
@@ -770,10 +784,8 @@ def load_model_vram_snapshot(
         config, model_config, source, role, prefix, get_tp_group().world_size
     )
     key = identity_key(identity)
-    ignore_code = envs.VLLM_WEIGHT_SNAPSHOT_IGNORE_CODE_HASH
-    norm_identity = (
-        orthogonal_env_normalized_identity(identity) if ignore_code else None
-    )
+    slab_norm_identity = orthogonal_env_normalized_identity(identity)
+    norm_identity = slab_norm_identity if _vram_ignore_code_hash() else None
     read_only = envs.VLLM_WEIGHT_SNAPSHOT_VRAM_READONLY
     gpu_uuid, device_index = _current_gpu_identity()
 
@@ -815,6 +827,7 @@ def load_model_vram_snapshot(
     all_hit = all_reduce_int(world.cpu_group, int(hit), ReduceOp.MIN) == 1
     if all_hit:
         assert hit_resp is not None
+        exact_key_hit = hit_resp.get("cache_key") == key
         start = time.perf_counter()
         manifest = hit_resp["manifest"]
         chunk_sizes = [int(s) for s in hit_resp["chunk_sizes"]]
@@ -825,6 +838,8 @@ def load_model_vram_snapshot(
             cpu_fd = hit_fds.pop()
         slab: VramMappedSlab | None = None
         base_u8: torch.Tensor | None = None
+        rebuilt_model: nn.Module | None = None
+        rebuild_err: Exception | None = None
         try:
             if chunk_sizes:
                 slab = VramMappedSlab.from_fds(
@@ -844,7 +859,7 @@ def load_model_vram_snapshot(
             )
             cpu_base_u8 = _map_cpu_memfd(cpu_fd, cpu_memfd_size, pin=any_pinned)
             cpu_fd = None
-            model = _build_model_from_vram_slab(
+            rebuilt_model = _build_model_from_vram_slab(
                 config,
                 model_config,
                 prefix,
@@ -854,6 +869,19 @@ def load_model_vram_snapshot(
                 cpu_base_u8,
                 loader,
             )
+        except Exception as exc:
+            close_fds_quietly(hit_fds)
+            hit_fds = []
+            if cpu_fd is not None:
+                close_fds_quietly([cpu_fd])
+                cpu_fd = None
+            if slab is not None:
+                with contextlib.suppress(BaseException):
+                    slab.close()
+                slab = None
+            if exact_key_hit:
+                raise
+            rebuild_err = exc
         except BaseException:
             close_fds_quietly(hit_fds)
             if cpu_fd is not None:
@@ -862,16 +890,41 @@ def load_model_vram_snapshot(
                 with contextlib.suppress(BaseException):
                     slab.close()
             raise
-        logger.info(
-            "VRAM weight snapshot %s HIT: mapped %.2f GiB (%d chunks, %s) "
-            "zero-copy in %.3f s",
-            role,
-            int(hit_resp["aligned_total_bytes"]) / (1 << 30),
-            len(chunk_sizes),
-            "PROT_READ" if read_only else "PROT_READWRITE",
-            time.perf_counter() - start,
+
+        all_rebuilt = (
+            True
+            if exact_key_hit
+            else all_reduce_int(
+                world.cpu_group, int(rebuilt_model is not None), ReduceOp.MIN
+            )
+            == 1
         )
-        return model
+        if all_rebuilt and rebuilt_model is not None:
+            logger.info(
+                "VRAM weight snapshot %s HIT: mapped %.2f GiB (%d chunks, %s) "
+                "zero-copy in %.3f s",
+                role,
+                int(hit_resp["aligned_total_bytes"]) / (1 << 30),
+                len(chunk_sizes),
+                "PROT_READ" if read_only else "PROT_READWRITE",
+                time.perf_counter() - start,
+            )
+            return rebuilt_model
+
+        if rebuilt_model is not None:
+            del rebuilt_model
+        if slab is not None:
+            with contextlib.suppress(BaseException):
+                slab.close()
+            slab = None
+        miss_reason = f"layout_changed_after_code_edit ({rebuild_err})"
+        if world.rank == 0:
+            logger.warning(
+                "VRAM weight snapshot %s norm_identity hit could not rebuild "
+                "current model layout (%s); evicting slab and cold-reloading",
+                role,
+                rebuild_err,
+            )
 
     # Not every rank hit: close any FDs received by hitting ranks immediately.
     close_fds_quietly(hit_fds)
@@ -1004,7 +1057,7 @@ def load_model_vram_snapshot(
             device_index=device_index,
             role=role,
             cache_key=key,
-            norm_identity=norm_identity,
+            norm_identity=slab_norm_identity,
             total_bytes=plan.total_gpu_bytes,
             chunk_bytes=_vram_chunk_bytes(),
         )

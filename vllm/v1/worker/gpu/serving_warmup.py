@@ -27,6 +27,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.warmup import (
     _run_step,
@@ -82,6 +83,7 @@ def plan_serving_warmup(
     block_size: int,
     token_parallel_min_tokens: int = 0,
     prefill_only: bool = False,
+    max_context: int = _MAX_CONTEXT,
 ) -> ServingWarmupPlan | None:
     """Size the steps, or None if the runner cannot hold them.
 
@@ -142,7 +144,7 @@ def plan_serving_warmup(
     context = min(
         max_model_len - 1 - hit_query + replay_window,
         max_model_len // 2,
-        _MAX_CONTEXT,
+        max_context,
     )
     context -= context % block_size
     min_chunk = 2 if prefill_only else 1
@@ -243,6 +245,7 @@ class _Req:
     replay_start: int = 0
     drafts: bool = False
     blocks: list[int] = field(default_factory=list)
+    held_block_ids: list[list[int]] = field(default_factory=list)
     sampling_params: SamplingParams | None = None
 
 
@@ -250,6 +253,8 @@ def run_serving_warmup(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
+    *,
+    shrink_context_to_fit: bool = False,
 ) -> bool:
     """Prefill the decode rows (one over a long context), then run a small
     mixed step, a first chunk above the CUDA graph sizes, and a full-budget
@@ -262,6 +267,7 @@ def run_serving_warmup(
     token-parallel thresholds, and the full-budget continuation plus prefix-hit
     step (split by DBO when enabled).
     """
+    model_runner._serving_warmup_skipped_for_kv_blocks = False  # type: ignore[attr-defined]
     vllm_config = model_runner.vllm_config
     groups = model_runner.kv_cache_config.kv_cache_groups
     if (
@@ -282,7 +288,9 @@ def run_serving_warmup(
     spec_config = model_runner.speculative_config
     parallel_config = vllm_config.parallel_config
     num_spec_tokens = 0 if prefill_only else vllm_config.num_scheduled_spec_tokens
-    plan = plan_serving_warmup(
+    replay_window = max(group.prefix_replay_tokens for group in groups)
+    max_block_size = max(group.block_size for group in groups)
+    plan_kwargs: dict[str, Any] = dict(
         max_num_tokens=model_runner.max_num_tokens,
         max_num_reqs=model_runner.max_num_reqs,
         max_model_len=model_runner.max_model_len,
@@ -292,92 +300,198 @@ def run_serving_warmup(
         min_split_tokens=parallel_config.dbo_prefill_token_threshold
         if parallel_config.use_ubatching
         else 0,
-        replay_window=max(group.prefix_replay_tokens for group in groups),
-        block_size=max(group.block_size for group in groups),
+        replay_window=replay_window,
+        block_size=max_block_size,
         token_parallel_min_tokens=_token_parallel_min_tokens(
             model_runner, prefill_only
         ),
         prefill_only=prefill_only,
     )
+    plan = plan_serving_warmup(**plan_kwargs)
     if plan is None:
         logger.info("Skipping serving-shaped warmup: the runner cannot hold it.")
         return False
 
-    small = _Req("_serving_warmup_small_", prompt_len=plan.small_prompt)
-    chunked = _Req(
-        "_serving_warmup_chunked_", prompt_len=plan.first_chunk + plan.second_chunk
+    stochastic_params = (
+        None
+        if prefill_only
+        else SamplingParams(
+            max_tokens=_DECODE_STEPS + 1,
+            temperature=0.6,
+            top_p=0.9,
+            watermarking=False,
+        )
     )
-    hit_start = plan.context - plan.replay_window
-    hit = _Req(
-        "_serving_warmup_hit_",
-        prompt_len=hit_start + plan.hit_query,
-        computed=hit_start,
-        replay_start=hit_start if plan.replay_window else 0,
-    )
-    if prefill_only:
-        step_sequence: list[
-            tuple[list[tuple[_Req, int]], list[tuple[_Req, int]], tuple[_Req, ...]]
-        ] = [
-            ([(small, small.prompt_len)], [], ()),
-            ([(chunked, plan.first_chunk)], [], (small,)),
-            ([(hit, plan.hit_query)], [(chunked, plan.second_chunk)], ()),
-        ]
-        cleanup_reqs: tuple[_Req, ...] = (chunked, hit)
-        final_tokens = [req.prompt_len for req in (small, chunked, hit)]
-    else:
+    block_count = _warmup_block_counter(model_runner)
+
+    def _build_steps(
+        cur_plan: ServingWarmupPlan,
+    ) -> tuple[
+        list[tuple[list[tuple[_Req, int]], list[tuple[_Req, int]], tuple[_Req, ...]]],
+        tuple[_Req, ...],
+        _Req,
+    ]:
+        small = _Req("_serving_warmup_small_", prompt_len=cur_plan.small_prompt)
+        chunked = _Req(
+            "_serving_warmup_chunked_",
+            prompt_len=cur_plan.first_chunk + cur_plan.second_chunk,
+        )
+        hit_start = cur_plan.context - cur_plan.replay_window
+        hit = _Req(
+            "_serving_warmup_hit_",
+            prompt_len=hit_start + cur_plan.hit_query,
+            computed=hit_start,
+            replay_start=hit_start if cur_plan.replay_window else 0,
+        )
+        if prefill_only:
+            seq: list[
+                tuple[list[tuple[_Req, int]], list[tuple[_Req, int]], tuple[_Req, ...]]
+            ] = [
+                ([(small, small.prompt_len)], [], ()),
+                ([(chunked, cur_plan.first_chunk)], [], (small,)),
+                ([(hit, cur_plan.hit_query)], [(chunked, cur_plan.second_chunk)], ()),
+            ]
+            return seq, (chunked, hit), chunked
+
         decodes = [
             _Req(f"_serving_warmup_decode_{i}_", prompt_len=2, drafts=i == 0 and n > 1)
-            for i, n in enumerate(plan.decode_lens)
+            for i, n in enumerate(cur_plan.decode_lens)
         ]
-        decodes[0].prompt_len = plan.context + 2
-        decodes[0].computed = plan.context
-        decode_rows = list(zip(decodes, plan.decode_lens))
+        decodes[0].prompt_len = cur_plan.context + 2
+        decodes[0].computed = cur_plan.context
+        if stochastic_params is not None and len(decodes) >= 2:
+            decodes[-1].sampling_params = stochastic_params
+        decode_rows = list(zip(decodes, cur_plan.decode_lens))
         spec_rows, plain_rows = decode_rows[:1], decode_rows[1:]
         cold_chunks = [
-            plan.uniform_total - sum(n for _, n in rows)
+            cur_plan.uniform_total - sum(n for _, n in rows)
             for rows in (spec_rows, plain_rows)
         ]
         cold = _Req("_serving_warmup_cold_", prompt_len=sum(cold_chunks))
-        step_sequence = [
+        seq = [
             ([(req, req.prompt_len - req.computed) for req in decodes], [], ()),
             ([(small, small.prompt_len)], decode_rows, ()),
-            ([(chunked, plan.first_chunk)], decode_rows, (small,)),
-            ([(hit, plan.hit_query)], [*decode_rows, (chunked, plan.second_chunk)], ()),
+            ([(chunked, cur_plan.first_chunk)], decode_rows, (small,)),
+            (
+                [(hit, cur_plan.hit_query)],
+                [*decode_rows, (chunked, cur_plan.second_chunk)],
+                (),
+            ),
             # Uniform decode rows, with drafts and without, beside a cold prompt.
             ([(cold, cold_chunks[0])], spec_rows, (chunked, hit)),
             ([], [*plain_rows, (cold, cold_chunks[1])], ()),
         ]
-        cleanup_reqs = (*decodes, cold)
-        final_tokens = [
-            req.prompt_len + _DECODE_STEPS * n
-            for req, n in zip(decodes, plan.decode_lens)
-        ] + [req.prompt_len for req in (small, chunked, hit, cold)]
+        return seq, (*decodes, cold), chunked
 
-    block_count = _warmup_block_counter(model_runner)
-    required = [
-        sum(block_count(num_tokens, group) for num_tokens in final_tokens)
-        for group in groups
-    ]
+    def _peak_required_blocks(
+        seq: list[
+            tuple[list[tuple[_Req, int]], list[tuple[_Req, int]], tuple[_Req, ...]]
+        ],
+    ) -> list[int]:
+        live: dict[str, list[int]] = {}
+        sim_computed: dict[str, int] = {}
+        peak = [0] * len(groups)
+        for new, cached, finished in seq:
+            for fin_req in finished:
+                live.pop(fin_req.req_id, None)
+            for req, query in (*cached, *new):
+                after = sim_computed.get(req.req_id, req.computed) + query
+                sim_computed[req.req_id] = after
+                live[req.req_id] = [block_count(after, group) for group in groups]
+            for g_idx in range(len(groups)):
+                peak[g_idx] = max(
+                    peak[g_idx],
+                    sum(counts[g_idx] for counts in live.values()),
+                )
+        return peak
+
+    step_sequence, cleanup_reqs, chunked = _build_steps(plan)
+    required = _peak_required_blocks(step_sequence)
     blocks = _WarmupBlockIds(model_runner)
+    if blocks.num_reqs_fitting(required) < 1 and shrink_context_to_fit:
+        min_ctx = replay_window + max_block_size
+        min_ctx += (-min_ctx) % max_block_size
+        lo_units = min_ctx // max_block_size
+        hi_units = plan.context // max_block_size
+        best_plan: ServingWarmupPlan | None = None
+        best_seq = step_sequence
+        best_cleanup = cleanup_reqs
+        best_chunked = chunked
+        best_req = required
+        while lo_units <= hi_units:
+            mid_units = (lo_units + hi_units) // 2
+            cand_plan = plan_serving_warmup(
+                **plan_kwargs, max_context=mid_units * max_block_size
+            )
+            if cand_plan is None:
+                lo_units = mid_units + 1
+                continue
+            cand_seq, cand_cleanup, cand_chunked = _build_steps(cand_plan)
+            cand_req = _peak_required_blocks(cand_seq)
+            if blocks.num_reqs_fitting(cand_req) >= 1:
+                best_plan = cand_plan
+                best_seq = cand_seq
+                best_cleanup = cand_cleanup
+                best_chunked = cand_chunked
+                best_req = cand_req
+                lo_units = mid_units + 1
+            else:
+                hi_units = mid_units - 1
+        if best_plan is not None:
+            logger.info(
+                "Shrank serving-shaped warmup context from %d to %d tokens "
+                "to fit extended KV/SSM block pools.",
+                plan.context,
+                best_plan.context,
+            )
+            plan = best_plan
+            step_sequence = best_seq
+            cleanup_reqs = best_cleanup
+            chunked = best_chunked
+            required = best_req
+
     if blocks.num_reqs_fitting(required) < 1:
+        model_runner._serving_warmup_skipped_for_kv_blocks = True  # type: ignore[attr-defined]
         logger.info("Skipping serving-shaped warmup: too few KV blocks.")
         return False
     blocks.ensure(1, required)
     sampling_params = SamplingParams(
         max_tokens=1 if prefill_only else _DECODE_STEPS + 1, temperature=0.0
     )
+    enable_pc = bool(
+        getattr(
+            getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False
+        )
+    )
+    mamba_ckpt_groups: list[tuple[int, int]] = []
+    if enable_pc and not blocks.writes_to_null_block:
+        for g_idx, group in enumerate(groups):
+            params = getattr(group.manager_config, "params", None)
+            if isinstance(params, MambaManager.Params) and params.enable_prefix_caching:
+                mamba_ckpt_groups.append((g_idx, int(group.block_size)))
 
     def grow(req: _Req, num_tokens: int) -> tuple[list[int], ...]:
         counts = [block_count(num_tokens, group) for group in groups]
         held = req.blocks or [0] * len(groups)
         req.blocks = counts
-        return blocks.alloc([count - num for count, num in zip(counts, held)])
+        newly_alloc = blocks.alloc([count - num for count, num in zip(counts, held)])
+        if not req.held_block_ids:
+            req.held_block_ids = [list(ids) for ids in newly_alloc]
+        else:
+            for g_idx, ids in enumerate(newly_alloc):
+                req.held_block_ids[g_idx].extend(ids)
+        return newly_alloc
 
     def step(
         new: list[tuple[_Req, int]],
         cached: list[tuple[_Req, int]],
         finished: tuple[_Req, ...] = (),
     ) -> None:
+        for fin_req in finished:
+            if fin_req.held_block_ids:
+                blocks.free(fin_req.held_block_ids)
+                fin_req.held_block_ids = []
+                fin_req.blocks = []
         output = SchedulerOutput.make_empty()
         output.num_spec_tokens_to_schedule = num_spec_tokens
         output.finished_req_ids = {req.req_id for req in finished}
@@ -405,6 +519,27 @@ def run_serving_warmup(
                     replay_start=req.replay_start,
                 )
             )
+            if (
+                mamba_ckpt_groups
+                and req.req_id == chunked.req_id
+                and req.computed == 0
+                and query >= max(bs for _, bs in mamba_ckpt_groups)
+            ):
+                ckpts: dict[int, dict[str, tuple[int, int]]] = {}
+                for g_idx, g_bs in mamba_ckpt_groups:
+                    full_blocks = query // g_bs
+                    if (
+                        full_blocks >= 1
+                        and len(req.held_block_ids[g_idx]) >= full_blocks
+                    ):
+                        ckpts[g_idx] = {
+                            req.req_id: (
+                                full_blocks * g_bs,
+                                req.held_block_ids[g_idx][full_blocks - 1],
+                            )
+                        }
+                if ckpts:
+                    output.mamba_prefill_checkpoints = ckpts
         # Cached rows precede new rows so equal-sized prefill-only continuations
         # and prefix hits keep the continuation first and the hit in the second
         # microbatch after stable sorting.
@@ -430,6 +565,11 @@ def run_serving_warmup(
     if model_runner.speculator is not None:
         model_runner.speculator.reset_state()
     if model_runner.kv_block_zeroer is not None:
-        model_runner.kv_block_zeroer.zero_block_ids([0])
+        zero_ids = (
+            [0, *blocks.touched_block_ids(0)]
+            if shrink_context_to_fit and not blocks.writes_to_null_block
+            else [0]
+        )
+        model_runner.kv_block_zeroer.zero_block_ids(zero_ids)
     _warmup_mm_encoder(model_runner)
     return True

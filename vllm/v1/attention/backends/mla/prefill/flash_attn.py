@@ -17,11 +17,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.warmup.jit_warmup import (
     VllmJitKernel,
     WarmupIntRange,
+    is_pure_decode_kv_consumer,
     zip_inputs,
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.fa_utils import (
-    compile_flash_attn_varlen_func_from_specs,
     get_flash_attn_version,
     is_flash_attn_varlen_func_available,
 )
@@ -39,8 +39,12 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 
 if is_flash_attn_varlen_func_available():
-    from vllm.v1.attention.backends.fa_utils import flash_attn_varlen_func
+    from vllm.v1.attention.backends.fa_utils import (
+        compile_flash_attn_varlen_func_from_specs,
+        flash_attn_varlen_func,
+    )
 else:
+    compile_flash_attn_varlen_func_from_specs = None  # type: ignore[assignment]
     flash_attn_varlen_func = None  # type: ignore[assignment]
 
 
@@ -209,6 +213,9 @@ class FA4MLAPrefillKernel(VllmJitKernel["FA4MLAPrefillKernel.CompileKey"]):
                 to the target model's full-attention config.
 
         """
+        if is_pure_decode_kv_consumer(vllm_config):
+            return []
+
         from vllm.model_executor.layers.attention.mla_attention import (
             get_mla_dims,
         )
@@ -422,6 +429,8 @@ class FA4SplitKVCombineKernel(VllmJitKernel["FA4SplitKVCombineKernel.CompileKey"
         vllm_config: "VllmConfig",
         layer_configs: "Sequence[FA4MLALayerConfig]",
     ) -> list[CompileKey]:
+        if is_pure_decode_kv_consumer(vllm_config):
+            return []
         dtype = vllm_config.model_config.dtype
         if dtype not in FA4_STANDARD_DTYPES:
             dtype = torch.bfloat16
@@ -556,6 +565,7 @@ class FlashAttnPrefillBackend(MLAPrefillBackend):
         if (
             vllm_config.kernel_config.enable_jit_warmup
             and self.vllm_flash_attn_version == 4
+            and not is_pure_decode_kv_consumer(vllm_config)
         ):
             layer_configs = self.fa4_warmup_layer_configs()
             _FA4_MLA_PREFILL_KERNEL.register_warmup(

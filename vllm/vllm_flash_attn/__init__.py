@@ -20,15 +20,22 @@ if os.path.islink(_cute_dir) and "flash_attn" not in sys.modules:
     _fa_mod.__spec__.submodule_search_locations = _fa_mod.__path__
     sys.modules["flash_attn"] = _fa_mod
 
+from vllm.vllm_flash_attn._cute_aux_patch import (  # noqa: E402
+    ensure_fa4_aux_data_jit_argument,
+)
 from vllm.vllm_flash_attn.flash_attn_interface import (  # noqa: E402
     FA2_AVAILABLE,
     FA3_AVAILABLE,
+    FA4_AVAILABLE,
     compile_flash_attn_varlen_func_from_specs,
     fa_version_unsupported_reason,
     flash_attn_varlen_func,
     get_scheduler_metadata,
     is_fa_version_supported,
 )
+
+if FA4_AVAILABLE:
+    ensure_fa4_aux_data_jit_argument()
 
 if not (FA2_AVAILABLE or FA3_AVAILABLE):
     raise ImportError(

@@ -980,6 +980,16 @@ def _same_registration(
     ) and all(_same_value(left_kwargs[k], right_kwargs[k]) for k in left_kwargs)
 
 
+def is_pure_decode_kv_consumer(vllm_config: Any) -> bool:
+    """True when `vllm_config` is a disaggregated pure-Decode `kv_consumer`."""
+    kv_tc = getattr(vllm_config, "kv_transfer_config", None)
+    return bool(
+        kv_tc is not None
+        and getattr(kv_tc, "is_kv_consumer", False) is True
+        and getattr(kv_tc, "is_kv_producer", False) is not True
+    )
+
+
 class JitWarmupRegistry:
     """Collect and compile JIT kernels selected during runner setup."""
 
@@ -1062,8 +1072,14 @@ class JitWarmupRegistry:
             compile_triton_warmup,
         )
 
+        pure_decode_consumer = is_pure_decode_kv_consumer(self.vllm_config)
         kernel_items: list[tuple[VllmJitKernel[Any], dict[Any, None]]] = []
         for kernel, registrations in self._registrations.items():
+            if pure_decode_consumer and kernel.__class__.__name__ in (
+                "FA4MLAPrefillKernel",
+                "FA4SplitKVCombineKernel",
+            ):
+                continue
             compile_keys: dict[Any, None] = {}
             for args, kwargs in registrations:
                 if (

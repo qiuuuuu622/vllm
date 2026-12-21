@@ -341,7 +341,10 @@ def _store_chunk_7168(
                 )
 
 
-@triton.jit(do_not_specialize=["num_tokens", "m_pad"])
+@triton.jit(
+    do_not_specialize=["num_tokens", "m_pad"],
+    do_not_specialize_on_alignment=["num_tokens", "m_pad"],
+)
 def _attn_res_7168_kernel(
     prefix_ptr,
     delta_ptr,
@@ -461,9 +464,9 @@ def _attn_res_7168_kernel(
             d0 = (
                 (
                     d0
-                    + tl.load(
-                        d2_base + 0 * 1024 + d, eviction_policy="evict_first"
-                    ).to(tl.float32)
+                    + tl.load(d2_base + 0 * 1024 + d, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
                 )
                 .to(elem_ty)
                 .to(tl.float32)
@@ -471,9 +474,9 @@ def _attn_res_7168_kernel(
             d1 = (
                 (
                     d1
-                    + tl.load(
-                        d2_base + 1 * 1024 + d, eviction_policy="evict_first"
-                    ).to(tl.float32)
+                    + tl.load(d2_base + 1 * 1024 + d, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
                 )
                 .to(elem_ty)
                 .to(tl.float32)
@@ -481,9 +484,9 @@ def _attn_res_7168_kernel(
             d2 = (
                 (
                     d2
-                    + tl.load(
-                        d2_base + 2 * 1024 + d, eviction_policy="evict_first"
-                    ).to(tl.float32)
+                    + tl.load(d2_base + 2 * 1024 + d, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
                 )
                 .to(elem_ty)
                 .to(tl.float32)
@@ -491,9 +494,9 @@ def _attn_res_7168_kernel(
             d3 = (
                 (
                     d3
-                    + tl.load(
-                        d2_base + 3 * 1024 + d, eviction_policy="evict_first"
-                    ).to(tl.float32)
+                    + tl.load(d2_base + 3 * 1024 + d, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
                 )
                 .to(elem_ty)
                 .to(tl.float32)
@@ -501,9 +504,9 @@ def _attn_res_7168_kernel(
             d4 = (
                 (
                     d4
-                    + tl.load(
-                        d2_base + 4 * 1024 + d, eviction_policy="evict_first"
-                    ).to(tl.float32)
+                    + tl.load(d2_base + 4 * 1024 + d, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
                 )
                 .to(elem_ty)
                 .to(tl.float32)
@@ -511,9 +514,9 @@ def _attn_res_7168_kernel(
             d5 = (
                 (
                     d5
-                    + tl.load(
-                        d2_base + 5 * 1024 + d, eviction_policy="evict_first"
-                    ).to(tl.float32)
+                    + tl.load(d2_base + 5 * 1024 + d, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
                 )
                 .to(elem_ty)
                 .to(tl.float32)
@@ -521,9 +524,9 @@ def _attn_res_7168_kernel(
             d6 = (
                 (
                     d6
-                    + tl.load(
-                        d2_base + 6 * 1024 + d, eviction_policy="evict_first"
-                    ).to(tl.float32)
+                    + tl.load(d2_base + 6 * 1024 + d, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
                 )
                 .to(elem_ty)
                 .to(tl.float32)
@@ -644,19 +647,178 @@ def _attn_res_7168_kernel(
 
     if APPLY_OUTPUT_NORM:
         out_sq = m0 * m0 + m1 * m1 + m2 * m2 + m3 * m3 + m4 * m4 + m5 * m5 + m6 * m6
-        out_rstd = tl.rsqrt(
-            tl.sum(out_sq, axis=0) * (1.0 / 7168.0) + output_norm_eps
-        )
+        out_rstd = tl.rsqrt(tl.sum(out_sq, axis=0) * (1.0 / 7168.0) + output_norm_eps)
     else:
         out_rstd = tl.full((), 1.0, tl.float32)
 
-    _store_chunk_7168(m0, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 0, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
-    _store_chunk_7168(m1, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 1, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
-    _store_chunk_7168(m2, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 2, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
-    _store_chunk_7168(m3, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 3, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
-    _store_chunk_7168(m4, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 4, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
-    _store_chunk_7168(m5, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 5, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
-    _store_chunk_7168(m6, out_rstd, output_norm_weight_ptr, output_ptr, codes_ptr, scales_ptr, linear_scales_ptr, row_idx, stride_output_m, m_tile, r4, r32, kt_local, k4, d, 6, APPLY_OUTPUT_NORM, FUSE_MXFP8, FUSE_HUMMING_SCALES, PACKED_MXFP8, WRITE_BF16_OUT, STRIDE_PACKED_U8)  # noqa: E501
+    _store_chunk_7168(
+        m0,
+        out_rstd,
+        output_norm_weight_ptr,
+        output_ptr,
+        codes_ptr,
+        scales_ptr,
+        linear_scales_ptr,
+        row_idx,
+        stride_output_m,
+        m_tile,
+        r4,
+        r32,
+        kt_local,
+        k4,
+        d,
+        0,
+        APPLY_OUTPUT_NORM,
+        FUSE_MXFP8,
+        FUSE_HUMMING_SCALES,
+        PACKED_MXFP8,
+        WRITE_BF16_OUT,
+        STRIDE_PACKED_U8,
+    )  # noqa: E501
+    _store_chunk_7168(
+        m1,
+        out_rstd,
+        output_norm_weight_ptr,
+        output_ptr,
+        codes_ptr,
+        scales_ptr,
+        linear_scales_ptr,
+        row_idx,
+        stride_output_m,
+        m_tile,
+        r4,
+        r32,
+        kt_local,
+        k4,
+        d,
+        1,
+        APPLY_OUTPUT_NORM,
+        FUSE_MXFP8,
+        FUSE_HUMMING_SCALES,
+        PACKED_MXFP8,
+        WRITE_BF16_OUT,
+        STRIDE_PACKED_U8,
+    )  # noqa: E501
+    _store_chunk_7168(
+        m2,
+        out_rstd,
+        output_norm_weight_ptr,
+        output_ptr,
+        codes_ptr,
+        scales_ptr,
+        linear_scales_ptr,
+        row_idx,
+        stride_output_m,
+        m_tile,
+        r4,
+        r32,
+        kt_local,
+        k4,
+        d,
+        2,
+        APPLY_OUTPUT_NORM,
+        FUSE_MXFP8,
+        FUSE_HUMMING_SCALES,
+        PACKED_MXFP8,
+        WRITE_BF16_OUT,
+        STRIDE_PACKED_U8,
+    )  # noqa: E501
+    _store_chunk_7168(
+        m3,
+        out_rstd,
+        output_norm_weight_ptr,
+        output_ptr,
+        codes_ptr,
+        scales_ptr,
+        linear_scales_ptr,
+        row_idx,
+        stride_output_m,
+        m_tile,
+        r4,
+        r32,
+        kt_local,
+        k4,
+        d,
+        3,
+        APPLY_OUTPUT_NORM,
+        FUSE_MXFP8,
+        FUSE_HUMMING_SCALES,
+        PACKED_MXFP8,
+        WRITE_BF16_OUT,
+        STRIDE_PACKED_U8,
+    )  # noqa: E501
+    _store_chunk_7168(
+        m4,
+        out_rstd,
+        output_norm_weight_ptr,
+        output_ptr,
+        codes_ptr,
+        scales_ptr,
+        linear_scales_ptr,
+        row_idx,
+        stride_output_m,
+        m_tile,
+        r4,
+        r32,
+        kt_local,
+        k4,
+        d,
+        4,
+        APPLY_OUTPUT_NORM,
+        FUSE_MXFP8,
+        FUSE_HUMMING_SCALES,
+        PACKED_MXFP8,
+        WRITE_BF16_OUT,
+        STRIDE_PACKED_U8,
+    )  # noqa: E501
+    _store_chunk_7168(
+        m5,
+        out_rstd,
+        output_norm_weight_ptr,
+        output_ptr,
+        codes_ptr,
+        scales_ptr,
+        linear_scales_ptr,
+        row_idx,
+        stride_output_m,
+        m_tile,
+        r4,
+        r32,
+        kt_local,
+        k4,
+        d,
+        5,
+        APPLY_OUTPUT_NORM,
+        FUSE_MXFP8,
+        FUSE_HUMMING_SCALES,
+        PACKED_MXFP8,
+        WRITE_BF16_OUT,
+        STRIDE_PACKED_U8,
+    )  # noqa: E501
+    _store_chunk_7168(
+        m6,
+        out_rstd,
+        output_norm_weight_ptr,
+        output_ptr,
+        codes_ptr,
+        scales_ptr,
+        linear_scales_ptr,
+        row_idx,
+        stride_output_m,
+        m_tile,
+        r4,
+        r32,
+        kt_local,
+        k4,
+        d,
+        6,
+        APPLY_OUTPUT_NORM,
+        FUSE_MXFP8,
+        FUSE_HUMMING_SCALES,
+        PACKED_MXFP8,
+        WRITE_BF16_OUT,
+        STRIDE_PACKED_U8,
+    )  # noqa: E501
 
 
 @triton.jit(do_not_specialize=["num_blocks", "block_write_idx"])
@@ -1218,7 +1380,10 @@ def _launch_sm120_decode_attn_res(
     )
 
 
-@triton.jit(do_not_specialize=["num_tokens", "m_pad"])
+@triton.jit(
+    do_not_specialize=["num_tokens", "m_pad"],
+    do_not_specialize_on_alignment=["num_tokens", "m_pad"],
+)
 def _attn_res_kernel(
     prefix_ptr,
     delta_ptr,
@@ -1275,10 +1440,7 @@ def _attn_res_kernel(
             r4 = (row_idx % 128) // 32
             r32 = row_idx % 32
             scale_offs = (
-                (m_tile * K_TILES + kt[:, None]) * 512
-                + r32 * 16
-                + r4 * 4
-                + k4[None, :]
+                (m_tile * K_TILES + kt[:, None]) * 512 + r32 * 16 + r4 * 4 + k4[None, :]
             )
             if row_idx >= num_tokens:
                 if row_idx < m_pad:
@@ -1951,9 +2113,7 @@ def attn_res_packed_mxfp8(
     if num_tokens == 0:
         return packed_i32, bf16_out
 
-    if _sm120_sp_ag_mxfp8_eligible(
-        prefix, delta, blocks, num_blocks, block_write_idx
-    ):
+    if _sm120_sp_ag_mxfp8_eligible(prefix, delta, blocks, num_blocks, block_write_idx):
         assert norm_weight.stride(-1) == 1
         assert qk_weight.stride(-1) == 1
         assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
