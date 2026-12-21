@@ -872,6 +872,50 @@ def maybe_make_prepare_finalize(
                             ep_green_req,
                         )
                         disjoint_req = None
+                    legacy_comb_floor_downgraded = False
+                    if disjoint_req is not None:
+                        _combine_red = (
+                            envs.VLLM_FLASHINFER_RDMA_COMBINE_REDUCTION or ""
+                        ).strip().lower()
+                        _combine_mode_eff = (
+                            envs.VLLM_FLASHINFER_RDMA_COMBINE_MODE or ""
+                        ).strip().lower() or (
+                            envs.VLLM_FLASHINFER_RDMA_COMM_MODE or ""
+                        ).strip().lower()
+                        _combine_legacy_tiled = (
+                            _combine_mode_eff in ("", "auto", "legacy")
+                            and _combine_red
+                            not in (
+                                "nvfp4_local_partial",
+                                "nvfp4_local_partial_planned",
+                            )
+                        )
+                        if (
+                            want_ep_disjoint_comm_ctx
+                            and not want_hybrid_disjoint_comm_ctx
+                            and _combine_legacy_tiled
+                            and len(wave_global_counts) >= 2
+                        ):
+                            _min_legacy_comb_sms = max(
+                                cuda_green_ctx.min_comm_sms_for_rdma_legacy(e)
+                                for e in wave_global_counts[:-1]
+                            )
+                            if _min_legacy_comb_sms > disjoint_req[1]:
+                                logger.warning_once(
+                                    "N-wave expert pipeline legacy combine SM floor "
+                                    "(%d SMs for wave_global_counts=%s, "
+                                    "combine_reduction=%s) exceeds disjoint comb "
+                                    "GreenCtx (%d SMs); using shared %d-SM comm "
+                                    "GreenCtx instead of disjoint %s.",
+                                    _min_legacy_comb_sms,
+                                    wave_global_counts[:-1],
+                                    _combine_red or "default",
+                                    disjoint_req[1],
+                                    ep_green_req,
+                                    disjoint_req,
+                                )
+                                disjoint_req = None
+                                legacy_comb_floor_downgraded = True
                     if disjoint_req is not None:
                         ep_green_ctx = (
                             cuda_green_ctx.maybe_create_comm_compute_green_ctx(
@@ -880,7 +924,7 @@ def maybe_make_prepare_finalize(
                                 force_enable=True,
                             )
                         )
-                    elif not exact_asym_clamped:
+                    elif not exact_asym_clamped and not legacy_comb_floor_downgraded:
                         logger.warning_once(
                             "Cannot partition comm GreenCtx (%d SMs, disp=%s, "
                             "comb=%s) into two hardware-aligned disjoint comm "
@@ -1089,19 +1133,24 @@ def maybe_make_prepare_finalize(
                     }
                 )
                 low_m_single_wave_max_tokens = min(low_m_req, low_m_cap)
-            buf0_cfg = getattr(buffers[0], "config", None)
-            eff_disp_sms = getattr(buf0_cfg, "dispatch_num_sms", None)
-            eff_comb_sms = getattr(buf0_cfg, "combine_num_sms", None)
-            actual_disp_sms = (
-                int(eff_disp_sms)
-                if isinstance(eff_disp_sms, int) and eff_disp_sms > 0
-                else disp_sms
-            )
-            actual_comb_sms = (
-                int(eff_comb_sms)
-                if isinstance(eff_comb_sms, int) and eff_comb_sms > 0
-                else comb_sms
-            )
+            actual_disp_sms = disp_sms
+            for _b in buffers:
+                _b_disp = getattr(getattr(_b, "config", None), "dispatch_num_sms", None)
+                if (
+                    isinstance(_b_disp, int)
+                    and not isinstance(_b_disp, bool)
+                    and _b_disp > 0
+                ):
+                    actual_disp_sms = max(actual_disp_sms, _b_disp)
+            actual_comb_sms = comb_sms
+            for _b in buffers[:-1]:
+                _b_comb = getattr(getattr(_b, "config", None), "combine_num_sms", None)
+                if (
+                    isinstance(_b_comb, int)
+                    and not isinstance(_b_comb, bool)
+                    and _b_comb > 0
+                ):
+                    actual_comb_sms = max(actual_comb_sms, _b_comb)
             get_stream = getattr(all2all_manager, "get_pipeline_comm_stream", None)
             full_duplex_comm = False
             disjoint_comm_active = False
@@ -1136,6 +1185,8 @@ def maybe_make_prepare_finalize(
                             disp_ctx_sms,
                             comb_ctx_sms,
                         )
+                        ep_green_ctx = None
+                        pipeline_comm_green_sms = None
                         if callable(get_stream):
                             try:
                                 pipeline_comm_stream = get_stream(priority=-1, slot=0)
@@ -1143,6 +1194,10 @@ def maybe_make_prepare_finalize(
                                     priority=-1, slot=1
                                 )
                                 pipeline_combine_stream = pipeline_comm_stream_wave1
+                                if num_expert_waves >= 3 or use_c_last_split_sms:
+                                    pipeline_last_combine_stream = get_stream(
+                                        priority=-1, slot=2
+                                    )
                                 full_duplex_comm = (
                                     pipeline_combine_stream is not pipeline_comm_stream
                                 )

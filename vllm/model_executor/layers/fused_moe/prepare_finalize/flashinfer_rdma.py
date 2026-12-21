@@ -2311,35 +2311,50 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def _maybe_preallocate_combine_global_scale(self) -> None:
         """Eagerly allocate the NVFP4 combine ``global_scale`` outside CUDA
-        Graph capture when required by the buffer's combine reduction mode."""
-        buf0 = self.buffers[0]
-        if not self._needs_combine_global_scale(buf0):
+        Graph capture when required by any buffer's combine reduction mode."""
+        need_bufs = [b for b in self.buffers if self._needs_combine_global_scale(b)]
+        if not need_bufs:
             return
-        num_experts = getattr(buf0, "num_experts", None)
-        num_ranks = getattr(buf0, "num_ranks", None)
-        device = getattr(buf0, "device", None)
-        if (
-            not isinstance(num_experts, int)
-            or isinstance(num_experts, bool)
-            or not isinstance(num_ranks, int)
-            or isinstance(num_ranks, bool)
-            or num_experts <= 0
-            or num_ranks <= 0
-            or num_experts % num_ranks != 0
-            or not isinstance(device, torch.device)
-        ):
+        device: torch.device | None = None
+        max_local_experts = 0
+        max_cap = 0
+        max_compact_rows = 0
+        for buf in need_bufs:
+            num_experts = getattr(buf, "num_experts", None)
+            num_ranks = getattr(buf, "num_ranks", None)
+            buf_dev = getattr(buf, "device", None)
+            if (
+                not isinstance(num_experts, int)
+                or isinstance(num_experts, bool)
+                or not isinstance(num_ranks, int)
+                or isinstance(num_ranks, bool)
+                or num_experts <= 0
+                or num_ranks <= 0
+                or num_experts % num_ranks != 0
+                or not isinstance(buf_dev, torch.device)
+            ):
+                continue
+            if device is None:
+                device = buf_dev
+            if self._compact_dispatch:
+                compact_rows = self._compact_rows_for_buf(buf)
+                if compact_rows is not None:
+                    max_compact_rows = max(max_compact_rows, compact_rows)
+            else:
+                max_local_experts = max(max_local_experts, num_experts // num_ranks)
+                max_cap = max(max_cap, num_ranks * self._resolve_buf_capacity(buf))
+        if device is None:
             return
         if device.type == "cuda" and _is_current_stream_capturing():
             return
-        local_experts = num_experts // num_ranks
         if self._compact_dispatch:
-            compact_rows = self._compact_rows_for_buf(buf0)
-            if compact_rows is None:
+            if max_compact_rows <= 0:
                 return
-            scale_shape: tuple[int, ...] = (compact_rows, 1)
+            scale_shape: tuple[int, ...] = (max_compact_rows, 1)
         else:
-            cap = num_ranks * self._resolve_buf_capacity(buf0)
-            scale_shape = (local_experts, cap, 1)
+            if max_local_experts <= 0 or max_cap <= 0:
+                return
+            scale_shape = (max_local_experts, max_cap, 1)
         self._combine_global_scale = torch.full(
             scale_shape,
             self.nvfp4_global_scale,
@@ -5271,6 +5286,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 self._record_stream(dest_w, target_c_stream)
                 self._record_stream(wave_ids[w], target_c_stream)
                 self._record_stream(weights_f32, target_c_stream)
+                if global_scales[w] is not None:
+                    self._record_stream(global_scales[w], target_c_stream)
                 plan_obj = getattr(d_w.handle, "_combine_plan", None)
                 if plan_obj is not None:
                     for _pt in getattr(plan_obj, "tensors", ()):
@@ -5325,6 +5342,8 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 self._record_stream(combine_out, target_c_stream)
                 self._record_stream(wave_ids[w], target_c_stream)
                 self._record_stream(weights_f32, target_c_stream)
+                if global_scales[w] is not None:
+                    self._record_stream(global_scales[w], target_c_stream)
                 plan_obj = getattr(d_w.handle, "_combine_plan", None)
                 if plan_obj is not None:
                     for _pt in getattr(plan_obj, "tensors", ()):
@@ -7191,12 +7210,17 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def _get_combine_global_scale_for_shape(
         self, expected_shape: tuple[int, ...], device: torch.device
     ) -> torch.Tensor:
+        cached = self._combine_global_scale
         if (
-            self._combine_global_scale is not None
-            and self._combine_global_scale.shape == expected_shape
-            and self._combine_global_scale.device == device
+            cached is not None
+            and cached.device == device
+            and cached.ndim == len(expected_shape)
+            and cached.shape[1:] == expected_shape[1:]
+            and cached.shape[0] >= expected_shape[0]
         ):
-            return self._combine_global_scale
+            if cached.shape[0] == expected_shape[0]:
+                return cached
+            return cached[: expected_shape[0]]
         scale = torch.full(
             expected_shape,
             self.nvfp4_global_scale,
@@ -7205,7 +7229,7 @@ class FlashInferRdmaPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         )
         # Never retain a tensor allocated from a CUDA Graph capture / throwaway
         # pool on `self`; its backing storage may be freed after capture ends.
-        if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+        if not (device.type == "cuda" and _is_current_stream_capturing()):
             self._combine_global_scale = scale
         return scale
 
