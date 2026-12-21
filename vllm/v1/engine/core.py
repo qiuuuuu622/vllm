@@ -1353,31 +1353,141 @@ class EngineCore:
             path=path, pattern=pattern, max_size=max_size
         )
 
+    def _quiesce_for_hot_reload(
+        self,
+        *,
+        quiesce_timeout_s: float,
+        require_idle_scheduler: bool,
+    ) -> str | None:
+        """Drain async `batch_queue` / `deferred_step` futures and optionally
+        verify zero unfinished scheduler requests before broadcasting RPCs."""
+        deadline = time.perf_counter() + max(0.0, float(quiesce_timeout_s))
+        scheduler = getattr(self, "scheduler", None)
+        output_queue = getattr(self, "output_queue", None)
+        has_unfinished_fn = getattr(scheduler, "has_unfinished_requests", None)
+
+        def _has_inflight_batches() -> bool:
+            return bool(getattr(self, "batch_queue", None)) or (
+                getattr(self, "deferred_step", None) is not None
+            )
+
+        def _emit_outputs(outputs: Any) -> None:
+            if outputs and output_queue is not None:
+                for item in outputs.items():
+                    output_queue.put_nowait(item)
+
+        while _has_inflight_batches() and time.perf_counter() < deadline:
+            bq = getattr(self, "batch_queue", None)
+            if (
+                bq
+                and callable(getattr(self, "_settle_oldest_batch", None))
+                and hasattr(scheduler, "update_from_output")
+            ):
+                _emit_outputs(self._settle_oldest_batch())
+                def_step = getattr(self, "deferred_step", None)
+                if def_step is not None and not any(
+                    so.shares_requests_with(def_step[0]) for _, so, _ in bq
+                ):
+                    def_so, exec_fut = def_step
+                    self.deferred_step = None
+                    if def_so.has_structured_output_spec_decode:
+                        draft_ids = self.model_executor.take_draft_token_ids()
+                        if draft_ids is not None:
+                            scheduler.update_draft_token_ids_in_output(
+                                draft_ids, def_so
+                            )
+                    g_out = scheduler.get_grammar_bitmask(def_so)
+                    s_fut = self.model_executor.sample_tokens(g_out, non_block=True)
+                    bq.appendleft((s_fut, def_so, exec_fut))
+            elif bq:
+                entry = bq.pop()
+                fut = entry[0] if isinstance(entry, tuple) else entry
+                rem = max(0.001, deadline - time.perf_counter())
+                if callable(getattr(fut, "result", None)):
+                    fut.result(timeout=rem)
+            elif callable(getattr(self, "_process_engine_step", None)) and callable(
+                getattr(self, "step_fn", None)
+            ):
+                self._process_engine_step()
+            else:
+                time.sleep(0.001)
+
+        if _has_inflight_batches():
+            return (
+                "Refused hot_reload_tune while async batch_queue / deferred_step "
+                f"remained non-empty after {quiesce_timeout_s:.2f}s; "
+                "drain traffic first"
+            )
+
+        if require_idle_scheduler and callable(has_unfinished_fn):
+            while has_unfinished_fn() and time.perf_counter() < deadline:
+                if callable(getattr(self, "_process_engine_step", None)) and callable(
+                    getattr(self, "step_fn", None)
+                ):
+                    self._process_engine_step()
+                elif callable(getattr(self, "step_fn", None)):
+                    outputs, executed = self.step_fn()
+                    _emit_outputs(outputs)
+                    if callable(getattr(self, "post_step", None)):
+                        self.post_step(executed)
+                    if not executed:
+                        time.sleep(0.001)
+                else:
+                    time.sleep(0.005)
+            if has_unfinished_fn() or _has_inflight_batches():
+                return (
+                    "Refused CUDA graph recapture / AOT swap while in-flight "
+                    "requests remain active in scheduler; drain traffic first"
+                )
+        return None
+
     def hot_reload_tune(
         self,
         env_updates: dict[str, str | None] | str | None = None,
         reload_modules: list[str] | str | None = None,
         recapture_cudagraphs: bool | str = False,
         recapture_modes: list[str] | str | None = None,
+        aot_patterns: list[str] | str | None = None,
+        so_swaps: dict[str, str] | str | None = None,
+        recapture_sizes: list[int] | str | None = None,
+        lazy_recapture: bool | str = False,
+        quiesce_timeout_s: float = 2.0,
+        allow_inflight_env_reload: bool = True,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Apply live env/module hot-reload to EngineCore and all workers,
+        """Apply live env/module/AOT hot-reload to EngineCore and all workers,
         optionally recapturing GPU CUDA graphs without a container restart."""
         from vllm.v1.worker.hot_reload import (
             aggregate_hot_reload_results,
             apply_process_hot_reload,
             build_hot_reload_error_result,
             normalize_hot_reload_args,
+            normalize_hot_reload_extra_args,
             validate_hot_reload_env_updates,
         )
 
+        if (
+            isinstance(quiesce_timeout_s, bool)
+            or not isinstance(quiesce_timeout_s, (int, float))
+            or quiesce_timeout_s < 0
+        ):
+            raise ValueError("quiesce_timeout_s must be a non-negative number")
+        if not isinstance(allow_inflight_env_reload, bool):
+            raise ValueError("allow_inflight_env_reload must be a bool")
+
         t0 = time.perf_counter()
-        norm_env, norm_mods, norm_recapture, norm_modes = (
-            normalize_hot_reload_args(
-                env_updates=env_updates,
-                reload_modules=reload_modules,
-                recapture_cudagraphs=recapture_cudagraphs,
-                recapture_modes=recapture_modes,
+        norm_env, norm_mods, norm_recapture, norm_modes = normalize_hot_reload_args(
+            env_updates=env_updates,
+            reload_modules=reload_modules,
+            recapture_cudagraphs=recapture_cudagraphs,
+            recapture_modes=recapture_modes,
+        )
+        norm_aot_patterns, norm_so_swaps, norm_sizes, norm_lazy = (
+            normalize_hot_reload_extra_args(
+                aot_patterns=aot_patterns,
+                so_swaps=so_swaps,
+                recapture_sizes=recapture_sizes,
+                lazy_recapture=lazy_recapture,
             )
         )
         dp_rank = int(
@@ -1403,25 +1513,64 @@ class EngineCore:
                 total_elapsed_s=elapsed,
                 workers_elapsed_s=0.0,
             )
+
+        needs_idle = (
+            norm_recapture
+            or bool(norm_sizes)
+            or norm_lazy
+            or bool(norm_aot_patterns)
+            or bool(norm_so_swaps)
+            or not allow_inflight_env_reload
+        )
+        quiesce_error = self._quiesce_for_hot_reload(
+            quiesce_timeout_s=float(quiesce_timeout_s),
+            require_idle_scheduler=needs_idle,
+        )
+        if quiesce_error is not None:
+            elapsed = time.perf_counter() - t0
+            err_result = build_hot_reload_error_result(
+                quiesce_error,
+                role="engine_core",
+                rank=dp_rank,
+                elapsed_s=elapsed,
+            )
+            return aggregate_hot_reload_results(
+                engine_core_result=err_result,
+                rank_results=[],
+                dp_rank=dp_rank,
+                total_elapsed_s=elapsed,
+                workers_elapsed_s=0.0,
+            )
         core_result = apply_process_hot_reload(
             env_updates=norm_env,
             reload_modules=norm_mods,
             recapture_cudagraphs=False,
             recapture_modes=norm_modes,
+            recapture_sizes=norm_sizes,
+            lazy_recapture=False,
             role="engine_core",
             rank=dp_rank,
         )
         t_workers = time.perf_counter()
+        worker_kwargs: dict[str, Any] = {
+            "env_updates": norm_env,
+            "reload_modules": norm_mods,
+            "recapture_cudagraphs": norm_recapture,
+            "recapture_modes": norm_modes,
+            "_skip_env_reload_pid": os.getpid(),
+        }
+        if norm_aot_patterns is not None:
+            worker_kwargs["aot_patterns"] = norm_aot_patterns
+        if norm_so_swaps is not None:
+            worker_kwargs["so_swaps"] = norm_so_swaps
+        if norm_sizes is not None:
+            worker_kwargs["recapture_sizes"] = norm_sizes
+        if norm_lazy:
+            worker_kwargs["lazy_recapture"] = norm_lazy
         rank_results = self.model_executor.collective_rpc(
             "hot_reload_tune",
             timeout=timeout,
-            kwargs={
-                "env_updates": norm_env,
-                "reload_modules": norm_mods,
-                "recapture_cudagraphs": norm_recapture,
-                "recapture_modes": norm_modes,
-                "_skip_env_reload_pid": os.getpid(),
-            },
+            kwargs=worker_kwargs,
         )
         workers_elapsed_s = time.perf_counter() - t_workers
         total_elapsed_s = time.perf_counter() - t0
@@ -1445,6 +1594,10 @@ class EngineCore:
             "reload_modules",
             "recapture_cudagraphs",
             "recapture_modes",
+            "aot_patterns",
+            "so_swaps",
+            "recapture_sizes",
+            "lazy_recapture",
         )
         for name, val in zip(positional_names, args):
             if name in kw:

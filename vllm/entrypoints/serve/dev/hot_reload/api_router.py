@@ -22,6 +22,7 @@ from vllm.engine.protocol import EngineClient
 from vllm.logger import init_logger
 from vllm.v1.worker.hot_reload import (
     normalize_hot_reload_args,
+    normalize_hot_reload_extra_args,
     validate_hot_reload_env_updates,
 )
 
@@ -76,12 +77,18 @@ async def dev_hot_reload(raw_request: Request) -> JSONResponse:
         )
 
     try:
-        norm_env, norm_mods, norm_recapture, norm_modes = (
-            normalize_hot_reload_args(
-                env_updates=body.get("env_updates"),
-                reload_modules=body.get("reload_modules"),
-                recapture_cudagraphs=body.get("recapture_cudagraphs", False),
-                recapture_modes=body.get("recapture_modes"),
+        norm_env, norm_mods, norm_recapture, norm_modes = normalize_hot_reload_args(
+            env_updates=body.get("env_updates"),
+            reload_modules=body.get("reload_modules"),
+            recapture_cudagraphs=body.get("recapture_cudagraphs", False),
+            recapture_modes=body.get("recapture_modes"),
+        )
+        norm_aot_patterns, norm_so_swaps, norm_sizes, norm_lazy = (
+            normalize_hot_reload_extra_args(
+                aot_patterns=body.get("aot_patterns"),
+                so_swaps=body.get("so_swaps"),
+                recapture_sizes=body.get("recapture_sizes"),
+                lazy_recapture=body.get("lazy_recapture", False),
             )
         )
     except ValueError as exc:
@@ -108,6 +115,14 @@ async def dev_hot_reload(raw_request: Request) -> JSONResponse:
         "recapture_cudagraphs": norm_recapture,
         "recapture_modes": norm_modes,
     }
+    if norm_aot_patterns is not None:
+        rpc_kwargs["aot_patterns"] = norm_aot_patterns
+    if norm_so_swaps is not None:
+        rpc_kwargs["so_swaps"] = norm_so_swaps
+    if norm_sizes is not None:
+        rpc_kwargs["recapture_sizes"] = norm_sizes
+    if norm_lazy:
+        rpc_kwargs["lazy_recapture"] = norm_lazy
 
     t0 = time.perf_counter()
     client = engine_client(raw_request)
@@ -142,13 +157,23 @@ async def dev_hot_reload(raw_request: Request) -> JSONResponse:
         bool(dp_entry.get("ok", False)) for dp_entry in dp_results
     )
     recaptured = any(
-        bool(dp_entry.get("recaptured_cudagraphs", False))
-        for dp_entry in dp_results
+        bool(dp_entry.get("recaptured_cudagraphs", False)) for dp_entry in dp_results
     )
     envs_cache_cleared = any(
-        bool(dp_entry.get("envs_cache_cleared", False))
-        for dp_entry in dp_results
+        bool(dp_entry.get("envs_cache_cleared", False)) for dp_entry in dp_results
     )
+
+    cute_evicted: set[str] = set()
+    triton_evicted: set[str] = set()
+    so_swapped: set[str] = set()
+    max_aot_ms = 0.0
+    for dp_entry in dp_results:
+        ar = dp_entry.get("aot_reload")
+        if isinstance(ar, dict):
+            cute_evicted.update(ar.get("cute_evicted") or ())
+            triton_evicted.update(ar.get("triton_evicted") or ())
+            so_swapped.update(ar.get("so_swapped") or ())
+            max_aot_ms = max(max_aot_ms, float(ar.get("aot_reload_ms", 0.0)))
 
     response: dict[str, Any] = {
         "ok": ok,
@@ -158,8 +183,16 @@ async def dev_hot_reload(raw_request: Request) -> JSONResponse:
         "applied_env": norm_env,
         "envs_cache_cleared": envs_cache_cleared,
         "reloaded_modules": norm_mods,
+        "aot_reload": {
+            "cute_evicted": sorted(cute_evicted),
+            "triton_evicted": sorted(triton_evicted),
+            "so_swapped": sorted(so_swapped),
+            "aot_reload_ms": round(max_aot_ms, 2),
+        },
         "recaptured_cudagraphs": recaptured,
         "recapture_modes": norm_modes,
+        "recapture_sizes": norm_sizes,
+        "lazy_recapture": norm_lazy,
         "rank_results": all_rank_results,
         "dp_results": dp_results,
     }

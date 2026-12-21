@@ -771,6 +771,8 @@ class CudaGraphManager:
                 if n < len(decode_descs):
                     candidates = [decode_descs[n], *candidates]
             for desc in candidates:
+                if desc.cg_mode == CUDAGraphMode.FULL and desc not in self.graphs:
+                    continue
                 if _is_compatible(
                     desc,
                     num_reqs,

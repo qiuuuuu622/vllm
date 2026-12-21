@@ -1167,7 +1167,11 @@ class Worker(WorkerBase):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Warmup forwards record expert load like real ones.
         with self.model_runner.eplb.suppress():
-            return self._compile_or_warm_up_model()
+            times = self._compile_or_warm_up_model()
+        from vllm.v1.worker.aot_hot_reload import snapshot_triton_cache_baseline
+
+        snapshot_triton_cache_baseline()
+        return times
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         if self.cache_config.enable_extensible_kv_cache:
@@ -1549,11 +1553,15 @@ class Worker(WorkerBase):
         reload_modules: list[str] | str | None = None,
         recapture_cudagraphs: bool | str = False,
         recapture_modes: list[str] | str | None = None,
+        aot_patterns: list[str] | str | None = None,
+        so_swaps: dict[str, str] | str | None = None,
+        recapture_sizes: list[int] | str | None = None,
+        lazy_recapture: bool | str = False,
         *,
         _skip_env_reload_pid: int | None = None,
     ) -> dict[str, Any]:
-        """Apply live env updates, allowlisted module reloads, and optional
-        CUDA graph recapture in-process without restarting the worker."""
+        """Apply live env updates, allowlisted module/AOT reloads, versioned
+        `.so` swaps, and optional selective/lazy CUDA graph recapture."""
         from vllm.v1.worker.gpu.hot_reload_capture import (
             recapture_gpu_worker_cudagraphs,
         )
@@ -1564,7 +1572,18 @@ class Worker(WorkerBase):
             reload_modules=reload_modules,
             recapture_cudagraphs=recapture_cudagraphs,
             recapture_modes=recapture_modes,
-            recapture_fn=lambda modes: recapture_gpu_worker_cudagraphs(self, modes),
+            aot_patterns=aot_patterns,
+            so_swaps=so_swaps,
+            recapture_sizes=recapture_sizes,
+            lazy_recapture=lazy_recapture,
+            recapture_fn=lambda modes, *, recapture_sizes=None, lazy_recapture=False: (
+                recapture_gpu_worker_cudagraphs(
+                    self,
+                    modes,
+                    recapture_sizes=recapture_sizes,
+                    lazy_recapture=lazy_recapture,
+                )
+            ),
             role="gpu_worker",
             rank=self.rank,
             local_rank=self.local_rank,
