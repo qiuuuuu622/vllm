@@ -105,9 +105,11 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
         from vllm.model_executor.layers.quantization.utils.humming.linear import (
             retire_unused_humming_params,
         )
+        from vllm.model_executor.layers.quantization.utils.humming.schema import (
+            check_and_fallback_input_schema,
+        )
         from vllm.utils.humming import (
             BaseWeightSchema,
-            check_and_fallback_input_schema,
             prepare_layer_config,
         )
 
