@@ -84,6 +84,7 @@ logger = init_logger(__name__)
 VRAM_SNAPSHOT_SCHEMA = 1
 _CONNECT_TIMEOUT_S = 10.0
 _TRANSFER_TIMEOUT_S = 600.0
+_STATIC_EPLB_STEP_INTERVAL_THRESHOLD = 100_000
 
 
 def _vram_chunk_bytes() -> int:
@@ -179,6 +180,7 @@ class VramMappedSlab:
                 device_index,
                 read_only=read_only,
             )
+            torch.accelerator.synchronize(device_index)
             return slab
         except BaseException:
             close_fds_quietly(remaining)
@@ -388,6 +390,32 @@ def _rebuild_buffers_from_slab(
     return buffers
 
 
+def _requires_vram_eplb_cow(vllm_config: VllmConfig) -> bool:
+    """Whether dynamic EPLB can mutate routed-expert weights in place on a VRAM slab.
+
+    Static EPLB deployments (e.g. `step_interval >= 100_000` without elastic EP)
+    never rebalance during serving; skipping CoW keeps routed experts zero-copy
+    PROT_READ and avoids cloning ~28 GiB of HBM per warm restart.
+    """
+    if not _requires_eplb_cow(vllm_config):
+        return False
+    parallel_config = vllm_config.parallel_config
+    step_interval = parallel_config.eplb_config.step_interval
+    if (
+        not parallel_config.enable_elastic_ep
+        and step_interval >= _STATIC_EPLB_STEP_INTERVAL_THRESHOLD
+    ):
+        logger.info(
+            "VRAM weight snapshot skipping EPLB CoW for static placement "
+            "(step_interval=%d >= %d, enable_elastic_ep=False); routed experts "
+            "stay zero-copy",
+            step_interval,
+            _STATIC_EPLB_STEP_INTERVAL_THRESHOLD,
+        )
+        return False
+    return True
+
+
 def _build_model_from_vram_slab(
     vllm_config: VllmConfig,
     model_config: ModelConfig,
@@ -404,7 +432,7 @@ def _build_model_from_vram_slab(
     buffers = _rebuild_buffers_from_slab(manifest, base_u8, cpu_base_u8, target_device)
     tensors = rebuild_tensors(manifest, buffers)
 
-    needs_cow = _requires_eplb_cow(vllm_config)
+    needs_cow = _requires_vram_eplb_cow(vllm_config)
     shared_ranges = [slab.byte_range] if (needs_cow and slab is not None) else []
     cow_stats = [0, 0]
     cow_start = time.perf_counter()
@@ -441,6 +469,10 @@ def _build_model_from_vram_slab(
                 format_gib(cow_stats[1]),
                 (time.perf_counter() - cow_start) * 1000.0,
             )
+    # Pin slab & backing byte tensors onto the model so VramMappedSlab.__del__
+    # cannot unmap the CUDA VMM VA range while any parameter/buffer is alive.
+    model._vram_weight_snapshot_refs = (slab, base_u8, cpu_base_u8)  # type: ignore[assignment]
+    torch.accelerator.synchronize(device_index)
     bind_model_loader(model, loader)
     return model
 
