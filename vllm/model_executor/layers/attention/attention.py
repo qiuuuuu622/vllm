@@ -159,11 +159,23 @@ def _largest_kernel_block_within(
 
 def set_default_quant_scales(layer: nn.Module, register_buffer: bool = False) -> None:
     """Sets default quantization scales for the layer."""
+    from vllm.model_executor.utils import is_weights_pre_processed
+
     if register_buffer:
         layer.register_buffer("_k_scale", torch.tensor(1.0, dtype=torch.float32))
         layer.register_buffer("_v_scale", torch.tensor(1.0, dtype=torch.float32))
         layer.register_buffer("_q_scale", torch.tensor(1.0, dtype=torch.float32))
         layer.register_buffer("_prob_scale", torch.tensor(1.0, dtype=torch.float32))
+    elif is_weights_pre_processed():
+        # Pre-processed weight snapshots (e.g. PROT_READ CUDA VMM slabs) cannot
+        # be mutated in place; re-bind fresh writable 1-element scalar buffers.
+        for attr in ("_k_scale", "_v_scale", "_q_scale", "_prob_scale"):
+            old = getattr(layer, attr, None)
+            device = old.device if isinstance(old, torch.Tensor) else None
+            dtype = old.dtype if isinstance(old, torch.Tensor) else torch.float32
+            layer.register_buffer(
+                attr, torch.tensor(1.0, dtype=dtype, device=device)
+            )
     else:
         layer._k_scale.fill_(1.0)
         layer._v_scale.fill_(1.0)
