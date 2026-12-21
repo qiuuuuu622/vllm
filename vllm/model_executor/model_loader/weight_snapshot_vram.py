@@ -416,6 +416,60 @@ def _requires_vram_eplb_cow(vllm_config: VllmConfig) -> bool:
     return True
 
 
+def _clone_readonly_non_param_buffers(
+    manifest: dict[str, Any],
+    buffers: list[torch.Tensor],
+    tensors: dict[str, torch.Tensor],
+) -> tuple[int, int]:
+    """Clone GPU non-parameter buffers out of a `PROT_READ` VMM slab.
+
+    Model `nn.Parameter` weights stay zero-copy `PROT_READ` on the VMM slab,
+    while `register_buffer` tensors (e.g. EPLB routing tables / load counters,
+    rotary caches, quantization scales) may be mutated in place during
+    `profile_run()` or serving forward passes. Preserves intra-storage aliasing
+    for buffer-only storages shared by multiple views.
+    """
+    views = manifest["tensors"]
+    param_storages: set[int] = {
+        int(view["storage"]) for view in views.values() if view["is_param"]
+    }
+    buffer_names_by_storage: dict[int, list[str]] = {}
+    for name, view in views.items():
+        if view["is_param"]:
+            continue
+        tensor = tensors[name]
+        if tensor.device.type == "cpu":
+            continue
+        buffer_names_by_storage.setdefault(int(view["storage"]), []).append(name)
+
+    cloned_count = 0
+    cloned_bytes = 0
+    for storage_idx, names in buffer_names_by_storage.items():
+        if storage_idx not in param_storages and len(names) > 1:
+            private_buf = buffers[storage_idx].clone()
+            cloned_bytes += private_buf.nbytes
+            for name in names:
+                view = views[name]
+                dtype = tensors[name].dtype
+                offset = view["offset"]
+                tensors[name] = torch.empty(
+                    0, dtype=dtype, device=private_buf.device
+                ).set_(
+                    private_buf.untyped_storage(),
+                    offset,
+                    view["shape"],
+                    view["stride"],
+                )
+                cloned_count += 1
+        else:
+            for name in names:
+                cloned = tensors[name].clone()
+                cloned_bytes += cloned.nbytes
+                tensors[name] = cloned
+                cloned_count += 1
+    return cloned_count, cloned_bytes
+
+
 def _build_model_from_vram_slab(
     vllm_config: VllmConfig,
     model_config: ModelConfig,
@@ -431,6 +485,20 @@ def _build_model_from_vram_slab(
     target_device = torch.device(current_platform.device_type, device_index)
     buffers = _rebuild_buffers_from_slab(manifest, base_u8, cpu_base_u8, target_device)
     tensors = rebuild_tensors(manifest, buffers)
+
+    if slab is not None and slab.read_only:
+        buf_clone_start = time.perf_counter()
+        n_bufs, n_buf_bytes = _clone_readonly_non_param_buffers(
+            manifest, buffers, tensors
+        )
+        if n_bufs:
+            logger.info(
+                "VRAM weight snapshot cloned %d non-param buffers (%.2f MiB) "
+                "into private writable HBM in %.1f ms",
+                n_bufs,
+                n_buf_bytes / (1 << 20),
+                (time.perf_counter() - buf_clone_start) * 1000.0,
+            )
 
     needs_cow = _requires_vram_eplb_cow(vllm_config)
     shared_ranges = [slab.byte_range] if (needs_cow and slab is not None) else []
