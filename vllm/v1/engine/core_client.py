@@ -727,7 +727,11 @@ class MPClient(EngineCoreClient):
                 )
 
                 with launch_core_engines(
-                    vllm_config, executor_class, collect_stats, addresses
+                    vllm_config,
+                    executor_class,
+                    collect_stats,
+                    addresses,
+                    background_handshake=on_cores_started is not None,
                 ) as engine_launch:
                     self.resources.coordinator = engine_launch.coordinator
                     self.resources.engine_manager = engine_launch.engine_manager

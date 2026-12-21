@@ -103,18 +103,32 @@ def rebuild_tensors(
     manifest: Mapping[str, Any], buffers: list[torch.Tensor]
 ) -> dict[str, torch.Tensor]:
     """Recreate every manifest tensor on the mirror's copies; bounds-checked first."""
+    num_buffers = len(buffers)
+    buffer_meta = [
+        (buf.device, buf.untyped_storage(), buf.storage_offset(), buf.nbytes)
+        for buf in buffers
+    ]
+    dtype_cache: dict[str, tuple[torch.dtype, int]] = {}
     tensors: dict[str, torch.Tensor] = {}
     for name, view in manifest["tensors"].items():
         index = view["storage"]
-        if not isinstance(index, int) or not 0 <= index < len(buffers):
+        if not isinstance(index, int) or not 0 <= index < num_buffers:
             raise RuntimeError(f"Seed manifest entry {name!r} names no storage")
-        buffer = buffers[index]
-        dtype = manifest_dtype(view["dtype"])
-        if _view_extent(view, dtype.itemsize) > buffer.nbytes:
+        device, untyped_storage, storage_offset_bytes, buf_nbytes = buffer_meta[index]
+        dtype_name = view["dtype"]
+        cached = dtype_cache.get(dtype_name)
+        if cached is None:
+            dtype = manifest_dtype(dtype_name)
+            cached = (dtype, dtype.itemsize)
+            dtype_cache[dtype_name] = cached
+        else:
+            dtype = cached[0]
+        itemsize = cached[1]
+        if _view_extent(view, itemsize) > buf_nbytes:
             raise RuntimeError(f"Seed manifest entry {name!r} overruns its storage")
-        offset = view["offset"] + buffer.storage_offset() // dtype.itemsize
-        tensors[name] = torch.empty(0, dtype=dtype, device=buffer.device).set_(
-            buffer.untyped_storage(), offset, view["shape"], view["stride"]
+        offset = view["offset"] + storage_offset_bytes // itemsize
+        tensors[name] = torch.empty(0, dtype=dtype, device=device).set_(
+            untyped_storage, offset, view["shape"], view["stride"]
         )
     return tensors
 

@@ -524,7 +524,7 @@ class WeightCacheDaemon:
         assert self.state is not None
         state = self.state
         return (
-            [self.backend.export_storage(record) for record in state.storages],
+            self.backend.export_storages(state.storages),
             state.manifest,
             state.aliases,
             state.attrs,

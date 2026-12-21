@@ -65,3 +65,7 @@ class IPCBackendBase(ABC):
     @abstractmethod
     def export_storage(self, record: StorageRecord) -> StorageEntry:
         """Describe a storage without copying it for each consumer."""
+
+    def export_storages(self, records: Iterable[StorageRecord]) -> list[StorageEntry]:
+        """Export a batch of records for one consumer, deduplicating shared slabs."""
+        return [self.export_storage(record) for record in records]

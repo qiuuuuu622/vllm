@@ -13,7 +13,7 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -209,6 +209,10 @@ class NixlBaseConnectorWorker:
 
     # Default UCX `num_threads` (kv_connector_extra_config can override it).
     _DEFAULT_NUM_THREADS: int = 4
+
+    # Default concurrent background peer handshake workers so N remote DP peers
+    # perform ZMQ queries, clock-offset RTT probes, and payload decodes in O(1).
+    _DEFAULT_MAX_HANDSHAKE_WORKERS: int = 8
 
     # Push additionally supports MLA HMA and packed PP; attention-only HMA
     # pull uses the shared layer pairing without these paths.
@@ -730,6 +734,9 @@ class NixlBaseConnectorWorker:
                 self._nixl_backend_params.append((backend, nixl_params))
         self._nixl_wrapper_cls = nixl_wrapper_cls
         self._nixl_agent_config = config
+        self._thread_safe_nixl_agent = (
+            config is not None and nixl_thread_sync_t is not None
+        )
         # UCX caches routes for the life of the process, so an engine that
         # prepares at startup creates its agent at checkpoint restore.
         self._has_agent = not vllm_config.model_config.checkpoint_prepare_on_startup
@@ -921,10 +928,18 @@ class NixlBaseConnectorWorker:
 
         # Handshake metadata of this worker for NIXL transfers.
         self.xfer_handshake_metadata: NixlHandshakePayload | None = None
-        # Background thread for initializing new NIXL handshakes.
+        max_handshake_workers = max(
+            1,
+            int(
+                vllm_config.kv_transfer_config.get_from_extra_config(
+                    "max_handshake_workers",
+                    self._DEFAULT_MAX_HANDSHAKE_WORKERS,
+                )
+            ),
+        )
+        # Bounded thread pool for concurrent peer NIXL handshakes & clock probes.
         self._handshake_initiation_executor = ThreadPoolExecutor(
-            # NIXL is not guaranteed to be thread-safe, limit 1 worker.
-            max_workers=1,
+            max_workers=max_handshake_workers,
             thread_name_prefix="vllm-nixl-handshake-initiator",
         )
         self._ready_requests = queue.Queue[tuple[ReqId, ReqMeta]]()
@@ -933,6 +948,10 @@ class NixlBaseConnectorWorker:
         ] = {}
         # Protects _handshake_futures and _remote_agents.
         self._handshake_lock = threading.RLock()
+        # Protects shared worker metadata dicts mutated across concurrent handshakes.
+        self._state_lock = threading.RLock()
+        # Serializes nixl_wrapper calls when NIXL_THREAD_SYNC_RW is unavailable.
+        self._nixl_agent_lock = threading.RLock()
 
         # TTL-based eviction of stale remote engine state.
         self._engine_last_active: dict[EngineId, float] = {}
@@ -1212,6 +1231,38 @@ class NixlBaseConnectorWorker:
         assert best_offset is not None
         return remote_rank_to_agent_name, best_offset
 
+    def _get_state_lock(self) -> threading.RLock:
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._state_lock = lock
+        return lock
+
+    def _get_handshake_lock(self) -> threading.RLock:
+        lock = getattr(self, "_handshake_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._handshake_lock = lock
+        return lock
+
+    def _nixl_agent_guard(self) -> contextlib.AbstractContextManager[Any]:
+        if getattr(self, "_thread_safe_nixl_agent", False):
+            return contextlib.nullcontext()
+        lock = getattr(self, "_nixl_agent_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._nixl_agent_lock = lock
+        return lock
+
+    def _drain_pending_handshakes(self) -> None:
+        """Wait until all currently submitted or chained peer handshakes finish."""
+        while True:
+            with self._get_handshake_lock():
+                pending = list(self._handshake_futures.values())
+            if not pending:
+                return
+            wait(pending)
+
     def _add_notif_only_remote_agent(
         self,
         metadata: NixlAgentMetadata,
@@ -1237,20 +1288,22 @@ class NixlBaseConnectorWorker:
                 metadata, list(regions), remote_tp_size, 1, receiving=True
             )
         )
-        self._push_senders[metadata.engine_id][remote_pp_rank] = len(senders)
-        self.transfer_topo.register_remote_engine(
-            metadata.engine_id,
-            EngineTransferInfo(
-                remote_tp_size=remote_tp_size,
-                remote_block_size=metadata.block_size,
-                remote_block_len=metadata.block_lens[0],
-                remote_physical_blocks_per_logical=max(
-                    metadata.physical_blocks_per_group, default=1
+        with self._get_state_lock():
+            self._push_senders[metadata.engine_id][remote_pp_rank] = len(senders)
+            self.transfer_topo.register_remote_engine(
+                metadata.engine_id,
+                EngineTransferInfo(
+                    remote_tp_size=remote_tp_size,
+                    remote_block_size=metadata.block_size,
+                    remote_block_len=metadata.block_lens[0],
+                    remote_physical_blocks_per_logical=max(
+                        metadata.physical_blocks_per_group, default=1
+                    ),
+                    remote_dcp_size=remote_dcp_size,
                 ),
-                remote_dcp_size=remote_dcp_size,
-            ),
-        )
-        return self.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
+            )
+        with self._nixl_agent_guard():
+            return self.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
 
     def initialize_host_xfer_buffer(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Initialize transfer buffer in CPU mem for accelerators
@@ -1887,41 +1940,47 @@ class NixlBaseConnectorWorker:
             return
 
         local_ranges = tuple(local_range for _, _, local_range, _ in xfers)
-        if local_ranges not in self._local_desc_lists:
-            descs, starts, row_regions = self._byte_range_descs(
-                list(local_ranges), local_regions, self.device_id
-            )
-            if not self._mixed_mem_types:
-                handle = self.nixl_wrapper.prep_xfer_dlist(
-                    "NIXL_INIT_AGENT", descs, mem_type=self.region_mem_types[0]
+        with self._get_state_lock():
+            local_descs = self._local_desc_lists.get(local_ranges)
+            if local_descs is None:
+                descs, starts, row_regions = self._byte_range_descs(
+                    list(local_ranges), local_regions, self.device_id
                 )
-                self._local_desc_lists[local_ranges] = _LocalDescs(handle, starts)
-            else:
-                # Split by memory type; DRAM descriptors are registered under
-                # CPU device 0.
-                row_is_dram = np.array(
-                    [self.region_mem_types[r] == "DRAM" for r in row_regions],
-                    dtype=bool,
-                )
-                descs[row_is_dram, 2] = 0
-                desc_is_dram = np.repeat(row_is_dram, descs[:, 4].astype(np.int64))
-                desc_pos = np.empty(len(desc_is_dram), dtype=np.int64)
-                for mask in (desc_is_dram, ~desc_is_dram):
-                    desc_pos[mask] = np.arange(int(mask.sum()), dtype=np.int64)
-                dram_handle = None
-                if not self._skip_dram_xfer:
-                    dram_handle = self.nixl_wrapper.prep_xfer_dlist(
-                        "NIXL_INIT_AGENT", descs[row_is_dram], mem_type="DRAM"
-                    )
-                handle = self.nixl_wrapper.prep_xfer_dlist(
-                    "NIXL_INIT_AGENT",
-                    descs[~row_is_dram],
-                    mem_type=self.nixl_memory_type,
-                )
-                self._local_desc_lists[local_ranges] = _LocalDescs(
-                    handle, starts, dram_handle, desc_is_dram, desc_pos
-                )
-        stage.local_descs = local_descs = self._local_desc_lists[local_ranges]
+                with self._nixl_agent_guard():
+                    if not self._mixed_mem_types:
+                        handle = self.nixl_wrapper.prep_xfer_dlist(
+                            "NIXL_INIT_AGENT", descs, mem_type=self.region_mem_types[0]
+                        )
+                        local_descs = _LocalDescs(handle, starts)
+                    else:
+                        # Split by memory type; DRAM descriptors are registered under
+                        # CPU device 0.
+                        row_is_dram = np.array(
+                            [self.region_mem_types[r] == "DRAM" for r in row_regions],
+                            dtype=bool,
+                        )
+                        descs[row_is_dram, 2] = 0
+                        desc_is_dram = np.repeat(
+                            row_is_dram, descs[:, 4].astype(np.int64)
+                        )
+                        desc_pos = np.empty(len(desc_is_dram), dtype=np.int64)
+                        for mask in (desc_is_dram, ~desc_is_dram):
+                            desc_pos[mask] = np.arange(int(mask.sum()), dtype=np.int64)
+                        dram_handle = None
+                        if not self._skip_dram_xfer:
+                            dram_handle = self.nixl_wrapper.prep_xfer_dlist(
+                                "NIXL_INIT_AGENT", descs[row_is_dram], mem_type="DRAM"
+                            )
+                        handle = self.nixl_wrapper.prep_xfer_dlist(
+                            "NIXL_INIT_AGENT",
+                            descs[~row_is_dram],
+                            mem_type=self.nixl_memory_type,
+                        )
+                        local_descs = _LocalDescs(
+                            handle, starts, dram_handle, desc_is_dram, desc_pos
+                        )
+                self._local_desc_lists[local_ranges] = local_descs
+            stage.local_descs = local_descs
 
         rank_xfers = [
             (group, local_range, remote_range)
@@ -1940,7 +1999,7 @@ class NixlBaseConnectorWorker:
             starts_by_group[group].append(
                 (local_descs.starts[local_range], remote_starts[remote_range])
             )
-        rank_starts = stage.desc_starts[remote_tp_rank] = {}
+        rank_starts: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         for group, group_starts in starts_by_group.items():
             local_ids, remote_ids = np.array(group_starts, dtype=np.int32).T.copy()
             rank_starts[group] = (local_ids, remote_ids)
@@ -1949,11 +2008,16 @@ class NixlBaseConnectorWorker:
             raise NotImplementedError(
                 "NIXL pull does not yet support a mixed-memory producer"
             )
+        remote_handle: int | None = None
         if len(descs):
-            handle = self.nixl_wrapper.prep_xfer_dlist(
-                remote_agent_name, descs, mem_type=paired_mem_types.pop()
-            )
-            stage.xfer_side_handles[remote_tp_rank] = handle
+            with self._nixl_agent_guard():
+                remote_handle = self.nixl_wrapper.prep_xfer_dlist(
+                    remote_agent_name, descs, mem_type=paired_mem_types.pop()
+                )
+        with self._get_state_lock():
+            stage.desc_starts[remote_tp_rank] = rank_starts
+            if remote_handle is not None:
+                stage.xfer_side_handles[remote_tp_rank] = remote_handle
 
     def _split_remote_blocks(self, meta: NixlAgentMetadata) -> None:
         """View remote blocks as gcd-sized kernel blocks when the local block
@@ -2082,14 +2146,16 @@ class NixlBaseConnectorWorker:
         engine_id = nixl_agent_meta.engine_id
         # TODO re-evaluate refreshing for scaling/recovery
         remote_ranks = (remote_pp_rank, remote_tp_rank)
-        if remote_ranks in self._remote_agents.get(engine_id, {}):
+        with self._get_handshake_lock():
+            existing_agent = self._remote_agents.get(engine_id, {}).get(remote_ranks)
+        if existing_agent is not None:
             logger.debug(
                 "Remote agent with engine_id %s and rank"
                 "%s already exchanged metadata, skip handshake.",
                 engine_id,
                 remote_ranks,
             )
-            return self._remote_agents[engine_id][remote_ranks]
+            return existing_agent
 
         assert self.transfer_topo is not None
         transfer_topo = self.transfer_topo
@@ -2112,67 +2178,71 @@ class NixlBaseConnectorWorker:
         pairs, remote_groups = self._pair_regions(
             nixl_agent_meta, remote_pp_stage=remote_pp_size > 1
         )
-        # Every stage adds the remote cache group its groups pair with.
-        remote_group_ids = self.remote_group_ids.setdefault(
-            engine_id, list(range(len(self._group_spec_types)))
-        )
-        for group, remote_group in remote_groups.items():
-            remote_group_ids[group] = remote_group
-        if remote_pp_size > 1 and not self._groups_match(engine_id):
-            raise NotImplementedError(
-                "Pulling KV from a pipeline-parallel producer requires the same "
-                "KV cache groups on both sides."
+        with self._get_state_lock():
+            # Every stage adds the remote cache group its groups pair with.
+            remote_group_ids = self.remote_group_ids.setdefault(
+                engine_id, list(range(len(self._group_spec_types)))
             )
-        # The push WRITE path is not validated with split remote blocks.
-        if self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
-            self._split_remote_blocks(nixl_agent_meta)
-        stage = self._add_remote_stage(
-            nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size
-        )
+            for group, remote_group in remote_groups.items():
+                remote_group_ids[group] = remote_group
+            if remote_pp_size > 1 and not self._groups_match(engine_id):
+                raise NotImplementedError(
+                    "Pulling KV from a pipeline-parallel producer requires the same "
+                    "KV cache groups on both sides."
+                )
+            # The push WRITE path is not validated with split remote blocks.
+            if self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
+                self._split_remote_blocks(nixl_agent_meta)
+            stage = self._add_remote_stage(
+                nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size
+            )
 
-        ### Register remote engine in TransferTopology (idempotent).
-        transfer_info = EngineTransferInfo(
-            remote_tp_size=remote_tp_size,
-            remote_block_size=nixl_agent_meta.block_size,
-            remote_block_len=nixl_agent_meta.block_lens[0],
-            remote_physical_blocks_per_logical=max(
-                nixl_agent_meta.physical_blocks_per_group, default=1
-            ),
-            remote_dcp_size=remote_dcp_size,
-        )
-        # This list is indexed by *remote* group: readers zip it positionally
-        # against the remote's block ids, so it must never be rewritten in
-        # local-group order. Every PP stage advertises the ratios of the groups
-        # it holds; a stage that holds none of a group advertises 1, so keep
-        # the largest ratio any stage reports.
-        advertised = nixl_agent_meta.physical_blocks_per_group
-        remote_physical = self._remote_physical_blocks_per_group.get(engine_id)
-        if remote_physical is None:
-            self._remote_physical_blocks_per_group[engine_id] = list(advertised)
-        else:
-            for remote_group, num in enumerate(advertised):
-                if remote_group < len(remote_physical):
-                    remote_physical[remote_group] = max(
-                        remote_physical[remote_group], num
-                    )
-                else:
-                    remote_physical.append(num)
-        transfer_topo.register_remote_engine(engine_id, transfer_info)
-        logger.info("Transfer plan: %s", transfer_topo.describe(engine_id))
+            ### Register remote engine in TransferTopology (idempotent).
+            transfer_info = EngineTransferInfo(
+                remote_tp_size=remote_tp_size,
+                remote_block_size=nixl_agent_meta.block_size,
+                remote_block_len=nixl_agent_meta.block_lens[0],
+                remote_physical_blocks_per_logical=max(
+                    nixl_agent_meta.physical_blocks_per_group, default=1
+                ),
+                remote_dcp_size=remote_dcp_size,
+            )
+            # This list is indexed by *remote* group: readers zip it positionally
+            # against the remote's block ids, so it must never be rewritten in
+            # local-group order. Every PP stage advertises the ratios of the groups
+            # it holds; a stage that holds none of a group advertises 1, so keep
+            # the largest ratio any stage reports.
+            advertised = nixl_agent_meta.physical_blocks_per_group
+            remote_physical = self._remote_physical_blocks_per_group.get(engine_id)
+            if remote_physical is None:
+                self._remote_physical_blocks_per_group[engine_id] = list(advertised)
+            else:
+                for remote_group, num in enumerate(advertised):
+                    if remote_group < len(remote_physical):
+                        remote_physical[remote_group] = max(
+                            remote_physical[remote_group], num
+                        )
+                    else:
+                        remote_physical.append(num)
+            transfer_topo.register_remote_engine(engine_id, transfer_info)
+            plan_desc = transfer_topo.describe(engine_id)
+        logger.info("Transfer plan: %s", plan_desc)
 
-        remote_agent_name = self.nixl_wrapper.add_remote_agent(
-            nixl_agent_meta.agent_metadata
-        )
+        with self._nixl_agent_guard():
+            remote_agent_name = self.nixl_wrapper.add_remote_agent(
+                nixl_agent_meta.agent_metadata
+            )
 
-        self.dst_num_blocks.setdefault(engine_id, nixl_agent_meta.num_blocks)
-
-        # Keep track of remote agent kv caches base addresses.
-        self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
-            nixl_agent_meta.kv_caches_base_addr
-        )
-        validate_remote_agent_handshake(
-            self, nixl_agent_meta, remote_tp_size, remote_dcp_size
-        )
+        with self._get_state_lock():
+            self.dst_num_blocks.setdefault(engine_id, nixl_agent_meta.num_blocks)
+            # Keep track of remote agent kv caches base addresses.
+            self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
+                nixl_agent_meta.kv_caches_base_addr
+            )
+            validate_remote_agent_handshake(
+                self, nixl_agent_meta, remote_tp_size, remote_dcp_size
+            )
+            need_byte_ranges = not stage.byte_ranges
 
         # The byte ranges of each block moved with each remote rank, per the
         # specs. block_size_ratio > 1 moves each local token block as that
@@ -2181,20 +2251,29 @@ class NixlBaseConnectorWorker:
         # local origin:|          0|          1|          8|         12|
         # local mapped:| 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|13|14|15|
         block_size_ratio = transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
-        if not stage.byte_ranges:
-            stage.byte_ranges = self._tp_byte_ranges(
+        if need_byte_ranges:
+            computed_byte_ranges = self._tp_byte_ranges(
                 nixl_agent_meta,
                 [(local, group) for _, local, group in pairs],
                 remote_tp_size,
                 remote_dcp_size,
                 receiving=self._TRANSFER_MODE == "pull",
             )
-            # Every stage adds the ranks its cache groups move with.
-            source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
-            source_ranks += [set() for _ in self._group_spec_types[len(source_ranks) :]]
-            for (_, _, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
-                source_ranks[group].update(ranges_by_rank)
-            self.source_ranks[engine_id] = [tuple(sorted(r)) for r in source_ranks]
+            with self._get_state_lock():
+                if not stage.byte_ranges:
+                    stage.byte_ranges = computed_byte_ranges
+                    # Every stage adds the ranks its cache groups move with.
+                    source_ranks = [
+                        set(r) for r in self.source_ranks.get(engine_id, [])
+                    ]
+                    source_ranks += [
+                        set() for _ in self._group_spec_types[len(source_ranks) :]
+                    ]
+                    for (_, _, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
+                        source_ranks[group].update(ranges_by_rank)
+                    self.source_ranks[engine_id] = [
+                        tuple(sorted(r)) for r in source_ranks
+                    ]
         self._prep_descs(
             nixl_agent_meta,
             remote_tp_rank,
@@ -3134,6 +3213,9 @@ class NixlBaseConnectorWorker:
         # If that scenario is plausible, we can follow up with an LRU eviction policy.
         if self._engine_ttl <= 0:
             return
+        with self._get_handshake_lock():
+            if getattr(self, "_handshake_futures", None):
+                return
 
         now = time.perf_counter()
         stale = [
@@ -3280,31 +3362,36 @@ class NixlBaseConnectorWorker:
         assert engine_id in self._remote_agents
 
         # Notif-only engines (push-mode D side) have no stages.
-        for stage in self._remote_stages.pop(engine_id, {}).values():
+        with self._get_state_lock():
+            stages = self._remote_stages.pop(engine_id, {})
+        for stage in stages.values():
             for handle in stage.xfer_side_handles.values():
-                self.nixl_wrapper.release_dlist_handle(handle)
+                with self._nixl_agent_guard():
+                    self.nixl_wrapper.release_dlist_handle(handle)
         # Pop under the handshake lock; NIXL teardown stays outside it.
-        with self._handshake_lock:
+        with self._get_handshake_lock():
             agents = self._remote_agents.pop(engine_id)
             for address, eid in list(self._engine_by_address.items()):
                 if eid == engine_id:
                     del self._engine_by_address[address]
         for agent_name in agents.values():
-            self.nixl_wrapper.remove_remote_agent(agent_name)
+            with self._nixl_agent_guard():
+                self.nixl_wrapper.remove_remote_agent(agent_name)
 
         self._failed_remote_engines.discard(engine_id)
         self._disconnected_remote_engines.discard(engine_id)
         self._invalid_remote_engines.discard(engine_id)
 
-        self.kv_caches_base_addr.pop(engine_id, None)
-        self.dst_num_blocks.pop(engine_id, None)
-        self.source_ranks.pop(engine_id, None)
-        self.remote_group_ids.pop(engine_id, None)
-        self._remote_physical_blocks_per_group.pop(engine_id, None)
-        self._remote_block_splits.pop(engine_id, None)
-        self._push_senders.pop(engine_id, None)
-        if self.transfer_topo is not None:
-            self.transfer_topo.unregister_remote_engine(engine_id)
+        with self._get_state_lock():
+            self.kv_caches_base_addr.pop(engine_id, None)
+            self.dst_num_blocks.pop(engine_id, None)
+            self.source_ranks.pop(engine_id, None)
+            self.remote_group_ids.pop(engine_id, None)
+            self._remote_physical_blocks_per_group.pop(engine_id, None)
+            self._remote_block_splits.pop(engine_id, None)
+            self._push_senders.pop(engine_id, None)
+            if self.transfer_topo is not None:
+                self.transfer_topo.unregister_remote_engine(engine_id)
 
         # Drop the cached clock offset; it is re-measured on the next handshake.
         self._engine_clock_offset.pop(engine_id, None)
@@ -3373,7 +3460,7 @@ class NixlBaseConnectorWorker:
         """Create a new agent under the restored engine id."""
         if self._has_agent:
             # Let pending handshakes finish, then drop the old agent's peers.
-            self._handshake_initiation_executor.submit(lambda: None).result()
+            self._drain_pending_handshakes()
             self._release_local_xfer_handles()
             for peer in list(self._remote_agents):
                 self._cleanup_remote_engine(peer, log_eviction=False)

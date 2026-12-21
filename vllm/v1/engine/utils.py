@@ -1231,6 +1231,8 @@ def launch_core_engines(
     executor_class: type[Executor],
     collect_stats: bool,
     addresses: EngineZmqAddresses,
+    *,
+    background_handshake: bool = False,
 ) -> Generator[CoreEngineLaunch]:
     """Launch engine and DP coordinator processes as needed."""
     parallel_config = vllm_config.parallel_config
@@ -1424,15 +1426,54 @@ def launch_core_engines(
         launch = CoreEngineLaunch(
             local_engine_manager, coordinator, addresses, tensor_queue
         )
-        yield launch
-        wait_for_engine_startup(
-            handshake_socket,
-            engines_to_handshake,
-            parallel_config,
-            dp_size > 1 and vllm_config.model_config.is_moe,
-            vllm_config.cache_config,
-            launch,
-        )
+        coordinated_dp = dp_size > 1 and vllm_config.model_config.is_moe
+        if not background_handshake:
+            yield launch
+            wait_for_engine_startup(
+                handshake_socket,
+                engines_to_handshake,
+                parallel_config,
+                coordinated_dp,
+                vllm_config.cache_config,
+                launch,
+            )
+        else:
+            # Engines are already spawned/forked above. Reply to HELLO -> INIT
+            # immediately in the background so fast-forked / warm-pool EngineCore
+            # processes begin GPU worker init while the frontend loads its
+            # tokenizer, chat template, and API routes.
+            handshake_error: list[BaseException] = []
+
+            def _run_handshake() -> None:
+                try:
+                    wait_for_engine_startup(
+                        handshake_socket,
+                        engines_to_handshake,
+                        parallel_config,
+                        coordinated_dp,
+                        vllm_config.cache_config,
+                        launch,
+                    )
+                except BaseException as exc:
+                    handshake_error.append(exc)
+
+            handshake_thread = threading.Thread(
+                target=_run_handshake,
+                name="vllm-engine-startup-handshake",
+                daemon=True,
+            )
+            handshake_thread.start()
+            try:
+                yield launch
+            except BaseException:
+                if local_engine_manager is not None:
+                    with contextlib.suppress(Exception):
+                        local_engine_manager.shutdown()
+                handshake_thread.join(timeout=5.0)
+                raise
+            handshake_thread.join()
+            if handshake_error:
+                raise handshake_error[0]
 
 
 def wait_for_engine_startup(
