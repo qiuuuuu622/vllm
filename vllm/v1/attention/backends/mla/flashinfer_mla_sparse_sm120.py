@@ -3,15 +3,31 @@
 """SM120 implementation variant for `FLASHINFER_MLA_SPARSE_SM120`."""
 
 import functools
-from collections.abc import Hashable, Mapping
+from collections.abc import Hashable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config
+from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.distributed import get_dcp_group
+from vllm.distributed.device_communicators.pcie_transport import (
+    TransportContext,
+    _is_dma_aligned_bytes,
+)
+from vllm.distributed.kv_transfer import (
+    get_kv_transfer_group,
+    has_kv_transfer_group,
+    is_v1_kv_transfer_group,
+)
+from vllm.forward_context import (
+    get_forward_context,
+    in_cudagraph_capture_or_warmup,
+)
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     DCP_GATHER_PAGE_ROWS,
     DCPPrefillGather,
@@ -40,6 +56,7 @@ from vllm.v1.attention.ops.packed_mla_cache import (
 from vllm.v1.worker.ubatching import (
     dbo_comm_handoff,
     dbo_current_ubatch_id,
+    dbo_enabled,
     dbo_token_rows,
 )
 
@@ -50,6 +67,71 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _DEFAULT_SM120_FP8_PREFILL_HEADS: tuple[int, ...] = (8, 16, 32, 64, 128)
+_ACTIVE_PENDING_MLA_KV_GATHER: "_PendingDcpKvGather | None" = None
+
+
+@dataclass(slots=True)
+class _PendingDcpKvGather:
+    """Eager SM120 PcieDmaRing MLA KV all_gather_into overlapped with SM work."""
+
+    impl: "FlashInferMLASparseSM120Impl"
+    gather: DCPPrefillGather
+    shard: torch.Tensor
+    gathered: torch.Tensor
+    ring: Any
+    router: Any
+    ev_start: torch.cuda.Event
+    ev_done: torch.cuda.Event
+    started: bool = False
+    joined: bool = False
+    ok: bool = False
+
+    def start(self) -> None:
+        if self.started:
+            return
+        self.ev_start.record(torch.cuda.current_stream(self.shard.device))
+        rs = self.ring.stream
+        rs.wait_event(self.ev_start)
+        with torch.cuda.stream(rs):
+            res = self.router._dma_gather_unchecked(self.shard, self.gathered)
+            self.shard.record_stream(rs)
+            self.gathered.record_stream(rs)
+            self.ev_done.record(rs)
+        self.started, self.ok = True, res is not None
+
+    def join(self) -> None:
+        if self.started and not self.joined:
+            ms = torch.cuda.current_stream(self.gathered.device)
+            ms.wait_event(self.ev_done)
+            self.gathered.record_stream(ms)
+            self.joined = True
+
+    def finish(self, dcp_group: Any) -> None:
+        self.join()
+        if not self.started or not self.ok:
+            dbo_comm_handoff(dcp_group.all_gather_into, self.gathered, self.shard)
+            self.started = self.joined = self.ok = True
+
+    def cleanup(self) -> None:
+        self.join()
+        if getattr(self.impl, "_pending_dcp_gather", None) is self:
+            self.impl._pending_dcp_gather = None
+
+
+def get_active_pending_mla_kv_gather() -> _PendingDcpKvGather | None:
+    return _ACTIVE_PENDING_MLA_KV_GATHER
+
+
+@contextmanager
+def sm120_mla_kv_gather_scope(
+    pending: _PendingDcpKvGather | None,
+) -> Iterator[None]:
+    global _ACTIVE_PENDING_MLA_KV_GATHER
+    prev, _ACTIVE_PENDING_MLA_KV_GATHER = _ACTIVE_PENDING_MLA_KV_GATHER, pending
+    try:
+        yield
+    finally:
+        _ACTIVE_PENDING_MLA_KV_GATHER = prev
 
 
 @functools.cache
@@ -398,6 +480,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             self.supports_dcp_mixed_prefill_gather = False
         parallel_config = vllm_config.parallel_config
         self.dcp_gather_workspace: _DCPGatherWorkspace | None = None
+        self._pending_dcp_gather: _PendingDcpKvGather | None = None
+        self._dcp_overlap_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = (
+            None
+        )
         if (
             self.dcp_world_size > 1
             and parallel_config.prefill_context_parallel_size == 1
@@ -526,6 +612,118 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         if self.dcp_gather_workspace is not None:
             self.dcp_gather_workspace.ensure_capacity(shard_rows)
 
+    def _resolve_overlapped_dcp_kv_gather(self, layer: Any) -> tuple[Any, ...] | None:
+        if (
+            not envs.VLLM_SM120_DSA_OVERLAP_MLA_KV_GATHER
+            or self.dcp_world_size <= 1
+            or self.dcp_gather_workspace is None
+            or getattr(layer, "use_pcp", False)
+            or getattr(layer, "hisparse_cache", None) is not None
+            or not getattr(layer, "writes_kv_cache", True)
+            or dbo_enabled()
+            or envs.VLLM_BATCH_INVARIANT
+            or torch.compiler.is_compiling()
+            or in_cudagraph_capture_or_warmup()
+            or not current_platform.is_cuda()
+            or not current_platform.is_device_capability_family(120)
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        fc = get_forward_context()
+        if (
+            fc.cudagraph_runtime_mode != CUDAGraphMode.NONE
+            or not isinstance(fc.attn_metadata, dict)
+            or not isinstance(fc.slot_mapping, dict)
+        ):
+            return None
+        meta = fc.attn_metadata.get(layer.layer_name)
+        slots = fc.slot_mapping.get(layer.layer_name)
+        gather = getattr(meta, "dcp_prefill_gather", None)
+        kv_cache = getattr(layer, "kv_cache", None)
+        if (
+            meta is None
+            or gather is None
+            or gather.num_decode_tokens != 0
+            or gather.num_rows <= 0
+            or getattr(meta, "shardq", None) is not None
+            or layer._use_sparse_mha(meta)
+            or slots is None
+            or not isinstance(kv_cache, torch.Tensor)
+            or kv_cache.numel() == 0
+            or layer.projection.kv_cache_written()
+        ):
+            return None
+        if (
+            has_kv_transfer_group()
+            and is_v1_kv_transfer_group()
+            and get_kv_transfer_group().has_connector_metadata()
+            and getattr(
+                getattr(layer._vllm_config, "kv_transfer_config", None),
+                "kv_role",
+                None,
+            )
+            != "kv_producer"
+        ):
+            return None
+        dcp_comm = getattr(get_dcp_group(), "device_communicator", None)
+        ring = getattr(dcp_comm, "pcie_dma_ring", None)
+        router = getattr(dcp_comm, "pcie", None)
+        if ring is None or getattr(ring, "disabled", True) or router is None:
+            return None
+        shard, gathered = self.dcp_gather_workspace.get_slot(0, gather.shard_rows)
+        ctx = TransportContext.SM_FREE
+        ar = getattr(router, "ipc_all_reduce", None)
+        ag = getattr(router, "ipc_all_gather", None)
+        prefers_ipc = getattr(router, "has_ipc", False) and (
+            (ar is not None and ar.should_use_all_gather(shard, gathered, context=ctx))
+            or (ag is not None and ag.should_use(shard, gathered, context=ctx))
+        )
+        if (
+            prefers_ipc
+            or not router.can_dma_gather(shard, ctx, allow_subfloor=True)
+            or not _is_dma_aligned_bytes(gathered)
+        ):
+            return None
+        return meta, gather, kv_cache, slots, shard, gathered, ring, router
+
+    def can_overlap_dcp_kv_gather(self, layer: Any) -> bool:
+        return self._resolve_overlapped_dcp_kv_gather(layer) is not None
+
+    def prepare_overlapped_dcp_kv_gather(
+        self, layer: Any, kv_c_normed: torch.Tensor, k_pe: torch.Tensor
+    ) -> _PendingDcpKvGather | None:
+        resolved = self._resolve_overlapped_dcp_kv_gather(layer)
+        if resolved is None:
+            return None
+        meta, gather, kv_cache, slots, shard, gathered, ring, router = resolved
+        layer.update_kv_cache(
+            kv_c_normed, k_pe, kv_cache, slots, meta, layer.kv_cache_dtype,
+            layer._k_scale,
+        )
+        kv_rows, block_stride_rows = flat_kv_row_view(kv_cache, meta.block_size)
+        torch.index_select(
+            kv_rows.view(torch.uint8),
+            0,
+            gather.local_row_indices(block_stride_rows),
+            out=shard[: gather.num_rows],
+        )
+        if self._dcp_overlap_events is None:
+            self._dcp_overlap_events = (torch.cuda.Event(), torch.cuda.Event())
+        pending = _PendingDcpKvGather(
+            self, gather, shard, gathered, ring, router, *self._dcp_overlap_events
+        )
+        self._pending_dcp_gather = pending
+        return pending
+
+    def _pop_pending_dcp_gather(
+        self, gather: DCPPrefillGather
+    ) -> _PendingDcpKvGather | None:
+        pending, self._pending_dcp_gather = self._pending_dcp_gather, None
+        if pending is not None and pending.gather is not gather:
+            pending.join()
+            return None
+        return pending
+
     def forward_mqa_dcp_gathered(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -542,15 +740,19 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         block_size = attn_metadata.block_size
         kv_rows, block_stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, block_size)
         assert self.dcp_gather_workspace is not None
-        shard, gathered = self.dcp_gather_workspace.get_slot(
-            dbo_current_ubatch_id(), gather.shard_rows
-        )
-        local_rows = gather.local_row_indices(block_stride_rows)
-        torch.index_select(
-            kv_rows.view(torch.uint8), 0, local_rows, out=shard[: gather.num_rows]
-        )
-        # Per-microbatch buffers: the other microbatch computes during the gather.
-        dbo_comm_handoff(get_dcp_group().all_gather_into, gathered, shard)
+        pending = self._pop_pending_dcp_gather(gather)
+        if pending is not None:
+            gathered = pending.gathered
+        else:
+            shard, gathered = self.dcp_gather_workspace.get_slot(
+                dbo_current_ubatch_id(), gather.shard_rows
+            )
+            local_rows = gather.local_row_indices(block_stride_rows)
+            torch.index_select(
+                kv_rows.view(torch.uint8), 0, local_rows, out=shard[: gather.num_rows]
+            )
+            # Per-microbatch buffers: the other microbatch computes during the gather.
+            dbo_comm_handoff(get_dcp_group().all_gather_into, gathered, shard)
 
         assert self.topk_indices_buffer is not None
         token_offset = gather.num_decode_tokens
@@ -595,6 +797,8 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
                     cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
                 ),
             )
+        if pending is not None:
+            pending.finish(get_dcp_group())
         output, _ = self._run_sparse_kernel(
             q,
             gathered.view(-1, DCP_GATHER_PAGE_ROWS, gathered.shape[-1]),

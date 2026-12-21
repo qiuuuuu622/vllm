@@ -5,6 +5,7 @@
 import torch
 import torch.distributed as dist
 
+import vllm.envs as envs
 from vllm.distributed import (
     get_dcp_group,
 )
@@ -164,6 +165,21 @@ def _run_dcp_kv_gathered_prefill_chunk(
         ),
     )
 
+    pending_mla = None
+    if (
+        envs.VLLM_SM120_DSA_OVERLAP_MLA_KV_GATHER
+        and scorer is IndexerScorer.DEEP_GEMM
+        and num_rows >= dcp_world_size
+    ):
+        from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
+            get_active_pending_mla_kv_gather,
+        )
+
+        cand = get_active_pending_mla_kv_gather()
+        if cand is not None and not cand.started:
+            cand.start()
+            pending_mla = cand
+
     if local_m > 0:
         if q_is_local:
             q_local = q_slice
@@ -192,19 +208,25 @@ def _run_dcp_kv_gathered_prefill_chunk(
                 torch.int32 if use_mx_scales else torch.float32
             ).squeeze(-1)
 
-        scorer.score_gathered_prefill(
-            q_local_cast,
-            q_scale_local,
-            k_quant_cast,
-            k_scale_cast,
-            weights_local,
-            local_topk_valid,
-            chunk,
-            kv_gather,
-            topk_backend,
-            logits_dtype,
-            use_fp4_cache,
-        )
+        try:
+            scorer.score_gathered_prefill(
+                q_local_cast,
+                q_scale_local,
+                k_quant_cast,
+                k_scale_cast,
+                weights_local,
+                local_topk_valid,
+                chunk,
+                kv_gather,
+                topk_backend,
+                logits_dtype,
+                use_fp4_cache,
+            )
+        finally:
+            if pending_mla is not None:
+                pending_mla.join()
+    elif pending_mla is not None:
+        pending_mla.join()
 
     wire_positions = max(1, min(max_model_len, max_global_k))
     all_gather_topk_indices(

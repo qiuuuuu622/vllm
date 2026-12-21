@@ -288,6 +288,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_EMBED_STREAMED_RS: bool = False
     VLLM_KIMI_K3_RING_HOP_M16_ZEROCOPY: bool = False
     VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS: int = 1024
+    VLLM_SM120_DSA_OVERLAP_MLA_KV_GATHER: bool = False
     VLLM_KIMI_K3_DSA_AG_DIRECT_MXFP8: bool = False
     VLLM_KIMI_K3_ATTN_RES_7168: bool = False
     VLLM_KIMI_K3_ATTN_RES_MXFP8_FUSE: bool = False
@@ -2555,6 +2556,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # aligned, e.g. 256 covers T in [2048, 7680] tail steps on TP8).
     "VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS": lambda: int(
         os.getenv("VLLM_KIMI_K3_RING_HOP_MIN_SHARD_ROWS", "1024") or "1024"
+    ),
+    # Opt-in SM120 eager pure-prefill DCP overlap of MLA KV all_gather_into on
+    # the single shared PcieDmaRing during DMA-free SM windows (DeepGEMM
+    # indexer score/top-k, falling back to deferred q_b_proj + W_UK + convert).
+    "VLLM_SM120_DSA_OVERLAP_MLA_KV_GATHER": lambda: (
+        os.getenv("VLLM_SM120_DSA_OVERLAP_MLA_KV_GATHER", "0").strip().lower()
+        in ("true", "1", "yes", "on")
     ),
     # Opt-in Wave 17B-2 single-pass dual FP4->(MXFP8+BF16) and 3-slot L2-hot
     # cyclic ring-hop AG for Kimi-K3.1 DSA (and KDA cyclic MXFP8 buffers).
