@@ -609,12 +609,21 @@ class Scheduler(SchedulerInterface):
                 pace_cfg = parse_dp_prefill_pace_config(
                     envs.VLLM_DP_PREFILL_PACE_CONFIG
                 )
+                mamba_pace_block = (
+                    self.cache_config.block_size
+                    if (
+                        kv_cache_config.has_mamba_layers
+                        and self.cache_config.enable_prefix_caching
+                    )
+                    else 0
+                )
                 self.dp_prefill_pacer = DPPrefillPacer(
                     self,
                     chunk_unit=default_dp_prefill_pace_chunk_unit(
                         self.max_num_scheduled_tokens,
                         rdma_chunk_tokens=envs.VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS,
                         tp_size=self.parallel_config.tensor_parallel_size,
+                        mamba_block_size=mamba_pace_block,
                     ),
                     config=pace_cfg,
                 )

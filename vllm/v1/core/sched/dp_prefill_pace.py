@@ -174,6 +174,7 @@ def default_dp_prefill_pace_chunk_unit(
     *,
     rdma_chunk_tokens: int = 0,
     tp_size: int = 1,
+    mamba_block_size: int = 0,
 ) -> int:
     """Resolve default `chunk_unit` when `DPPrefillPaceConfig.min_tokens == 0`.
 
@@ -185,11 +186,26 @@ def default_dp_prefill_pace_chunk_unit(
     `min(512, max(256, max_budget // 4))` so non-RDMA deployments (e.g. Track C
     with `max_num_batched_tokens=2048`) pace at 512 rather than becoming a
     no-op at 2048.
+
+    When `mamba_block_size > 0` (hybrid Mamba/KDA/GDN prefix caching where
+    `Scheduler._align_mamba_prefill_chunk` floors non-final chunks down to a
+    multiple of `block_size`), rounds `unit` up to a `mamba_block_size`
+    multiple within `max_budget` so paced steps never floor `< block_size`
+    budgets to 0 tokens.
     """
     if rdma_chunk_tokens > 0:
-        batch_chunk = rdma_chunk_tokens * max(1, tp_size)
-        return min(max_budget, batch_chunk) if max_budget > 0 else batch_chunk
-    return min(512, max(256, max_budget // 4))
+        unit = rdma_chunk_tokens * max(1, tp_size)
+        if max_budget > 0:
+            unit = min(max_budget, unit)
+    else:
+        unit = min(512, max(256, max_budget // 4))
+    if mamba_block_size > 0 and (max_budget <= 0 or mamba_block_size <= max_budget):
+        unit = (
+            (max(1, unit) + mamba_block_size - 1) // mamba_block_size
+        ) * mamba_block_size
+        if max_budget > 0 and unit > max_budget:
+            unit = (max_budget // mamba_block_size) * mamba_block_size
+    return unit
 
 
 def is_disagg_prefill_config(vllm_config: Any) -> bool:

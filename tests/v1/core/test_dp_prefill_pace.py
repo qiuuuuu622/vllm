@@ -1000,3 +1000,36 @@ def test_context_kv_weighting_homogeneous_invariance_and_skew_equalization():
     assert pacers[0].step_token_cap <= 4096
     for r in (1, 2, 3):
         assert pacers[r].step_token_cap is None
+
+
+def test_default_chunk_unit_rounds_up_to_mamba_block_size():
+    # TP=4 x DCP=4 with rdma_chunk=512 (2048) and hybrid Mamba block_size=2304
+    # must round up to 2304 so _align_mamba_prefill_chunk never floors 2048 -> 0.
+    assert (
+        dpp.default_dp_prefill_pace_chunk_unit(
+            4096, rdma_chunk_tokens=512, tp_size=4, mamba_block_size=2304
+        )
+        == 2304
+    )
+    # TP=8 with rdma_chunk=512 (4096) and mamba_block_size=2304 -> 4608 (2 blocks)
+    # when max_budget=8192, or 2304 (1 block) when max_budget=4096.
+    assert (
+        dpp.default_dp_prefill_pace_chunk_unit(
+            8192, rdma_chunk_tokens=512, tp_size=8, mamba_block_size=2304
+        )
+        == 4608
+    )
+    assert (
+        dpp.default_dp_prefill_pace_chunk_unit(
+            4096, rdma_chunk_tokens=512, tp_size=8, mamba_block_size=2304
+        )
+        == 2304
+    )
+    # Sub-block max_budget < mamba_block_size preserves sub-block pacing unit.
+    assert (
+        dpp.default_dp_prefill_pace_chunk_unit(
+            2048, rdma_chunk_tokens=0, tp_size=1, mamba_block_size=2304
+        )
+        == 512
+    )
+
