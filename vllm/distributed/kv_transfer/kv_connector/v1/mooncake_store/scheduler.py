@@ -382,6 +382,32 @@ class MooncakeStoreScheduler:
             )
         )
 
+    def peek_num_cached_tokens(
+        self,
+        request: Request,
+        num_computed_tokens: int = 0,
+    ) -> int:
+        """Read-only probe of prefetched/cached external KV tokens beyond
+        `num_computed_tokens` (strictly side-effect free)."""
+        if not self._looks_up(request):
+            return 0
+        load_spec = self.load_specs.get(request.request_id)
+        if load_spec is not None:
+            return max(0, load_spec.kvpool_cached_tokens - num_computed_tokens)
+        local_hit = num_computed_tokens + getattr(
+            request, "local_prefix_tail_tokens", 0
+        )
+        start_tokens = self._lookup_start(request, num_computed_tokens, local_hit)
+        if start_tokens is None:
+            return 0
+        hit_tokens = self.client.peek_hit_length(
+            request.request_id,
+            request.num_tokens,
+            request.block_hashes,
+            start_tokens=start_tokens,
+        )
+        return max(0, hit_tokens - num_computed_tokens)
+
     def get_num_new_matched_tokens(
         self,
         request: Request,
