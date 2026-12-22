@@ -85,8 +85,8 @@ class DPPrefillPaceConfig:
     # (0 = use min_tokens).
     load_wait_tokens: int = 0
     # Cached KV context tokens per +1.0x pre-MoE Attention cost weight
-    # (0 disables context-KV weighting).
-    context_scale_tokens: int = 32768
+    # (0 disables context-KV weighting; opt in via ctx_scale=32768).
+    context_scale_tokens: int = 0
     # Maximum extra context multiplier above 1.0 (bounds mult in [1.0, 1.0 + max_ctx_extra]).
     max_ctx_extra: float = 3.0
 

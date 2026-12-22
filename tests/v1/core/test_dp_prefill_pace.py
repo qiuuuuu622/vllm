@@ -951,9 +951,13 @@ def test_disagg_prefill_multiconnector_suppresses_false_peer_decode():
 
 
 def test_context_kv_weighting_homogeneous_invariance_and_skew_equalization():
+    assert dpp.DPPrefillPaceConfig().context_scale_tokens == 0
+    cfg = dpp.parse_dp_prefill_pace_config("ctx_scale=32768")
+    assert cfg.context_scale_tokens == 32768
+
     # 1. Homogeneous 64K 90%-hit across all 4 DP ranks -> stays uncapped (None, "saturated")!
     scheds = [_FakeScheduler(dp_rank=r, max_budget=8192) for r in range(4)]
-    pacers = [dpp.DPPrefillPacer(s, chunk_unit=2048) for s in scheds]
+    pacers = [dpp.DPPrefillPacer(s, chunk_unit=2048, config=cfg) for s in scheds]
     for s in scheds:
         s.running = [
             _FakeReq(
