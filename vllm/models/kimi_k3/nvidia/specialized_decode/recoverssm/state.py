@@ -53,10 +53,12 @@ class DeferredRecoverSSMState(RecoverSSMState):
         self,
         attn_groups: list[list[AttentionGroup]],
         idx_mapping: torch.Tensor | None,
+        prefill_runs_as_decode_np=None,
     ) -> None:
         """Hand deferring builders the step's request slots (None: capture or
         dummy batches, whose rows own no request) and, once, the pending counts.
         Only ubatch 0's builders: the hybrid state does not support DBO."""
+        tail_mask = None if idx_mapping is None else prefill_runs_as_decode_np
         for group_list in attn_groups:
             for group in groups_with_metadata_builders(group_list):
                 builder = group.get_metadata_builder(0)
@@ -67,6 +69,7 @@ class DeferredRecoverSSMState(RecoverSSMState):
                 if getattr(builder, "recoverssm_pending", None) is not self.pending:
                     install_builder(builder, self.pending)
                 builder.recoverssm_request_slots = idx_mapping
+                builder.recoverssm_prefill_tail_mask = tail_mask
 
 
 def install_model_state(state: Any) -> None:
@@ -96,7 +99,13 @@ def install_model_state(state: Any) -> None:
         ubatch_idx=0,
         model_specific_attn_metadata=None,
     ) -> dict[str, Any]:
-        deferred.bind(attn_groups, None if for_capture else input_batch.idx_mapping)
+        deferred.bind(
+            attn_groups,
+            None if for_capture else input_batch.idx_mapping,
+            None
+            if for_capture
+            else getattr(input_batch, "prefill_runs_as_decode_np", None),
+        )
         return base_prepare_attn(
             input_batch,
             cudagraph_mode,
@@ -140,6 +149,7 @@ def install_builder(builder: KimiK3KDAMetadataBuilder, pending: torch.Tensor) ->
     `recoverssm_deferred` (None: not deferred) to the metadata."""
     builder.recoverssm_pending = pending
     builder.recoverssm_request_slots = None
+    builder.recoverssm_prefill_tail_mask = None
     if getattr(builder, "recoverssm_record_rows", None) is not None:
         return  # rebound to new pending counts
     stale = builder.recoverssm_context
@@ -268,6 +278,12 @@ def _build_deferred(
             low = end - query_lens[spec_rows].to(torch.int64) - margin
             high = end + margin
             near = (low < 0) | (low.clamp(min=0) // block != high // block)
+            tail_mask = getattr(builder, "recoverssm_prefill_tail_mask", None)
+            if tail_mask is not None and bool(tail_mask.any()):
+                tail_t = torch.zeros(m.num_reqs, dtype=torch.bool)
+                n_live = min(m.num_reqs, int(tail_mask.shape[0]))
+                tail_t[:n_live] = torch.from_numpy(tail_mask[:n_live])
+                near = near | tail_t[spec_rows]
         if bool(near.any()):
             eager = async_tensor_h2d(near.to(torch.int32), device=state_indices.device)
     return KDARecoverSSMDeferred(
