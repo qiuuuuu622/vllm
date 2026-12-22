@@ -614,6 +614,7 @@ class Scheduler(SchedulerInterface):
                     chunk_unit=default_dp_prefill_pace_chunk_unit(
                         self.max_num_scheduled_tokens,
                         rdma_chunk_tokens=envs.VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS,
+                        tp_size=self.parallel_config.tensor_parallel_size,
                     ),
                     config=pace_cfg,
                 )
