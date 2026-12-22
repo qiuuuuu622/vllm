@@ -797,9 +797,13 @@ class TransferTopology:
     attn_backends: list[type[AttentionBackend]]
     dcp_size: int = 1
     tensor_shape: torch.Size | None = None
+    has_sharded_dcp_groups: bool = True
+    has_unsharded_dcp_groups: bool = False
 
     def __post_init__(self):
         self.local_physical_heads = max(1, self.total_num_kv_heads // self.tp_size)
+        if self.is_mamba:
+            self.has_unsharded_dcp_groups = True
 
         self._engines: dict[tuple[EngineId, int], EngineTransferInfo] = {}
 
@@ -899,6 +903,35 @@ class TransferTopology:
         """Whether the local engine's KV cache is replicated."""
         return self.is_mla or self.tp_size > self.total_num_kv_heads
 
+    def _target_ranks_for_dcp(
+        self, local_dcp_size: int, remote_tp_size: int, remote_dcp_size: int
+    ) -> list[int]:
+        if remote_tp_size % remote_dcp_size:
+            raise NotImplementedError(
+                f"A remote of tensor parallel size {remote_tp_size} cannot have "
+                f"DCP size {remote_dcp_size}."
+            )
+        num_dcp_groups = remote_tp_size // remote_dcp_size
+        shared = math.gcd(local_dcp_size, remote_dcp_size)
+        place, num_places = self.tp_rank // shared, self.tp_size // shared
+        assert num_places % num_dcp_groups == 0 or num_dcp_groups % num_places == 0, (
+            f"Local tensor parallel size {self.tp_size} and remote tensor "
+            f"parallel size {remote_tp_size} are not divisible by one another."
+        )
+        dcp_groups = range(
+            place * num_dcp_groups // num_places,
+            cdiv((place + 1) * num_dcp_groups, num_places),
+        )
+        local_dcp_rank = self.tp_rank % local_dcp_size
+        return [
+            rank
+            for dcp_group in dcp_groups
+            for rank in range(
+                dcp_group * remote_dcp_size, (dcp_group + 1) * remote_dcp_size
+            )
+            if (rank % remote_dcp_size - local_dcp_rank) % shared == 0
+        ]
+
     def handshake_target_ranks(
         self, remote_tp_size: int, remote_dcp_size: int = 1
     ) -> list[int]:
@@ -920,31 +953,32 @@ class TransferTopology:
 
             every `shared`-th of ours  | 0                 | 1                 |
             remote DCP groups          | group 0 | group 1 | group 2 | group 3 |
+
+        When the model also carries non-DCP-sharded cache groups (recurrent
+        Mamba/KDA state or non-DCP attention draft caches), those groups shard
+        across TP with effective `(local_dcp=1, remote_dcp=1)`, so this rank
+        handshakes with the union of both target sets.
         """
         if remote_tp_size % remote_dcp_size:
             raise NotImplementedError(
                 f"A remote of tensor parallel size {remote_tp_size} cannot have "
                 f"DCP size {remote_dcp_size}."
             )
-        num_dcp_groups = remote_tp_size // remote_dcp_size
-        shared = math.gcd(self.dcp_size, remote_dcp_size)
-        place, num_places = self.tp_rank // shared, self.tp_size // shared
-        assert num_places % num_dcp_groups == 0 or num_dcp_groups % num_places == 0, (
-            f"Local tensor parallel size {self.tp_size} and remote tensor "
-            f"parallel size {remote_tp_size} are not divisible by one another."
-        )
-        dcp_groups = range(
-            place * num_dcp_groups // num_places,
-            cdiv((place + 1) * num_dcp_groups, num_places),
-        )
-        return [
-            rank
-            for dcp_group in dcp_groups
-            for rank in range(
-                dcp_group * remote_dcp_size, (dcp_group + 1) * remote_dcp_size
+        targets: list[int] = []
+        if self.has_sharded_dcp_groups:
+            targets.extend(
+                self._target_ranks_for_dcp(
+                    self.dcp_size, remote_tp_size, remote_dcp_size
+                )
             )
-            if self.shares_blocks(rank, remote_dcp_size)
-        ]
+        if (
+            self.has_unsharded_dcp_groups or not self.has_sharded_dcp_groups
+        ) and (
+            not self.has_sharded_dcp_groups
+            or (self.dcp_size, remote_dcp_size) != (1, 1)
+        ):
+            targets.extend(self._target_ranks_for_dcp(1, remote_tp_size, 1))
+        return sorted(set(targets))
 
     def shares_blocks(self, remote_rank: int, remote_dcp_size: int) -> bool:
         """Whether a remote rank holds blocks of a request that this rank
@@ -952,13 +986,22 @@ class TransferTopology:
         shared = math.gcd(self.dcp_size, remote_dcp_size)
         return (remote_rank % remote_dcp_size - self.dcp_rank) % shared == 0
 
-    def dcp_consumer_count(self, remote_tp_size: int, remote_dcp_size: int) -> int:
-        """How many local ranks (in aggregate) read from a given remote rank.
+    def dcp_consumer_count(
+        self,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+        remote_rank: int | None = None,
+    ) -> int:
+        """How many local ranks (in aggregate) handshake with and notify
+        `remote_rank`.
 
         Used by the producer side to know how many reader notifications to
         wait for before freeing a request's blocks.
         """
-        remote_rank = self.handshake_target_ranks(remote_tp_size, remote_dcp_size)[0]
+        if remote_rank is None:
+            remote_rank = self.handshake_target_ranks(
+                remote_tp_size, remote_dcp_size
+            )[0]
         return sum(
             remote_rank
             in replace(self, tp_rank=tp_rank).handshake_target_ranks(

@@ -131,25 +131,54 @@ def validate_remote_agent_handshake(
         != nixl_agent_meta.block_size * remote_physical_per_logical
     ):
         raise NotImplementedError("DCP requires matching P/D logical block sizes")
-    # A non-DCP decode pulls a DCP prefill's MLA shards from every rank and
-    # its TP-sharded SSM state from the matching rank.
+    transfer_groups = getattr(
+        getattr(worker, "kv_cache_config", None), "transfer_groups", None
+    )
+    has_unsharded_dcp_groups = (
+        worker._has_mamba
+        or bool(worker._dcp_replicated_groups)
+        or (
+            isinstance(transfer_groups, (list, tuple))
+            and any(
+                not worker._is_group_dcp_sharded(g)
+                for g in range(len(transfer_groups))
+            )
+        )
+    )
+    if has_unsharded_dcp_groups and (worker.dcp_size > 1 or remote_dcp_size > 1):
+        local_tp_size = worker.transfer_topo.tp_size
+        if (
+            remote_tp_size <= 0
+            or local_tp_size <= 0
+            or (
+                local_tp_size % remote_tp_size != 0
+                and remote_tp_size % local_tp_size != 0
+            )
+        ):
+            raise RuntimeError(
+                "NIXL DCP transfers with non-DCP-sharded cache groups require "
+                f"divisible local and remote TP sizes: local TP={local_tp_size}, "
+                f"remote TP={remote_tp_size}."
+            )
     if (
         worker._has_mamba
         and worker.dcp_size != remote_dcp_size
-        and (worker.dcp_size > 1 or worker._TRANSFER_MODE != "pull")
+        and worker._TRANSFER_MODE != "pull"
     ):
         raise RuntimeError(
             "Hybrid MLA+Mamba NIXL transfers with different DCP sizes only "
-            "support pulling from a DCP prefill into a non-DCP decode: "
+            "support pull mode: "
             f"local DCP={worker.dcp_size}, remote DCP={remote_dcp_size}, "
             f"transfer_mode={worker._TRANSFER_MODE}."
         )
-    if worker._dcp_replicated_groups and (
-        worker.dcp_size > 1 or (remote_dcp_size > 1 and worker._TRANSFER_MODE != "pull")
+    if (
+        worker._dcp_replicated_groups
+        and (worker.dcp_size > 1 or remote_dcp_size > 1)
+        and worker._TRANSFER_MODE != "pull"
     ):
         raise NotImplementedError(
             "NIXL with a DCP-replicated MLA draft cache only supports "
-            "pulling from a DCP prefill into a non-DCP decode: "
+            "pull mode under DCP: "
             f"local DCP={worker.dcp_size}, remote DCP={remote_dcp_size}, "
             f"transfer_mode={worker._TRANSFER_MODE}."
         )
