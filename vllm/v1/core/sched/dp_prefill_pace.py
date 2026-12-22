@@ -2,19 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DP-aware prefill chunk pacing for lockstep DP+EP MoE prefill domains.
 
-Under DP+EP (e.g. SM120 DP4+EP4 prefill), every MoE layer executes a lockstep
-AlltoAll dispatch/combine barrier across all DP ranks. When one rank schedules
-a full 8K-token prefill chunk while peer ranks are idle, loading external CPU
-KV cache asynchronously, or draining short warm-turn tails, those peer GPUs
-finish Attention+Dense in ~0.3 ms and stall at every layer's RDMA barrier.
+Under DP+EP (e.g. SM120 DP4+EP4 or SM103 DP4+EP32 prefill), every MoE layer
+executes a lockstep AlltoAll dispatch/combine barrier across all DP ranks. When
+one rank schedules a heavy prefill chunk (or a high-cached-KV chunk with slow
+pre-MoE Attention) while peer ranks are idle, loading external KV cache
+asynchronously, or running lighter/colder prefill chunks, faster peer GPUs
+stall at every layer's RDMA dispatch barrier.
 
 Each DP rank piggybacks a compact 3-float `_PaceRankRow` onto the existing
 `DPEngineCoreProc` `sync_dp_state` CPU all-reduce (zero extra RPCs, zero GPU
-syncs, zero KV pin mutations). From the gathered peer demand, every rank
-deterministically bounds its next step's prefill token budget when peers are
-idle or light, stays completely uncapped under saturated balanced load (so full
-8K/12K batches hit large-M MoE kernels such as VLLM_HUMMING_MASKED_PREFILL_2CTA), and
-escalates cleanly for persistent solo C=1 traffic.
+syncs, zero KV pin mutations). From the gathered peer effective demand, every
+rank deterministically bounds its next step's prefill token budget under
+token-count or context-KV skew, stays completely uncapped under homogeneous
+saturated load (including homogeneous 64K/128K high-hit batches), suppresses
+false `peer_decode` clamps on disaggregated pure-Prefill (`kv_producer`)
+workers, and escalates cleanly for persistent solo C=1 traffic.
 """
 
 from __future__ import annotations
@@ -35,20 +37,28 @@ _LOG_INTERVAL_S = 30.0
 _DEFAULT_CHUNK_UNIT = 2048
 
 _INT_KEYS = frozenset(
-    {"min_tokens", "align_tokens", "solo_escalate_steps", "load_wait_tokens"}
+    {
+        "min_tokens",
+        "align_tokens",
+        "solo_escalate_steps",
+        "load_wait_tokens",
+        "context_scale_tokens",
+    }
 )
-_FLOAT_KEYS = frozenset({"skew_ratio", "saturate_ratio"})
+_FLOAT_KEYS = frozenset({"skew_ratio", "saturate_ratio", "max_ctx_extra"})
+_KEY_ALIASES: dict[str, str] = {"ctx_scale": "context_scale_tokens"}
 _ALL_CONFIG_KEYS = _INT_KEYS | _FLOAT_KEYS
+_SUPPORTED_RAW_KEYS = _ALL_CONFIG_KEYS | frozenset(_KEY_ALIASES)
 
 
 class _PaceRankRow(NamedTuple):
     """Per-rank read-only demand snapshot all-gathered via `sync_dp_state`."""
 
-    # Prefill compute tokens this rank is ready to schedule on the next step.
+    # Context-weighted effective prefill demand this rank is ready to schedule.
     ready_tokens: float
     # Count of requests blocked on in-flight async KV load or about to launch one.
     pending_loads: float
-    # 1.0 if this rank has running decode requests, else 0.0.
+    # 1.0 if this rank has interactive running decode requests, else 0.0.
     has_decodes: float
 
 
@@ -59,7 +69,7 @@ PACE_ROW_SIZE = len(_PaceRankRow._fields)
 class DPPrefillPaceConfig:
     """Hyperparameters for :class:`DPPrefillPacePolicy`."""
 
-    # Minimum paced prefill token budget (0 = auto: RDMA chunk cap or 2048).
+    # Minimum paced prefill token budget (0 = auto: TP-scaled RDMA chunk cap or 2048).
     min_tokens: int = 0
     # Alignment granularity for paced caps (0 = auto: min_tokens).
     align_tokens: int = 0
@@ -74,6 +84,11 @@ class DPPrefillPaceConfig:
     # Minimum cap when an idle peer has an in-flight/pending async KV load
     # (0 = use min_tokens).
     load_wait_tokens: int = 0
+    # Cached KV context tokens per +1.0x pre-MoE Attention cost weight
+    # (0 disables context-KV weighting).
+    context_scale_tokens: int = 32768
+    # Maximum extra context multiplier above 1.0 (bounds mult in [1.0, 1.0 + max_ctx_extra]).
+    max_ctx_extra: float = 3.0
 
     def __post_init__(self) -> None:
         if self.min_tokens < 0:
@@ -97,6 +112,15 @@ class DPPrefillPaceConfig:
         if self.load_wait_tokens < 0:
             raise ValueError(
                 f"load_wait_tokens must be >= 0, got {self.load_wait_tokens}."
+            )
+        if self.context_scale_tokens < 0:
+            raise ValueError(
+                "context_scale_tokens must be >= 0, "
+                f"got {self.context_scale_tokens}."
+            )
+        if self.max_ctx_extra < 0.0 or not math.isfinite(self.max_ctx_extra):
+            raise ValueError(
+                f"max_ctx_extra must be finite and >= 0, got {self.max_ctx_extra}."
             )
 
 
@@ -125,32 +149,113 @@ def parse_dp_prefill_pace_config(raw: str) -> DPPrefillPaceConfig:
             key, val = entry.split("=", 1)
             items[key.strip()] = val.strip()
 
-    unknown = sorted(set(items) - _ALL_CONFIG_KEYS)
+    unknown = sorted(set(items) - _SUPPORTED_RAW_KEYS)
     if unknown:
         raise ValueError(
             f"Unknown VLLM_DP_PREFILL_PACE_CONFIG keys: {unknown}. "
-            f"Supported keys: {sorted(_ALL_CONFIG_KEYS)}."
+            f"Supported keys: {sorted(_SUPPORTED_RAW_KEYS)}."
         )
 
     kwargs: dict[str, Any] = {}
     for key, val in items.items():
-        kwargs[key] = float(val) if key in _FLOAT_KEYS else int(val)
+        canon = _KEY_ALIASES.get(key, key)
+        parsed_val: Any = float(val) if canon in _FLOAT_KEYS else int(val)
+        if canon in kwargs and kwargs[canon] != parsed_val:
+            raise ValueError(
+                f"Conflicting values for {canon} in VLLM_DP_PREFILL_PACE_CONFIG: "
+                f"{kwargs[canon]!r} vs {parsed_val!r}."
+            )
+        kwargs[canon] = parsed_val
     return DPPrefillPaceConfig(**kwargs)
 
 
 def default_dp_prefill_pace_chunk_unit(
-    max_budget: int, *, rdma_chunk_tokens: int = 0
+    max_budget: int,
+    *,
+    rdma_chunk_tokens: int = 0,
+    tp_size: int = 1,
 ) -> int:
     """Resolve default `chunk_unit` when `DPPrefillPaceConfig.min_tokens == 0`.
 
-    Uses `rdma_chunk_tokens` when explicitly configured; otherwise scales to
+    `VLLM_FLASHINFER_RDMA_MAX_CHUNK_TOKENS` (`rdma_chunk_tokens`) is specified
+    per TP rank (`max_tokens_per_rank` in `flashinfer_rdma.py`), whereas
+    `max_budget` (`max_num_scheduled_tokens`) is batch-wide across TP ranks.
+    Scales positive `rdma_chunk_tokens` by `max(1, tp_size)` (clamped to
+    `max_budget` when positive); otherwise scales to
     `min(512, max(256, max_budget // 4))` so non-RDMA deployments (e.g. Track C
     with `max_num_batched_tokens=2048`) pace at 512 rather than becoming a
     no-op at 2048.
     """
     if rdma_chunk_tokens > 0:
-        return rdma_chunk_tokens
+        batch_chunk = rdma_chunk_tokens * max(1, tp_size)
+        return min(max_budget, batch_chunk) if max_budget > 0 else batch_chunk
     return min(512, max(256, max_budget // 4))
+
+
+def is_disagg_prefill_config(vllm_config: Any) -> bool:
+    """Whether `vllm_config` configures a disaggregated pure-Prefill worker.
+
+    Handles both standalone P/D producers (`kv_role == "kv_producer"`) and
+    `MultiConnector` deployments with outer `kv_role == "kv_both"` pairing a
+    P/D handoff producer (e.g. `NixlConnector` with `kv_role == "kv_producer"`)
+    with a shared KV store (e.g. `MooncakeStoreConnector` with
+    `kv_role == "kv_both"`), while preserving `False` for Decode consumers and
+    unified mixed P+D workers.
+    """
+    if vllm_config is None:
+        return False
+    if (
+        getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True
+        or getattr(vllm_config, "is_dsv41_cache_only_prefill", False) is True
+    ):
+        return True
+
+    ktc = getattr(vllm_config, "kv_transfer_config", None)
+    if ktc is None:
+        return False
+
+    connector_name = getattr(ktc, "kv_connector", None)
+    if connector_name == "MultiConnector":
+        extra = getattr(ktc, "kv_connector_extra_config", None)
+        children = extra.get("connectors", []) if isinstance(extra, dict) else []
+        child_roles = [
+            c.get("kv_role")
+            for c in children
+            if isinstance(c, dict) and c.get("kv_role")
+        ]
+        if child_roles:
+            return any(r == "kv_producer" for r in child_roles) and not any(
+                r == "kv_consumer" for r in child_roles
+            )
+
+    kv_role = getattr(ktc, "kv_role", None)
+    if kv_role == "kv_producer":
+        return True
+    if kv_role in ("kv_consumer", "kv_both"):
+        return False
+    return bool(
+        getattr(ktc, "is_kv_producer", False)
+        and not getattr(ktc, "is_kv_consumer", False)
+    )
+
+
+def _is_non_interactive_decode_req(req: Any) -> bool:
+    """Whether a `not req.is_prefill_chunk` running request is a disaggregated
+    prefill handoff (`do_remote_decode`) or single-token/completed request that
+    will never run interactive multi-token decode steps."""
+    kv_params = getattr(req, "kv_transfer_params", None)
+    if isinstance(kv_params, dict) and bool(kv_params.get("do_remote_decode")):
+        return True
+    if getattr(req, "single_token_output", False) is True:
+        return True
+    max_tokens = getattr(req, "max_tokens", None)
+    if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
+        if max_tokens <= 1:
+            return True
+        num_output = getattr(req, "num_output_tokens", 0)
+        if isinstance(num_output, int) and num_output >= max_tokens:
+            return True
+    return False
 
 
 class DPPrefillPacePolicy:
@@ -158,8 +263,8 @@ class DPPrefillPacePolicy:
 
     Computes an optional prefill token cap for `dp_rank` given the gathered
     `_PaceRankRow` snapshots from every DP rank. Always fails open (`None`) on
-    invalid/non-finite inputs, single-rank domains, idle resets, or saturated
-    balanced loads.
+    invalid/non-finite inputs, single-rank domains, idle resets, or homogeneous
+    saturated loads.
     """
 
     def __init__(
@@ -186,6 +291,37 @@ class DPPrefillPacePolicy:
         self._solo_steps: int = 0
         self._num_ranks: int | None = None
 
+    @property
+    def max_ctx_mult(self) -> float:
+        if self.config.context_scale_tokens <= 0 or self.config.max_ctx_extra <= 0.0:
+            return 1.0
+        return 1.0 + self.config.max_ctx_extra
+
+    @property
+    def max_effective_demand(self) -> float:
+        return float(self.max_budget) * self.max_ctx_mult
+
+    def context_multiplier(self, mean_ctx_tokens: float) -> float:
+        """Compute pre-MoE Attention cost multiplier in `[1.0, max_ctx_mult]`.
+
+        Contexts up to half `context_scale_tokens` (16K at default 32K scale)
+        stay at 1.0x where sparse/MLA prefill Attention is sub-millisecond;
+        longer cached contexts scale linearly up to `1.0 + max_ctx_extra`.
+        """
+        scale = self.config.context_scale_tokens
+        max_extra = self.config.max_ctx_extra
+        if (
+            scale <= 0
+            or max_extra <= 0.0
+            or not math.isfinite(mean_ctx_tokens)
+            or mean_ctx_tokens <= 0.0
+        ):
+            return 1.0
+        knee = 0.5 * float(scale)
+        if mean_ctx_tokens <= knee:
+            return 1.0
+        return 1.0 + min(max_extra, (mean_ctx_tokens - knee) / float(scale))
+
     def reset(self) -> None:
         """Reset state when all DP ranks go idle."""
         self.step_token_cap = None
@@ -197,6 +333,7 @@ class DPPrefillPacePolicy:
         *,
         dp_rank: int,
         suppress_solo_escalation: bool = False,
+        local_ctx_mult: float = 1.0,
     ) -> tuple[int | None, str]:
         """Update `step_token_cap` from all ranks' rows and return `(cap, reason)`."""
         num_ranks = len(rows)
@@ -216,10 +353,19 @@ class DPPrefillPacePolicy:
             self._solo_steps = 0
         self._num_ranks = num_ranks
 
+        eff_mult = (
+            min(local_ctx_mult, self.max_ctx_mult)
+            if (
+                self.config.context_scale_tokens > 0
+                and math.isfinite(local_ctx_mult)
+                and local_ctx_mult >= 1.0
+            )
+            else 1.0
+        )
+
         parsed = [_PaceRankRow(*r) for r in rows]
-        demands = [
-            max(0.0, min(float(self.max_budget), r.ready_tokens)) for r in parsed
-        ]
+        max_eff = self.max_effective_demand
+        demands = [max(0.0, min(max_eff, r.ready_tokens)) for r in parsed]
         my_demand = demands[dp_rank]
         peer_demands = [demands[i] for i in range(num_ranks) if i != dp_rank]
         peer_pending_loads = sum(
@@ -228,12 +374,18 @@ class DPPrefillPacePolicy:
         peer_has_decodes = any(
             parsed[i].has_decodes > 0.0 for i in range(num_ranks) if i != dp_rank
         )
-        peer_mean = sum(peer_demands) / len(peer_demands)
+        peer_mean_eff = sum(peer_demands) / len(peer_demands)
+        # Convert peer effective pre-MoE demand into local-rank token units so
+        # homogeneous high-context batches cancel `m / m == 1` (staying uncapped
+        # at full `max_budget`) while high-context stragglers scale down to
+        # match cold peers' pre-MoE Attention wall time before MoE dispatch.
+        peer_mean = peer_mean_eff / eff_mult
         active_ranks = sum(1 for d in demands if d > 0.0)
 
         # Saturated balanced load: disengage completely so full batches hit
         # peak throughput and large-M MoE kernels (e.g. VLLM_HUMMING_MASKED_PREFILL_2CTA).
-        if peer_mean >= self.max_budget * self.config.saturate_ratio:
+        sat_threshold = self.max_budget * self.config.saturate_ratio
+        if peer_mean >= sat_threshold:
             self._solo_steps = 0
             self.step_token_cap = None
             return None, "saturated"
@@ -266,7 +418,7 @@ class DPPrefillPacePolicy:
         else:
             floor_tokens = self.min_tokens
             if peer_mean > 0.0:
-                reason = "peer_skew"
+                reason = "ctx_skew" if peer_mean_eff >= sat_threshold else "peer_skew"
             elif peer_has_decodes:
                 reason = "peer_decode"
             else:
@@ -307,6 +459,10 @@ class DPPrefillPacer:
             chunk_unit=chunk_unit,
             config=config,
         )
+        self._suppress_decode_active = is_disagg_prefill_config(
+            getattr(scheduler, "vllm_config", None)
+        )
+        self._local_ctx_mult: float = 1.0
         self._bypass_next_step = False
         self._reasons: dict[str, int] = {}
         self._cap_sum = 0
@@ -316,6 +472,14 @@ class DPPrefillPacer:
     @property
     def step_token_cap(self) -> int | None:
         return self.policy.step_token_cap
+
+    @property
+    def suppress_decode_active(self) -> bool:
+        return self._suppress_decode_active
+
+    @property
+    def local_ctx_mult(self) -> float:
+        return self._local_ctx_mult
 
     def local_row(self) -> _PaceRankRow:
         """Strictly read-only snapshot of this rank's next-step prefill demand.
@@ -327,22 +491,31 @@ class DPPrefillPacer:
 
         sched = self._scheduler
         if sched._pause_state == PauseState.PAUSED_ALL:
+            self._local_ctx_mult = 1.0
             return _PaceRankRow(0.0, 0.0, 0.0)
 
         max_budget = self.policy.max_budget
         ready_tokens = 0
+        weighted_ctx_tokens = 0.0
         pending_loads = 0
         has_decodes = False
 
         for req in sched.running:
-            if not req.is_prefill_chunk:
-                has_decodes = True
-                continue
             if sched._needs_no_more_steps(req):
                 continue
+            if not req.is_prefill_chunk:
+                if (
+                    not self._suppress_decode_active
+                    and not _is_non_interactive_decode_req(req)
+                ):
+                    has_decodes = True
+                continue
             rem = req.num_tokens - req.num_computed_tokens
-            if rem > 0:
-                ready_tokens = min(max_budget, ready_tokens + rem)
+            if rem > 0 and ready_tokens < max_budget:
+                take = min(rem, max_budget - ready_tokens)
+                ctx = max(0, req.num_computed_tokens)
+                ready_tokens += take
+                weighted_ctx_tokens += float(take) * float(ctx)
 
         free_slots = (
             sched.max_num_active_reqs
@@ -371,7 +544,10 @@ class DPPrefillPacer:
                     # Finished async load waiting to resume compute.
                     if slots_used < free_slots:
                         rem = max(1, req.num_tokens - req.num_computed_tokens)
-                        ready_tokens = min(max_budget, ready_tokens + rem)
+                        take = min(rem, max_budget - ready_tokens)
+                        ctx = max(0, req.num_computed_tokens, req.num_tokens - rem)
+                        ready_tokens += take
+                        weighted_ctx_tokens += float(take) * float(ctx)
                         slots_used += 1
                     continue
                 if not sched._can_start_waiting(req):
@@ -381,11 +557,24 @@ class DPPrefillPacer:
                     continue
                 if slots_used < free_slots:
                     rem = max(1, sched._get_residual_sjf_tokens(req))
-                    ready_tokens = min(max_budget, ready_tokens + rem)
+                    take = min(rem, max_budget - ready_tokens)
+                    ctx = max(0, req.num_computed_tokens, req.num_tokens - rem)
+                    ready_tokens += take
+                    weighted_ctx_tokens += float(take) * float(ctx)
                     slots_used += 1
 
+        if ready_tokens > 0:
+            mean_ctx = weighted_ctx_tokens / float(ready_tokens)
+            self._local_ctx_mult = self.policy.context_multiplier(mean_ctx)
+        else:
+            self._local_ctx_mult = 1.0
+
+        eff_ready = min(
+            self.policy.max_effective_demand,
+            float(ready_tokens) * self._local_ctx_mult,
+        )
         return _PaceRankRow(
-            float(ready_tokens),
+            eff_ready,
             float(pending_loads),
             1.0 if has_decodes else 0.0,
         )
@@ -401,10 +590,14 @@ class DPPrefillPacer:
         if idle:
             self.policy.reset()
             self._bypass_next_step = False
+            self._local_ctx_mult = 1.0
             return
         dp_rank = self._scheduler.parallel_config.data_parallel_rank
         cap, reason = self.policy.update(
-            rows, dp_rank=dp_rank, suppress_solo_escalation=held
+            rows,
+            dp_rank=dp_rank,
+            suppress_solo_escalation=held,
+            local_ctx_mult=self._local_ctx_mult,
         )
         self._reasons[reason] = self._reasons.get(reason, 0) + 1
         if cap is not None:
@@ -426,7 +619,10 @@ class DPPrefillPacer:
         cap = self.policy.step_token_cap
         if cap is None or token_budget <= 0:
             return token_budget, False
-        effective_cap = cap + max(0, planned_decode_tokens)
+        decode_reserve = (
+            0 if self._suppress_decode_active else max(0, planned_decode_tokens)
+        )
+        effective_cap = cap + decode_reserve
         if effective_cap < token_budget:
             return effective_cap, True
         return token_budget, False

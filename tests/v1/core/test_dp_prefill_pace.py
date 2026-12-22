@@ -865,3 +865,134 @@ def test_env_vars_registered_default_off_and_classified():
         in envs_src
     )
     assert 'os.environ.get("VLLM_SJF_ADAPTIVE_AGED", "0")' in envs_src
+
+
+def test_default_chunk_unit_scales_rdma_chunk_by_tp_size():
+    # Per-TP-rank 512 rows on TP=8 -> 4096 batch-wide chunk unit (not 512!).
+    assert (
+        dpp.default_dp_prefill_pace_chunk_unit(
+            8192, rdma_chunk_tokens=512, tp_size=8
+        )
+        == 4096
+    )
+    # Clamps to max_budget when rdma_chunk * tp_size exceeds max_budget.
+    assert (
+        dpp.default_dp_prefill_pace_chunk_unit(
+            8192, rdma_chunk_tokens=2048, tp_size=8
+        )
+        == 8192
+    )
+    # Legacy tp_size=1 unchanged.
+    assert (
+        dpp.default_dp_prefill_pace_chunk_unit(8192, rdma_chunk_tokens=2048)
+        == 2048
+    )
+
+
+def test_disagg_prefill_multiconnector_suppresses_false_peer_decode():
+    class _FakeKTC:
+        def __init__(self, kv_connector, kv_role, extra=None):
+            self.kv_connector = kv_connector
+            self.kv_role = kv_role
+            self.kv_connector_extra_config = extra or {}
+            self.is_kv_producer = kv_role in ("kv_producer", "kv_both")
+            self.is_kv_consumer = kv_role in ("kv_consumer", "kv_both")
+
+    class _FakeVllmCfg:
+        def __init__(self, ktc):
+            self.kv_transfer_config = ktc
+
+    # sg308 MultiConnector(NixlConnector[kv_producer] + MooncakeStoreConnector[kv_both])
+    mc_prefill = _FakeVllmCfg(
+        _FakeKTC(
+            "MultiConnector",
+            "kv_both",
+            {
+                "connectors": [
+                    {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                    {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"},
+                ]
+            },
+        )
+    )
+    assert dpp.is_disagg_prefill_config(mc_prefill) is True
+
+    # Decode MultiConnector(NixlConnector[kv_consumer] + MooncakeStoreConnector[kv_both])
+    mc_decode = _FakeVllmCfg(
+        _FakeKTC(
+            "MultiConnector",
+            "kv_both",
+            {
+                "connectors": [
+                    {"kv_connector": "NixlConnector", "kv_role": "kv_consumer"},
+                    {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"},
+                ]
+            },
+        )
+    )
+    assert dpp.is_disagg_prefill_config(mc_decode) is False
+
+    sched = _FakeScheduler(dp_rank=0, max_budget=8192)
+    sched.vllm_config = mc_prefill
+    pacer = dpp.DPPrefillPacer(sched, chunk_unit=4096)
+    assert pacer.suppress_decode_active is True
+
+    # 1-token post-prefill handoff request must NOT emit has_decodes=1.0
+    handoff = _FakeReq(
+        "pf_done",
+        num_tokens=8192,
+        num_computed_tokens=8192,
+        status=RequestStatus.RUNNING,
+        is_prefill_chunk=False,
+    )
+    sched.running = [handoff]
+    row = pacer.local_row()
+    assert row.has_decodes == 0.0
+
+
+def test_context_kv_weighting_homogeneous_invariance_and_skew_equalization():
+    # 1. Homogeneous 64K 90%-hit across all 4 DP ranks -> stays uncapped (None, "saturated")!
+    scheds = [_FakeScheduler(dp_rank=r, max_budget=8192) for r in range(4)]
+    pacers = [dpp.DPPrefillPacer(s, chunk_unit=2048) for s in scheds]
+    for s in scheds:
+        s.running = [
+            _FakeReq(
+                "hit64k",
+                num_tokens=67192,
+                num_computed_tokens=59000,
+                status=RequestStatus.RUNNING,
+            )
+        ]
+    rows = [tuple(p.local_row()) for p in pacers]
+    assert pacers[0].local_ctx_mult > 2.0
+    for p in pacers:
+        p.on_dp_sync(rows, idle=False)
+        assert p.step_token_cap is None
+
+    # 2. Cross-DP context skew: Rank 0 has 140K cached KV (heavy DSA Attention)
+    # while Ranks 1..3 run cold 8K (0 cached KV) -> Rank 0 caps down to 4096
+    # while cold Ranks 1..3 run uncapped 8192!
+    scheds[0].running = [
+        _FakeReq(
+            "heavy_ctx",
+            num_tokens=148192,
+            num_computed_tokens=140000,
+            status=RequestStatus.RUNNING,
+        )
+    ]
+    for r in (1, 2, 3):
+        scheds[r].running = [
+            _FakeReq(
+                f"cold_{r}",
+                num_tokens=8192,
+                num_computed_tokens=0,
+                status=RequestStatus.RUNNING,
+            )
+        ]
+    skew_rows = [tuple(p.local_row()) for p in pacers]
+    for p in pacers:
+        p.on_dp_sync(skew_rows, idle=False)
+    assert pacers[0].step_token_cap is not None
+    assert pacers[0].step_token_cap <= 4096
+    for r in (1, 2, 3):
+        assert pacers[r].step_token_cap is None
