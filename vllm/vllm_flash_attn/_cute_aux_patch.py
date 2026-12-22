@@ -12,6 +12,7 @@ when it flattens to zero MLIR values and prevents clean `.cuteaot` caching.
 from __future__ import annotations
 
 import importlib
+import sys
 from typing import Any
 
 _PATCHED_CLASSES: set[type] = set()
@@ -154,14 +155,19 @@ def patch_aux_data_class(aux_cls: type) -> type:
     return aux_cls
 
 
-def ensure_fa4_aux_data_jit_argument() -> bool:
+def ensure_fa4_aux_data_jit_argument(*, import_if_missing: bool = True) -> bool:
     """Patch `AuxData` in `{vllm.vllm_flash_attn,flash_attn}.cute.utils`."""
     patched = False
     for mod_name in ("vllm.vllm_flash_attn.cute.utils", "flash_attn.cute.utils"):
-        try:
-            mod = importlib.import_module(mod_name)
-        except Exception:
-            continue
+        if import_if_missing:
+            try:
+                mod = importlib.import_module(mod_name)
+            except Exception:
+                continue
+        else:
+            mod = sys.modules.get(mod_name)
+            if mod is None:
+                continue
         aux_cls = getattr(mod, "AuxData", None)
         if isinstance(aux_cls, type):
             patch_aux_data_class(aux_cls)

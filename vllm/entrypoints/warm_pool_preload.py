@@ -300,6 +300,11 @@ def _clear_prefork_device_caches() -> None:
     plat_utils = sys.modules.get("vllm.utils.platform_utils")
     if plat_utils is not None:
         _clear_cache_if_present(getattr(plat_utils, "is_uva_available", None))
+    quack_utils = sys.modules.get("quack.cute_dsl_utils")
+    if quack_utils is not None:
+        _clear_cache_if_present(
+            getattr(quack_utils, "_get_device_capacity_cached", None)
+        )
 
 
 def preload_module_list(modules: Sequence[str]) -> tuple[list[str], float]:
@@ -311,10 +316,19 @@ def preload_module_list(modules: Sequence[str]) -> tuple[list[str], float]:
     dev_fds_before = {fd for fd, _ in _open_accelerator_device_fds()}
     mgmt_init_before = _initialized_mgmt_libs()
     orig_device_count_nvml: Any = None
+    orig_get_device_capability: Any = None
     torch_cuda_mod: Any = None
 
+    def _prefork_get_device_capability(device: Any = None) -> tuple[int, int]:
+        if _prefork_device_count_nvml() > 0:
+            cap = get_prefork_device_capability()
+            if cap is not None:
+                return cap
+        assert orig_get_device_capability is not None
+        return orig_get_device_capability(device)
+
     def _maybe_patch_torch_nvml() -> None:
-        nonlocal orig_device_count_nvml, torch_cuda_mod
+        nonlocal orig_device_count_nvml, orig_get_device_capability, torch_cuda_mod
         if torch_cuda_mod is not None:
             return
         torch_mod = sys.modules.get("torch")
@@ -323,6 +337,9 @@ def preload_module_list(modules: Sequence[str]) -> tuple[list[str], float]:
             torch_cuda_mod = cuda_mod
             orig_device_count_nvml = cuda_mod._device_count_nvml
             cuda_mod._device_count_nvml = _prefork_device_count_nvml
+            if hasattr(cuda_mod, "get_device_capability"):
+                orig_get_device_capability = cuda_mod.get_device_capability
+                cuda_mod.get_device_capability = _prefork_get_device_capability
 
     _PRELOAD_IN_PROGRESS = True
     _PRELOAD_PROBE_CACHE.clear()
@@ -339,6 +356,8 @@ def preload_module_list(modules: Sequence[str]) -> tuple[list[str], float]:
         _PRELOAD_PROBE_CACHE.clear()
         if torch_cuda_mod is not None and orig_device_count_nvml is not None:
             torch_cuda_mod._device_count_nvml = orig_device_count_nvml
+        if torch_cuda_mod is not None and orig_get_device_capability is not None:
+            torch_cuda_mod.get_device_capability = orig_get_device_capability
         _clear_prefork_device_caches()
 
     init_backends = _initialized_torch_backends(sys.modules.get("torch"))
