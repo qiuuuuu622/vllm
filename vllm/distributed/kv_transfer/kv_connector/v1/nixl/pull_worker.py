@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    BlockIds,
+    EngineId,
+    TransferTopology,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _LocalDescs,
@@ -239,10 +243,19 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         source_ranks = self.source_ranks[engine_id]
         all_source_ranks = sorted(set().union(*source_ranks))
         remote_info = self.transfer_topo.get_engine_info(engine_id)
-        # Local ranks reading each remote rank, all of which must notify it.
-        num_consumers = self.transfer_topo.dcp_consumer_count(
-            remote_info.remote_tp_size, remote_info.remote_dcp_size
-        )
+        topo = self.transfer_topo
+
+        def consumer_count(remote_rank: int) -> int:
+            # Local ranks handshaking with `remote_rank`, all of which notify it.
+            if isinstance(topo, TransferTopology):
+                return topo.dcp_consumer_count(
+                    remote_info.remote_tp_size,
+                    remote_info.remote_dcp_size,
+                    remote_rank=remote_rank,
+                )
+            return topo.dcp_consumer_count(
+                remote_info.remote_tp_size, remote_info.remote_dcp_size
+            )
         # One stage per PP rank of the remote; a PP=1 remote is a single stage.
         stages = self._remote_stages[engine_id]
 
@@ -352,13 +365,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 if not _is_attention_spec(self._group_spec_types[group]):
                     covered[group] = range(len(local))
                     return local, remote
-                assert not replicated or len(local) <= len(remote), (
+                unsharded_in_dcp = (
+                    dcp_active and not self._is_group_dcp_sharded(group)
+                )
+                assert not unsharded_in_dcp or len(local) <= len(remote), (
                     f"Group {group}: decode needs {len(local)} blocks, "
                     f"prefill sent {len(remote)}"
                 )
-                # DCP shares out a request's blocks from its first, so the
-                # blocks in our prefix cache have to be counted.
-                counts_from_first_token = dcp_active and not replicated
+                # DCP shares out a sharded group's blocks from the request's
+                # first token, so the blocks in our prefix cache have to be
+                # counted. Unsharded groups hold every token position on every
+                # DCP rank and pair from the end of the sequence.
+                counts_from_first_token = dcp_active and not unsharded_in_dcp
                 if self._dsv41_handoff:
                     counts_from_first_token = not self._is_sliding_window(group)
                 local, remote, covered[group] = self._pair_blocks(
@@ -375,11 +393,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     ),
                     num_tokens=num_tokens,
                 )
-                # Only a DCP-replicated group is read whole. Otherwise the
-                # remote rank may lack blocks we hold: a DCP rank allocates
-                # past the last token, and with different block sizes the
-                # receive post-process zeroes what no read covers.
-                if covered[group].start and replicated:
+                # An unsharded group under DCP is held across all token
+                # positions on every DCP rank. Otherwise the remote rank may
+                # lack blocks we hold: a DCP rank allocates past the last
+                # token, and with different block sizes the receive
+                # post-process zeroes what no read covers.
+                if covered[group].start and unsharded_in_dcp:
                     raise ValueError("Remote KV pages do not cover the requested range")
                 if covered[group].start and self._dsv41_handoff:
                     raise ValueError(
@@ -392,9 +411,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 blocks = [blocks_read_from(rank, group) for group in range(num_groups)]
                 local_ids: BlockIds = [local for local, _ in blocks]
                 remote_ids: BlockIds = [remote for _, remote in blocks]
-                if not dcp_active:
+                if self._has_mamba or not dcp_active:
                     # Attention blocks are paired already; this pairs the state
-                    # blocks.
+                    # blocks (including under DCP when local/remote state slot
+                    # counts differ on prefix hits or final-token recompute).
                     local_ids, remote_ids = self._apply_prefix_caching(
                         decode_block_ids=local_ids,
                         prefill_block_ids=remote_ids,
@@ -435,7 +455,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     request_id=req_id,
                     dst_engine_id=meta.remote.engine_id,
                     remote_request_id=meta.remote.request_id,
-                    expected_consumers=num_consumers,
+                    expected_consumers=consumer_count(rank),
                     awaiting_kvs=meta.awaiting_kvs,
                     stage=stage,
                 ):
@@ -448,11 +468,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         read_ranks = {
             (stage.pp_rank, rank) for rank in reads for stage in stages.values()
         }
-        notif_id = f"{meta.remote.request_id}:{num_consumers}".encode()
         remote_agents = self._remote_agents[meta.remote.engine_id]
         for rank_to_notify, agent in remote_agents.items():
             if rank_to_notify in read_ranks:
                 continue
+            notif_id = (
+                f"{meta.remote.request_id}:{consumer_count(rank_to_notify[1])}".encode()
+            )
             try:
                 self.nixl_wrapper.send_notif(agent, notif_msg=notif_id)
             except Exception as e:

@@ -270,6 +270,21 @@ class NixlBaseConnectorWorker:
         block = torch.empty_permuted(shape, layout, dtype=torch.int8, device="meta")
         return block.as_strided(shape, (block_len, *block.stride()[1:]))
 
+    def _is_group_dcp_sharded(self, group: int) -> bool:
+        """Whether transfer group `group` shards token positions across DCP."""
+        if group in getattr(self, "_dcp_replicated_groups", ()):
+            return False
+        transfer_groups = getattr(
+            getattr(self, "kv_cache_config", None), "transfer_groups", None
+        )
+        if isinstance(transfer_groups, (list, tuple)) and group < len(transfer_groups):
+            kv_group = transfer_groups[group]
+            specs = getattr(kv_group, "kv_cache_specs", None)
+            if isinstance(specs, dict) and specs:
+                return next(iter(specs.values())).dcp_sharded
+            return bool(getattr(kv_group, "dcp_sharded", False))
+        return issubclass(self._group_spec_types[group], AttentionSpec)
+
     def _tp_byte_ranges(
         self,
         nixl_agent_meta: NixlAgentMetadata,
@@ -334,13 +349,15 @@ class NixlBaseConnectorWorker:
             }
 
             # TP: pair our shards with those of the remote. DCP shares out a
-            # request's blocks among ranks that hold the same shards, so a
-            # sender's ranks count by DCP group. It leaves recurrent state
-            # alone.
+            # DCP-sharded group's blocks among ranks that hold the same shards,
+            # so a sender's ranks count by DCP group. It leaves recurrent state
+            # and non-DCP attention groups (e.g. GQA or replicated MLA drafts)
+            # sharded across TP alone.
+            is_dcp_sharded = spec.dcp_sharded and group not in getattr(
+                self, "_dcp_replicated_groups", ()
+            )
             dcp_size, remote_dcp = (
-                (topo.dcp_size, remote_dcp_size)
-                if isinstance(spec, AttentionSpec)
-                else (1, 1)
+                (topo.dcp_size, remote_dcp_size) if is_dcp_sharded else (1, 1)
             )
             if not receiving and dcp_size != remote_dcp:
                 # A push pairs the two ranks' blocks of a request in order.
@@ -365,7 +382,7 @@ class NixlBaseConnectorWorker:
                 rank: pairs_by_group[rank // remote_group_size]
                 for rank in range(remote_tp_size)
                 if rank // remote_group_size in pairs_by_group
-                and topo.shares_blocks(rank, remote_dcp)
+                and (not is_dcp_sharded or topo.shares_blocks(rank, remote_dcp))
             }
 
             # Bytes: the runs of each pair that are contiguous on both sides,
@@ -1535,6 +1552,10 @@ class NixlBaseConnectorWorker:
         # by #61452's _sync_block_size_with_kernel in __init__ — do not
         # re-divide here (that double-applies and collapses block_size).
         self._physical_blocks_per_group = physical_blocks_per_group
+        sharded_flags = [
+            self._is_group_dcp_sharded(g)
+            for g in range(len(config.transfer_groups))
+        ]
         self.transfer_topo = TransferTopology(
             tp_rank=self.transfer_tp_rank,
             tp_size=self.transfer_tp_size,
@@ -1551,6 +1572,8 @@ class NixlBaseConnectorWorker:
             if not self._has_mamba
             else None,
             is_mamba=self._has_mamba,
+            has_sharded_dcp_groups=any(sharded_flags) if sharded_flags else True,
+            has_unsharded_dcp_groups=not all(sharded_flags),
         )
         self.compat_hash = compute_nixl_compatibility_hash(
             self.vllm_config,
