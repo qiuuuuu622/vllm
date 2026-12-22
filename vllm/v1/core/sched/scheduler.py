@@ -743,6 +743,18 @@ class Scheduler(SchedulerInterface):
         self.pp_microbatch_cap = PPMicrobatchCap.create(
             self, self.parallel_config.pipeline_parallel_size
         )
+        mamba_group_block_sizes = [
+            group.block_size
+            for group in kv_cache_config.kv_cache_groups
+            if isinstance(group.manager_config.params, MambaManager.Params)
+        ]
+        self.mamba_block_size: int | None = (
+            min(mamba_group_block_sizes)
+            if mamba_group_block_sizes
+            else getattr(self.cache_config, "mamba_block_size", None)
+        )
+        self._pad_spec_mamba_split_pending = False
+        self._draining_pad_spec_mamba_split = False
         mamba_params = [
             group.manager_config.params
             for group in kv_cache_config.kv_cache_groups
@@ -958,8 +970,20 @@ class Scheduler(SchedulerInterface):
         empty running batch returns 0 so a lone 1-token handoff runs `q=1`
         directly in a full decode CUDA graph without wasted draft slots.
         """
-        if self.num_spec_tokens <= 0 or self.dynamic_spec_controller is not None:
+        if (
+            self.num_spec_tokens <= 0
+            or self.dynamic_spec_controller is not None
+            or getattr(self, "_draining_pad_spec_mamba_split", False)
+        ):
             return 0
+        if envs.VLLM_KIMI_K3_B300_PAD_SPEC_LADDER_GUARD:
+            for req in (*scheduled_running_reqs, *scheduled_new_reqs):
+                req_id = req.request_id
+                if (
+                    len(scheduled_spec_decode_tokens.get(req_id, ())) == 0
+                    and num_scheduled_tokens.get(req_id) == 1
+                ):
+                    return 0
         if self.dynamic_sd_lookup is None:
             return self.num_spec_tokens
         if not scheduled_running_reqs:
@@ -1024,19 +1048,32 @@ class Scheduler(SchedulerInterface):
         """
         if not envs.VLLM_KIMI_K3_B300_PAD_SPEC_LADDER_GUARD or pad_spec_tokens <= 0:
             return False
-        mamba_bs = int(self.cache_config.block_size)
+        raw_mamba_bs = (
+            getattr(self, "mamba_block_size", None)
+            or getattr(self.cache_config, "mamba_block_size", None)
+            or self.cache_config.block_size
+        )
+        mamba_bs = int(raw_mamba_bs)
         if mamba_bs <= 0:
             return False
-        if (
-            getattr(self, "mamba_partial_cache_hit", False)
-            and getattr(self, "hash_block_size", 0) > 0
-        ):
-            mamba_bs = min(mamba_bs, int(self.hash_block_size))
         start = (
             request.num_computed_tokens
             + num_new_local_computed_tokens
             + num_external_computed_tokens
         )
+        use_kda_recoverssm = bool(
+            getattr(self.cache_config, "use_kda_recoverssm", False)
+        )
+        if getattr(self, "mamba_partial_cache_hit", False) and getattr(
+            self, "hash_block_size", 0
+        ) > 0:
+            if not use_kda_recoverssm:
+                mamba_bs = min(mamba_bs, int(self.hash_block_size))
+            elif (
+                getattr(self, "mamba_shared_prefix_checkpoint", False)
+                and getattr(request, "shared_prefix_boundary", 0) == start + 1
+            ):
+                return False
         # cdiv(start + 1 + pad_k, bs) == cdiv(start + 1, bs)
         # <=> (start + pad_k) // bs == start // bs.
         return (start + pad_spec_tokens) // mamba_bs == start // mamba_bs
@@ -1352,6 +1389,25 @@ class Scheduler(SchedulerInterface):
             # before sharing the remaining budget among prefills.
             self.running.sort(key=lambda r: r.is_prefill_chunk)
 
+        drain_mamba_boundary_admissions = False
+        held_running_spec_k: int | None = None
+        if envs.VLLM_KIMI_K3_B300_PAD_SPEC_LADDER_GUARD and getattr(
+            self, "_pad_spec_mamba_split_pending", False
+        ):
+            self._pad_spec_mamba_split_pending = False
+            num_active = len(self.running) + self.num_waiting_for_streaming_input
+            if (
+                self._pause_state != PauseState.PAUSED_ALL
+                and token_budget > 0
+                and num_active < self.max_num_active_reqs
+                and not should_defer_prefills
+                and any(bool(r.spec_token_ids) for r in self.running)
+                and bool(self._waiting_requests_taking_tokens())
+            ):
+                drain_mamba_boundary_admissions = True
+                defer_prefills = False
+        self._draining_pad_spec_mamba_split = drain_mamba_boundary_admissions
+
         # First, schedule the RUNNING requests.
         replay_token_budget: int | None = (
             self._step_replay_token_budget(self._planned_running_decode_tokens())
@@ -1365,6 +1421,19 @@ class Scheduler(SchedulerInterface):
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
+            if drain_mamba_boundary_admissions:
+                if request.is_prefill_chunk or request.spec_token_ids:
+                    if request.spec_token_ids and not request.is_prefill_chunk:
+                        k_req = len(request.spec_token_ids)
+                        if held_running_spec_k is None:
+                            held_running_spec_k = k_req
+                        elif held_running_spec_k != k_req:
+                            held_running_spec_k = 0
+                    req_index += 1
+                    continue
+                if len(scheduled_running_reqs) >= 64:
+                    req_index += 1
+                    continue
 
             if plan_prefills and request.is_prefill_chunk:
                 plan_prefills = False
@@ -2275,6 +2344,43 @@ class Scheduler(SchedulerInterface):
                     # requests, which have output tokens.
                     num_new_tokens = request.num_tokens - num_computed_tokens
 
+                    if drain_mamba_boundary_admissions:
+                        if (
+                            num_new_tokens != 1
+                            or len(scheduled_running_reqs) + len(scheduled_new_reqs)
+                            >= 64
+                        ):
+                            if request_queue is self.async_kv_waiting:
+                                take_async_kv = False
+                                continue
+                            if (
+                                take_async_kv
+                                and self.scheduler_config.max_num_inflight_kv_loads
+                                and self._pause_state == PauseState.UNPAUSED
+                            ):
+                                skip_prefill_admissions = True
+                                continue
+                            break
+                        if (
+                            held_running_spec_k is not None
+                            and held_running_spec_k > 0
+                            and self._pad_spec_exceeds_dynamic_ladder(
+                                len(self.running) + 1, held_running_spec_k
+                            )
+                        ):
+                            ladder_deferred_waiting_reqs += 1
+                            if request_queue is self.async_kv_waiting:
+                                take_async_kv = False
+                                continue
+                            if (
+                                take_async_kv
+                                and self.scheduler_config.max_num_inflight_kv_loads
+                                and self._pause_state == PauseState.UNPAUSED
+                            ):
+                                skip_prefill_admissions = True
+                                continue
+                            break
+
                     # Pad new decode requests to uniform spec decoding size to
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
@@ -2422,6 +2528,30 @@ class Scheduler(SchedulerInterface):
                             # request must keep all 1 + pad_spec_tokens rows or the
                             # sampler's row count stops matching its query rows,
                             # so drop the padding instead of shortening it.
+                            if (
+                                envs.VLLM_KIMI_K3_B300_PAD_SPEC_LADDER_GUARD
+                                and scheduled_spec_decode_tokens
+                            ):
+                                # Never mix a clipped q=1 request into an active
+                                # q > 1 speculative batch (which breaks uniform
+                                # SpecializedDecode & FULL CUDA graphs). Defer to
+                                # a 1-step uniform q=1 boundary-admission drain.
+                                self._pad_spec_mamba_split_pending = True
+                                ladder_deferred_waiting_reqs += 1
+                                if request_queue is self.async_kv_waiting:
+                                    take_async_kv = False
+                                    continue
+                                max_inflight = (
+                                    self.scheduler_config.max_num_inflight_kv_loads
+                                )
+                                if (
+                                    take_async_kv
+                                    and max_inflight
+                                    and self._pause_state == PauseState.UNPAUSED
+                                ):
+                                    skip_prefill_admissions = True
+                                    continue
+                                break
                             num_new_tokens = 1
                             pad_spec_decode = False
                             pad_spec_tokens = 0
@@ -2749,6 +2879,20 @@ class Scheduler(SchedulerInterface):
             }
         )
 
+        self._draining_pad_spec_mamba_split = False
+        if (
+            drain_mamba_boundary_admissions
+            and not scheduled_new_reqs
+            and not scheduled_running_reqs
+            and num_async_kv_loads == 0
+            and self.running
+        ):
+            # Boundary request could not admit this step (e.g. KV pressure or
+            # non-1-token head); fall back immediately so we never emit an empty
+            # step while running requests are ready.
+            self.current_step -= 1
+            return self.schedule(throttle_prefills=throttle_prefills)
+
         # Retry resident work on the next step if reserved waiting requests
         # could not be admitted (e.g. under KV pressure).
         self._prefill_plan_retry_running = reserved_waiting and not scheduled_new_reqs
@@ -2879,6 +3023,16 @@ class Scheduler(SchedulerInterface):
                             target_running + ladder_deferred_waiting_reqs,
                         )
                     num_spec_tokens_to_schedule = self.dynamic_sd_lookup[target_running]
+            if (
+                drain_mamba_boundary_admissions
+                and held_running_spec_k is not None
+                and held_running_spec_k > 0
+                and not (
+                    self._dp_sync_dynamic_sd
+                    and self._dp_synced_num_spec_tokens is not None
+                )
+            ):
+                num_spec_tokens_to_schedule = held_running_spec_k
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
