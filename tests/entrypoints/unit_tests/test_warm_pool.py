@@ -910,3 +910,55 @@ def test_peer_check_without_peer_credentials(monkeypatch: pytest.MonkeyPatch) ->
     with left, right:
         assert peer_uid(left) is None
         check_peer_is_self(left)
+
+
+def test_preload_module_list_redirects_torch_cuda_get_device_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Modules querying `torch.cuda.get_device_capability()` at import time
+    (e.g. `quack.cute_dsl_utils` / `flash_attn.cute`) must receive the
+    fork-isolated NVML capability without initializing CUDA runtime."""
+    import sys
+    import types
+    import torch
+
+    import vllm.entrypoints.warm_pool_preload as wpp
+
+    orig_cap = torch.cuda.get_device_capability
+    monkeypatch.setattr(
+        wpp, "_probe_nvml_in_subprocess", lambda: (True, 8, 12, 0)
+    )
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    mod_name = "_vllm_test_prefork_cap_probe"
+    observed: list[tuple[int, int]] = []
+    fake_mod = types.ModuleType(mod_name)
+
+    class _Loader:
+        def create_module(self, spec):  # type: ignore[no-untyped-def]
+            return fake_mod
+
+        def exec_module(self, module):  # type: ignore[no-untyped-def]
+            observed.append(torch.cuda.get_device_capability())
+
+    import importlib.abc
+    import importlib.machinery
+
+    class _Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path, target=None):  # type: ignore[no-untyped-def]
+            if fullname == mod_name:
+                return importlib.machinery.ModuleSpec(mod_name, _Loader())
+            return None
+
+    finder = _Finder()
+    sys.meta_path.insert(0, finder)
+    try:
+        loaded, _ = wpp.preload_module_list(("torch", mod_name))
+        assert mod_name in loaded
+        assert observed == [(12, 0)]
+        assert torch.cuda.get_device_capability is orig_cap
+        assert not torch.cuda.is_initialized()
+    finally:
+        sys.meta_path.remove(finder)
+        sys.modules.pop(mod_name, None)
+

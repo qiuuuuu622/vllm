@@ -35,7 +35,7 @@ from vllm.vllm_flash_attn.flash_attn_interface import (  # noqa: E402
 )
 
 if FA4_AVAILABLE:
-    ensure_fa4_aux_data_jit_argument()
+    ensure_fa4_aux_data_jit_argument(import_if_missing=False)
 
 if not (FA2_AVAILABLE or FA3_AVAILABLE):
     raise ImportError(
