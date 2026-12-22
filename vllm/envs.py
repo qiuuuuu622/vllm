@@ -500,6 +500,12 @@ if TYPE_CHECKING:
     VLLM_DP_PREFILL_PACE_CONFIG: str = ""
     VLLM_PREFILL_COHORT_SYNC: bool = False
     VLLM_PREFILL_COHORT_CONFIG: str = ""
+    VLLM_LAYER_PREEMPTIVE_PD: bool = False
+    VLLM_LAYER_PREEMPTIVE_PD_CUTS: str = "8,14,20"
+    VLLM_LAYER_PREEMPTIVE_PD_DECODE_CADENCE: int = 1
+    VLLM_LAYER_PREEMPTIVE_PD_PREFILL_SLICES: int = 1
+    VLLM_LAYER_PREEMPTIVE_PD_MAX_PREFILL_TOKENS: int = 0
+    VLLM_LAYER_PREEMPTIVE_PD_TARGET_TPOT_MS: float = 20.0
     VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS: int = 512
     VLLM_DP_PIECEWISE_MAX_PAD_RATIO: float = 1.5
     VLLM_FLASHINFER_RDMA_CHUNK_PIPELINE_SINGLE_CHUNK: bool = False
@@ -4447,6 +4453,47 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PREFILL_COHORT_CONFIG": lambda: os.environ.get(
         "VLLM_PREFILL_COHORT_CONFIG", ""
     ).strip(),
+    # Opt-in layer-boundary preemptive P/D time-multiplexing: runs full-width
+    # pure Prefill chunks (e.g. b=1536) in layer slices aligned to DeepSeek-V4.1
+    # KV/indexer source layers (e.g. 0..8, 8..14, 14..20, 20..40) and interleaves
+    # 100% pure FULL CUDA Graph Decode steps between slices in DP+EP lockstep.
+    "VLLM_LAYER_PREEMPTIVE_PD": lambda: (
+        os.environ.get("VLLM_LAYER_PREEMPTIVE_PD", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Comma-separated layer cut points for VLLM_LAYER_PREEMPTIVE_PD
+    # (default "8,14,20" for DeepSeek-V4.1-Flash kv/index source boundaries).
+    "VLLM_LAYER_PREEMPTIVE_PD_CUTS": lambda: os.environ.get(
+        "VLLM_LAYER_PREEMPTIVE_PD_CUTS", "8,14,20"
+    ).strip(),
+    # Number of pure Decode steps between Prefill slice bursts when both P and D
+    # are active (default 1).
+    "VLLM_LAYER_PREEMPTIVE_PD_DECODE_CADENCE": lambda: max(
+        1, int(os.environ.get("VLLM_LAYER_PREEMPTIVE_PD_DECODE_CADENCE", "1") or "1")
+    ),
+    # Number of Prefill layer slices executed per Decode turn when both P and D
+    # are active (default 1).
+    "VLLM_LAYER_PREEMPTIVE_PD_PREFILL_SLICES": lambda: max(
+        1, int(os.environ.get("VLLM_LAYER_PREEMPTIVE_PD_PREFILL_SLICES", "1") or "1")
+    ),
+    # Per-rank max prefill token budget on pure Prefill slices when
+    # VLLM_LAYER_PREEMPTIVE_PD=1 (0 = inherit max_num_batched_tokens).
+    "VLLM_LAYER_PREEMPTIVE_PD_MAX_PREFILL_TOKENS": lambda: max(
+        0,
+        int(
+            os.environ.get("VLLM_LAYER_PREEMPTIVE_PD_MAX_PREFILL_TOKENS", "0")
+            or "0"
+        ),
+    ),
+    # Target Decode TPOT SLO (ms/token) for online adaptive SLA-clock +
+    # fair-share layer-preemptive P/D scheduling (0 = static cadence fallback).
+    "VLLM_LAYER_PREEMPTIVE_PD_TARGET_TPOT_MS": lambda: max(
+        0.0,
+        float(
+            os.environ.get("VLLM_LAYER_PREEMPTIVE_PD_TARGET_TPOT_MS", "20.0")
+            or "20.0"
+        ),
+    ),
     # Minimum max-rank token count across DP ranks before downgrading a skewed
     # PIECEWISE CUDA graph step to eager to avoid excessive cross-DP padding.
     # 0 disables the skew gate.

@@ -3760,6 +3760,249 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ]
         return (hidden_states, pre_mix, *aux_outputs)
 
+    def _forward_layer_slice(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        lookback_token_ids: torch.Tensor | None,
+        layer_slice: tuple[int, int],
+        layer_slice_state: dict[str, typing.Any] | None,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | dict[str, typing.Any]:
+        """Execute a contiguous layer slice `[s, e)` for preemptive P/D time-multiplexing.
+
+        When `e < self.end_layer`, flushes any pending deferred RDMA combine so
+        all comm streams are quiesced, clones the mHC/Engram cross-layer state
+        into dedicated GPU tensors, and returns `{"_layer_slice_state": ...}`.
+        When `e >= self.end_layer`, runs the remaining replay/collapse layers
+        and returns normal final hidden states (and aux hidden states if active).
+        """
+        s, e = layer_slice
+        assert self.start_layer <= s < e <= self.end_layer, (
+            f"Invalid layer_slice={layer_slice} for [{self.start_layer}, {self.end_layer})"
+        )
+        assert get_pp_group().is_first_rank and get_pp_group().is_last_rank, (
+            "VLLM_LAYER_PREEMPTIVE_PD currently requires pp_size == 1"
+        )
+        replay_start = (
+            self.decoder_replay_start
+            if self.decoder_replay_start is not None
+            else self.end_layer
+        )
+        full_num_tokens = positions.shape[0]
+        if self.use_native_mega_moe and input_ids is not None:
+            input_ids = input_ids.to(torch.int64)
+        local_input_ids = input_ids
+
+        engram_hashes: torch.Tensor | None = None
+        engram_mask: torch.Tensor | None = None
+        aux_hidden_by_layer: dict[int, torch.Tensor] = {}
+
+        if s == self.start_layer:
+            if inputs_embeds is not None:
+                hidden_states: torch.Tensor | MoEOutput = inputs_embeds
+            else:
+                hidden_states = self.embed_input_ids(input_ids)
+            residual: torch.Tensor | None = None
+            post_mix: torch.Tensor | None = None
+            res_mix: torch.Tensor | None = None
+            pre_mix: torch.Tensor | None = None
+
+            if (
+                self.engram_hash is not None
+                and input_ids is not None
+                and is_forward_context_available()
+            ):
+                attn_metadata = get_forward_context().attn_metadata
+                if isinstance(attn_metadata, list):
+                    attn_metadata = attn_metadata[dbo_current_ubatch_id()]
+                if isinstance(attn_metadata, dict) and self.engram_hash.ensure_cache():
+                    assert self.engram_swa_prefix is not None
+                    swa_metadata = typing.cast(
+                        "DeepseekSparseSWAMetadata", attn_metadata[self.engram_swa_prefix]
+                    )
+                    image_mask = image_sentinel_mask(input_ids)
+                    engram_mask = ~image_mask
+                    if lookback_token_ids is None:
+                        raise NotImplementedError(
+                            "engram needs `lookback_token_ids` from the model runner"
+                        )
+                    engram_hashes = self.engram_hash(
+                        input_ids,
+                        positions,
+                        swa_metadata.query_start_loc,
+                        image_mask,
+                        lookback_token_ids,
+                        image_sentinel_mask(lookback_token_ids),
+                    )
+                else:
+                    engram_hashes, engram_mask = self.engram_hash.dummy_hashes(input_ids)
+        else:
+            if layer_slice_state is not None and (
+                layer_slice_state["hidden_states"].shape[0] == full_num_tokens
+            ):
+                hidden_states = layer_slice_state["hidden_states"]
+                residual = layer_slice_state["residual"]
+                post_mix = layer_slice_state["post_mix"]
+                res_mix = layer_slice_state["res_mix"]
+                pre_mix = layer_slice_state["pre_mix"]
+                engram_hashes = layer_slice_state["engram_hashes"]
+                engram_mask = layer_slice_state["engram_mask"]
+                aux_hidden_by_layer = dict(layer_slice_state["aux_hidden_by_layer"])
+            else:
+                # Fallback strictly for dummy DP ranks that joined mid-slice or
+                # changed dummy pad width between slices.
+                hidden_states = (
+                    inputs_embeds
+                    if inputs_embeds is not None
+                    else self.embed_input_ids(input_ids)
+                )
+                hc_mult = getattr(self.config, "hc_mult", 4)
+                residual = torch.zeros(
+                    (full_num_tokens, hc_mult, hidden_states.shape[-1]),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+                post_mix = torch.zeros(
+                    (full_num_tokens, hc_mult),
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                )
+                res_mix = torch.zeros(
+                    (full_num_tokens, hc_mult, hc_mult),
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                )
+                pre_mix = torch.zeros(
+                    (full_num_tokens, hc_mult),
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                )
+                if self.engram_hash is not None and input_ids is not None:
+                    engram_hashes, engram_mask = self.engram_hash.dummy_hashes(input_ids)
+
+        enc_end = min(e, replay_start)
+        in_flight_engram_lids: set[int] | None = None
+        if s < enc_end:
+            # Prepare Engram ONLY for Engram layers inside [s, enc_end) so later
+            # Engram prefetch buffers are never clobbered by interleaved Decode.
+            if engram_hashes is not None:
+                has_engram_in_slice = any(
+                    getattr(self.layers[lid], "engram", None) is not None
+                    for lid in range(s, enc_end)
+                )
+                if has_engram_in_slice:
+                    if self.engram_batch is not None:
+                        self.engram_batch.prepare_embeddings(engram_hashes)
+                    else:
+                        gathered_hashes = gather_engram_hashes(
+                            engram_hashes, dp_shared_memory=self.engram_dp_shared_memory
+                        )
+                        for lid in range(s, enc_end):
+                            engram = getattr(self.layers[lid], "engram", None)
+                            if engram is not None:
+                                engram.prepare_embeddings(
+                                    gathered_hashes[:, engram.layer_hash_index]
+                                )
+                                if getattr(engram, "_prefetch_stream", None) is not None:
+                                    if in_flight_engram_lids is None:
+                                        in_flight_engram_lids = set()
+                                    in_flight_engram_lids.add(lid)
+
+            hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(
+                range(s, enc_end),
+                hidden_states,
+                positions,
+                input_ids,
+                pre_mix,
+                post_mix,
+                res_mix,
+                residual,
+                aux_hidden_by_layer,
+                engram_hashes,
+                engram_mask,
+                in_flight_engram_lids=in_flight_engram_lids,
+            )
+
+        if e < self.end_layer:
+            # Quiesce all async RDMA/comm streams before pausing across Decode.
+            flush_pending_chunk_combine()
+            if isinstance(hidden_states, MoEOutput):
+                hidden_states = moe_all_reduce(hidden_states)
+            elif isinstance(hidden_states, torch.Tensor):
+                claim_or_flush_pending_wave_combine_for_mhc(
+                    hidden_states, allow_fuse=False
+                )
+                if self.fuse_mhc_all_reduce:
+                    hidden_states = boundary_all_reduce(hidden_states)
+            assert isinstance(hidden_states, torch.Tensor)
+            return {
+                "_layer_slice_state": {
+                    "next_layer": e,
+                    "hidden_states": hidden_states.clone(),
+                    "residual": residual.clone() if residual is not None else None,
+                    "post_mix": post_mix.clone() if post_mix is not None else None,
+                    "res_mix": res_mix.clone() if res_mix is not None else None,
+                    "pre_mix": pre_mix.clone() if pre_mix is not None else None,
+                    "engram_hashes": (
+                        engram_hashes.clone() if engram_hashes is not None else None
+                    ),
+                    "engram_mask": (
+                        engram_mask.clone() if engram_mask is not None else None
+                    ),
+                    "aux_hidden_by_layer": {
+                        k: v.clone() for k, v in aux_hidden_by_layer.items()
+                    },
+                }
+            }
+
+        # Final slice (e >= self.end_layer): run replay layers [replay_start, end_layer)
+        # + collapse + final norm, matching full forward() bit-for-bit.
+        late_aux: list[torch.Tensor] = []
+        if self.decoder_replay_layers is not None:
+            hidden_states, pre_mix, *late_aux = self.decoder_replay_layers(
+                hidden_states,
+                positions,
+                local_input_ids
+                if self.decoder_replay_layers.replay_batch is not None
+                else input_ids,
+                pre_mix,
+                post_mix,
+                res_mix,
+                residual,
+            )
+        else:
+            assert residual is not None and post_mix is not None and res_mix is not None
+            hidden_states = self._collapse(
+                hidden_states,
+                residual,
+                post_mix,
+                res_mix,
+                aux_hidden_by_layer,
+                full_num_tokens,
+                pre_mix=pre_mix,
+                fuse_final_norm=self._can_fuse_final_mhc_norm(),
+            )
+
+        aux_hidden_states = [
+            aux_hidden_by_layer[layer_id]
+            for layer_id in self.aux_hidden_state_layers
+            if layer_id in aux_hidden_by_layer
+        ] + late_aux
+
+        if self._mtp_hidden_buffer is not None:
+            start = dbo_current_ubatch_token_offset()
+            end = start + hidden_states.shape[0]
+            self._mtp_hidden_buffer[start:end].copy_(hidden_states.flatten(1))
+
+        if hidden_states.ndim == 3:
+            assert pre_mix is not None
+            hidden_states = hc_collapse_triton(hidden_states, pre_mix)
+            hidden_states = self.norm(hidden_states)
+        if len(aux_hidden_states) > 0:
+            return hidden_states, aux_hidden_states
+        return hidden_states
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -3768,7 +4011,23 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         lookback_token_ids: torch.Tensor | None = None,
         decode_step: "DecodeStep | None" = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
+        layer_slice: tuple[int, int] | None = None,
+        layer_slice_state: dict[str, typing.Any] | None = None,
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, list[torch.Tensor]]
+        | IntermediateTensors
+        | dict[str, typing.Any]
+    ):
+        if layer_slice is not None:
+            return self._forward_layer_slice(
+                input_ids=input_ids,
+                positions=positions,
+                inputs_embeds=inputs_embeds,
+                lookback_token_ids=lookback_token_ids,
+                layer_slice=layer_slice,
+                layer_slice_state=layer_slice_state,
+            )
         if not self.encoder_only_prefill and self.boundary_cache is not None:
             boundary_skip = self.get_boundary_skip_batch()
             if boundary_skip is not None:
@@ -5602,7 +5861,20 @@ class DeepseekV41LLMForCausalLM(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         lookback_token_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+        layer_slice: tuple[int, int] | None = None,
+        layer_slice_state: dict[str, typing.Any] | None = None,
+    ) -> torch.Tensor | IntermediateTensors | dict[str, typing.Any]:
+        if layer_slice is not None:
+            return self.model(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                lookback_token_ids=lookback_token_ids,
+                decode_step=None,
+                layer_slice=layer_slice,
+                layer_slice_state=layer_slice_state,
+            )
         decode = self.specialized_decode
         step = None if decode is None else decode.plan(positions, intermediate_tensors)
         hidden_states = self.model(

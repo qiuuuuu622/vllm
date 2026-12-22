@@ -364,8 +364,20 @@ class DeepseekV41ForCausalLM(
         intermediate_tensors=None,
         inputs_embeds: torch.Tensor | None = None,
         lookback_token_ids: torch.Tensor | None = None,
+        layer_slice: tuple[int, int] | None = None,
+        layer_slice_state: dict[str, object] | None = None,
         **kwargs,
     ) -> torch.Tensor:
+        if layer_slice is not None:
+            return self.language_model(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                lookback_token_ids=lookback_token_ids,
+                layer_slice=layer_slice,
+                layer_slice_state=layer_slice_state,
+            )
         return self.language_model(
             input_ids,
             positions,

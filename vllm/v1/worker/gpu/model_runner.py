@@ -448,6 +448,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # For transferring state from execute_model to subsequent sample_tokens call.
         self.execute_model_state: ExecuteModelState | None = None
+        # Layer-boundary preemptive P/D state (VLLM_LAYER_PREEMPTIVE_PD=1).
+        self._paused_prefill_slice_state: dict[str, Any] | None = None
+        self._dummy_layer_slice_state: dict[str, Any] | None = None
 
         # Expert parallelism load balancer.
         self.eplb = EPLBController(self.parallel_config, self.device)
@@ -1163,11 +1166,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
         self.kv_connector.set_disabled(False)
 
-        # Non-last PP ranks don't produce output for sampling.
-        if not self.is_last_pp_rank:
+        # Non-last PP ranks (or partial layer-sliced prefill steps) don't
+        # produce output for sampling or drafting.
+        if not self.is_last_pp_rank or self.execute_model_state is None:
             return None, None
-
-        assert self.execute_model_state is not None
         input_batch = self.execute_model_state.input_batch
         attn_metadata = self.execute_model_state.attn_metadata
         slot_mappings_by_layer = self.execute_model_state.slot_mappings_by_layer
@@ -2215,7 +2217,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
-        if not dummy_run:
+        is_resume_slice = (not dummy_run) and bool(
+            getattr(scheduler_output, "resume_paused_prefill", False)
+        )
+        if not dummy_run and not is_resume_slice:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
             self.update_pp_decode_requests()
@@ -2341,6 +2346,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             else None
         )
+        local_layer_slice = (
+            None
+            if dummy_run
+            else getattr(scheduler_output, "prefill_layer_slice", None)
+        )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2349,7 +2359,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled or requires_eager,
+            need_eager=(
+                is_profile
+                or skip_compiled
+                or requires_eager
+                or local_layer_slice is not None
+            ),
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -2357,15 +2372,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 and not skip_attn_for_dummy_run
                 and not has_mm_ubatch_blocker
                 and not disables_ubatching
+                and local_layer_slice is None
                 and (self.dp_size > 1 or split_point is not None)
             ),
             uniform_decode=uniform_tok_count is not None,
-            allow_skip_drafts=scheduler_output.skip_drafts,
+            allow_skip_drafts=scheduler_output.skip_drafts or scheduler_output.is_partial_prefill_slice,
             num_spec_tokens=local_num_spec_tokens,
             sync_num_spec_tokens_max=bool(
                 scheduler_config is not None and scheduler_config.async_scheduling
             ),
             extra_dp_sync_values=extra_dp_sync_values,
+            layer_slice=local_layer_slice,
+        )
+        synced_layer_slice = (
+            dp_sync_state.layer_slice
+            if dp_sync_state is not None
+            else local_layer_slice
         )
         self.model_state.on_dp_sync(
             dp_sync_state, num_ubatches=batch_desc.num_ubatches
@@ -2670,7 +2692,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 else:
                     # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                    if synced_layer_slice is not None:
+                        slice_state_in = (
+                            self._dummy_layer_slice_state
+                            if dummy_run
+                            else self._paused_prefill_slice_state
+                        )
+                        if synced_layer_slice[0] == 0:
+                            slice_state_in = None
+                        model_output = self.model(
+                            **model_inputs,
+                            layer_slice=synced_layer_slice,
+                            layer_slice_state=slice_state_in,
+                        )
+                    else:
+                        model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
         if (
@@ -2685,6 +2721,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             maybe_emit_standalone_step_diag(
                 step=step, dp_rank=self.dp_rank, ep_size=self.dp_size
             )
+
+        if isinstance(model_output, dict) and "_layer_slice_state" in model_output:
+            if dummy_run:
+                self._dummy_layer_slice_state = model_output["_layer_slice_state"]
+            else:
+                self._paused_prefill_slice_state = model_output["_layer_slice_state"]
+            self.execute_model_state = None
+            from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+
+            return EMPTY_MODEL_RUNNER_OUTPUT
+
+        if synced_layer_slice is not None:
+            # Final slice completed: release stashed activations immediately.
+            if dummy_run:
+                self._dummy_layer_slice_state = None
+            else:
+                self._paused_prefill_slice_state = None
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:

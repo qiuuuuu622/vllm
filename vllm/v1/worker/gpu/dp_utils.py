@@ -52,6 +52,8 @@ class DPSyncState:
     # Optional model-specific integer rows piggybacked onto the single DP
     # cpu_all_reduce_ collective (shape `[extra_rows, dp_size]`, full width).
     extra_dp_sync: torch.Tensor | None = None
+    # Agreed prefill layer slice [start, end), or None for full-model step.
+    layer_slice: tuple[int, int] | None = None
 
 
 def sync_cudagraph_and_dp_padding(
@@ -71,6 +73,7 @@ def sync_cudagraph_and_dp_padding(
     num_spec_tokens: int | None = None,
     sync_num_spec_tokens_max: bool = False,
     extra_dp_sync_values: Sequence[int] | None = None,
+    layer_slice: tuple[int, int] | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
@@ -78,7 +81,7 @@ def sync_cudagraph_and_dp_padding(
     """
     assert dp_size > 1, "DP size must be greater than 1"
     extra_rows = len(extra_dp_sync_values) if extra_dp_sync_values else 0
-    tensor = torch.zeros(8 + extra_rows, dp_size, dtype=torch.int32, device="cpu")
+    tensor = torch.zeros(10 + extra_rows, dp_size, dtype=torch.int32, device="cpu")
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -92,10 +95,13 @@ def sync_cudagraph_and_dp_padding(
         if num_tokens > 0 and num_spec_tokens is not None and not allow_skip_drafts
         else -1
     )
+    if layer_slice is not None:
+        tensor[8][dp_rank] = int(layer_slice[0])
+        tensor[9][dp_rank] = int(layer_slice[1])
     if extra_rows:
         assert extra_dp_sync_values is not None
         for idx, val in enumerate(extra_dp_sync_values):
-            tensor[8 + idx][dp_rank] = int(val)
+            tensor[10 + idx][dp_rank] = int(val)
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
@@ -104,7 +110,7 @@ def sync_cudagraph_and_dp_padding(
     # Full width, dead slots included: returned in DPSyncState, whose
     # consumers index it by original dp_rank.
     num_tokens_across_dp_full = tensor[0]
-    extra_dp_sync_full = tensor[8:] if extra_rows else None
+    extra_dp_sync_full = tensor[10:] if extra_rows else None
 
     if parallel_config is not None and parallel_config.enable_fault_tolerance:
         # Per-step barrier over the TP cpu group: a faulted sibling stops
@@ -128,6 +134,19 @@ def sync_cudagraph_and_dp_padding(
     num_reqs_across_dp = tensor[5]
     allow_skip_drafts_across_dp = tensor[6]
     num_spec_tokens_across_dp = tensor[7]
+    layer_slice_start_across_dp = tensor[8]
+    layer_slice_end_across_dp = tensor[9]
+    synced_layer_slice_end = int(layer_slice_end_across_dp.max())
+    synced_layer_slice: tuple[int, int] | None = (
+        (int(layer_slice_start_across_dp.max()), synced_layer_slice_end)
+        if synced_layer_slice_end > 0
+        else None
+    )
+    if synced_layer_slice is not None:
+        # Force all DP ranks (including dummy ranks) into eager mode on the
+        # exact same layer slice, disabling ubatching.
+        cg_mode_across_dp[:] = CUDAGraphMode.NONE.value
+        allow_ubatching_across_dp[:] = 0
     skip_drafts = bool(torch.all(allow_skip_drafts_across_dp == 1))
 
     synced_num_spec_tokens: int | None = None
@@ -240,6 +259,7 @@ def sync_cudagraph_and_dp_padding(
                 skip_drafts=skip_drafts,
                 num_spec_tokens=synced_num_spec_tokens,
                 extra_dp_sync=extra_dp_sync_full,
+                layer_slice=synced_layer_slice,
             )
 
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
@@ -314,6 +334,7 @@ def sync_cudagraph_and_dp_padding(
                 skip_drafts=skip_drafts,
                 num_spec_tokens=synced_num_spec_tokens,
                 extra_dp_sync=extra_dp_sync_full,
+                layer_slice=synced_layer_slice,
             )
 
     # An eager vote or a missing shared graph leaves each rank's batch unpadded.
@@ -335,6 +356,7 @@ def sync_cudagraph_and_dp_padding(
             skip_drafts=skip_drafts,
             num_spec_tokens=synced_num_spec_tokens,
             extra_dp_sync=extra_dp_sync_full,
+            layer_slice=synced_layer_slice,
         ),
     )
 
@@ -357,6 +379,7 @@ def dispatch_cg_and_sync_dp(
     sync_num_spec_tokens_max: bool = False,
     dp_sync_state: DPSyncState | None = None,
     extra_dp_sync_values: Sequence[int] | None = None,
+    layer_slice: tuple[int, int] | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -501,4 +524,5 @@ def dispatch_cg_and_sync_dp(
         num_spec_tokens=num_spec_tokens,
         sync_num_spec_tokens_max=sync_num_spec_tokens_max,
         extra_dp_sync_values=extra_dp_sync_values,
+        layer_slice=layer_slice,
     )

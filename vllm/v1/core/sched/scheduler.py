@@ -72,6 +72,13 @@ from vllm.v1.core.sched.prefill_cohort import (
     PrefillCohortCoordinator,
     parse_prefill_cohort_config,
 )
+from vllm.v1.core.sched.layer_preemptive_pd import (
+    LAYER_PD_ROW_SIZE,
+    LayerPDStepMode,
+    LayerPreemptivePDConfig,
+    LayerPreemptivePDCoordinator,
+    parse_layer_cuts,
+)
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
@@ -661,6 +668,56 @@ class Scheduler(SchedulerInterface):
                     "enable_chunked_prefill=True and "
                     "residual_sjf_preempt_prefills=False."
                 )
+        # Opt-in layer-boundary preemptive P/D time-multiplexing.
+        self.layer_preemptive_pd: LayerPreemptivePDCoordinator | None = None
+        if envs.VLLM_LAYER_PREEMPTIVE_PD:
+            num_hidden_layers = int(
+                getattr(
+                    vllm_config.model_config.hf_text_config,
+                    "num_hidden_layers",
+                    0,
+                )
+            )
+            cuts = parse_layer_cuts(
+                envs.VLLM_LAYER_PREEMPTIVE_PD_CUTS, num_hidden_layers
+            )
+            if (
+                num_hidden_layers > 1
+                and cuts
+                and vllm_config.parallel_config.pipeline_parallel_size == 1
+            ):
+                lpd_cfg = LayerPreemptivePDConfig(
+                    num_layers=num_hidden_layers,
+                    cuts=cuts,
+                    decode_cadence=envs.VLLM_LAYER_PREEMPTIVE_PD_DECODE_CADENCE,
+                    prefill_slices_per_turn=envs.VLLM_LAYER_PREEMPTIVE_PD_PREFILL_SLICES,
+                    max_prefill_tokens=envs.VLLM_LAYER_PREEMPTIVE_PD_MAX_PREFILL_TOKENS,
+                    target_tpot_ms=envs.VLLM_LAYER_PREEMPTIVE_PD_TARGET_TPOT_MS,
+                    num_spec_tokens=self.num_spec_tokens,
+                )
+                self.layer_preemptive_pd = LayerPreemptivePDCoordinator(
+                    lpd_cfg,
+                    dp_size=vllm_config.parallel_config.data_parallel_size,
+                )
+                logger.info_once(
+                    "Layer-boundary preemptive P/D enabled (VLLM_LAYER_PREEMPTIVE_PD=1): "
+                    "num_layers=%d, cuts=%s, target_tpot_ms=%.2f, decode_cadence=%d, "
+                    "prefill_slices=%d, max_prefill_tokens=%d, num_spec_tokens=%d, dp_sync=%s",
+                    lpd_cfg.num_layers,
+                    lpd_cfg.cuts,
+                    lpd_cfg.target_tpot_ms,
+                    lpd_cfg.decode_cadence,
+                    lpd_cfg.prefill_slices_per_turn,
+                    lpd_cfg.max_prefill_tokens,
+                    lpd_cfg.num_spec_tokens,
+                    self.layer_preemptive_pd.uses_dp_sync,
+                )
+            else:
+                logger.warning_once(
+                    "VLLM_LAYER_PREEMPTIVE_PD=1 ignored: requires pp_size==1, "
+                    "num_hidden_layers>1, and valid VLLM_LAYER_PREEMPTIVE_PD_CUTS."
+                )
+
         # D24 (#15): Adaptive aged-lane escalation for residual_sjf (default OFF).
         self._sjf_adaptive_aged_config: AdaptiveAgedConfig | None = None
         if envs.VLLM_SJF_ADAPTIVE_AGED:
@@ -1263,9 +1320,48 @@ class Scheduler(SchedulerInterface):
         # For logging.
         scheduled_timestamp = time.monotonic()
 
+        lpd = self.layer_preemptive_pd
+        lpd_protected: set[str] = set()
+        lpd_decode_only = False
+        lpd_prefill_only = False
+        lpd_new_slice: tuple[int, int] | None = None
+        if lpd is not None:
+            for deferred_rids, deferred_status in lpd.take_ready_deferred_aborts():
+                self.finish_requests(deferred_rids, deferred_status)
+            if not lpd.uses_dp_sync:
+                lpd.on_dp_sync([lpd.local_row(self.running, self.waiting)], idle=False)
+            lpd_protected = lpd.protected_req_ids
+            if lpd.next_mode == LayerPDStepMode.PREFILL_SLICE:
+                assert lpd.next_layer_slice is not None
+                slice_s, slice_e = lpd.next_layer_slice
+                if slice_s > 0:
+                    lpd.record_scheduled_step(
+                        LayerPDStepMode.PREFILL_SLICE, (slice_s, slice_e)
+                    )
+                    if lpd.has_paused_prefill:
+                        return lpd.on_resume_slice_scheduled((slice_s, slice_e))
+                    return SchedulerOutput.make_empty()
+                lpd_prefill_only = True
+                lpd_new_slice = (slice_s, slice_e)
+                if lpd.config.max_prefill_tokens > 0:
+                    token_budget = min(token_budget, lpd.config.max_prefill_tokens)
+            elif lpd.next_mode == LayerPDStepMode.DECODE_ONLY:
+                lpd_decode_only = True
+            elif lpd.next_mode == LayerPDStepMode.UNRESTRICTED:
+                # Pure prefill (no decode anywhere): still cap per-rank prefill
+                # width to max_prefill_tokens (e.g. 1536) to avoid RoCE PFC!
+                if lpd.config.max_prefill_tokens > 0 and not any(
+                    (not r.is_prefill_chunk) and (r.request_id not in lpd_protected)
+                    for r in self.running
+                ):
+                    token_budget = min(token_budget, lpd.config.max_prefill_tokens)
+
         self.kv_cache_manager.new_step_starts()
 
-        has_decoding_reqs = any(not r.is_prefill_chunk for r in self.running)
+        has_decoding_reqs = any(
+            (not r.is_prefill_chunk) and (r.request_id not in lpd_protected)
+            for r in self.running
+        )
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated (unless DSv4.1 boundary-replay
         # coalescing is active, where unilateral per-rank escape would break DP
@@ -1293,6 +1389,10 @@ class Scheduler(SchedulerInterface):
         else:
             should_defer_prefills = throttle_prefills and not capacity_escape
         defer_prefills = should_defer_prefills and has_decoding_reqs
+        if lpd_decode_only:
+            defer_prefills = True
+        elif lpd_prefill_only:
+            defer_prefills = False
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -1313,8 +1413,10 @@ class Scheduler(SchedulerInterface):
             num_chunk_slots = max(
                 num_chunk_slots, self.parallel_config.pipeline_parallel_size
             )
-        long_prefill_token_threshold = self._effective_long_prefill_threshold(
-            num_chunk_slots
+        long_prefill_token_threshold = (
+            0
+            if (lpd is not None and (lpd_prefill_only or not has_decoding_reqs))
+            else self._effective_long_prefill_threshold(num_chunk_slots)
         )
         prefill_caps: dict[str, int] = {}
         if (
@@ -1408,6 +1510,16 @@ class Scheduler(SchedulerInterface):
             if self.current_step < request.next_decode_eligible_step:
                 # PP+async: enforce `pp_size` steps between same-req decodes
                 # to match worker-side sampled-tokens broadcast slot ring cadence.
+                req_index += 1
+                continue
+
+            if lpd_protected and request.request_id in lpd_protected:
+                req_index += 1
+                continue
+
+            if lpd_prefill_only and not request.is_prefill_chunk:
+                # Pure prefill layer-slice turn: keep decode requests out so
+                # they execute on dedicated FULL CUDA Graph Decode turns.
                 req_index += 1
                 continue
 
@@ -1750,7 +1862,11 @@ class Scheduler(SchedulerInterface):
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
         ladder_deferred_waiting_reqs = 0
-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+        if (
+            not preempted_reqs
+            and self._pause_state != PauseState.PAUSED_ALL
+            and not lpd_decode_only
+        ):
             if (
                 plan_prefills
                 and token_budget > 0
@@ -3004,12 +3120,36 @@ class Scheduler(SchedulerInterface):
                 step_token=scheduler_output,
             )
 
+        if lpd is not None:
+            if lpd_new_slice is not None:
+                lpd.record_scheduled_step(
+                    LayerPDStepMode.PREFILL_SLICE, lpd_new_slice
+                )
+            elif lpd_decode_only:
+                lpd.record_scheduled_step(LayerPDStepMode.DECODE_ONLY, None)
+            elif total_num_scheduled_tokens > 0 and not has_decoding_reqs:
+                lpd.record_scheduled_step(
+                    LayerPDStepMode.PREFILL_SLICE, (0, lpd.num_layers)
+                )
+            else:
+                lpd.record_scheduled_step(LayerPDStepMode.UNRESTRICTED, None)
+        if (
+            lpd is not None
+            and lpd_new_slice is not None
+            and total_num_scheduled_tokens > 0
+            and lpd_new_slice[1] < lpd.num_layers
+        ):
+            scheduler_output.prefill_layer_slice = lpd_new_slice
+            scheduler_output.is_partial_prefill_slice = True
+            lpd.on_new_prefill_slice_scheduled(scheduler_output, lpd_new_slice)
+
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         if (
             self.skip_idle_steps
             and not total_num_scheduled_tokens
             and not self._has_decode_awaiting_cadence()
+            and lpd is None
         ):
             self._idle_step = scheduler_output
         return scheduler_output
@@ -3713,10 +3853,12 @@ class Scheduler(SchedulerInterface):
         if self.prefill_hold is not None:
             self.prefill_hold.on_step_finished(scheduler_output)
         itl_budget = self.itl_prefill_budget
+        lpd_yield = self.layer_preemptive_pd
+        track_decode_yield = (itl_budget is not None) or (lpd_yield is not None)
         itl_step_done_ts = time.monotonic() if itl_budget is not None else 0.0
         itl_new_req_ids = (
             {r.req_id for r in scheduler_output.scheduled_new_reqs}
-            if itl_budget is not None and scheduler_output.scheduled_new_reqs
+            if track_decode_yield and scheduler_output.scheduled_new_reqs
             else set()
         )
         itl_decoding_reqs = 0
@@ -3876,7 +4018,7 @@ class Scheduler(SchedulerInterface):
             status_before_stop = request.status
 
             if (
-                itl_budget is not None
+                track_decode_yield
                 and not output_is_stale
                 and generated_token_ids
                 and req_id not in itl_new_req_ids
@@ -4077,6 +4219,10 @@ class Scheduler(SchedulerInterface):
                     itl_decoding_reqs, itl_generated_tokens
                 )
             itl_budget.on_step_finished(itl_step_done_ts, scheduler_output)
+        if lpd_yield is not None and itl_decoding_reqs > 0:
+            lpd_yield.observe_decode_yield(
+                itl_decoding_reqs, itl_generated_tokens
+            )
 
         # Remove stopped requests from their queues, then enqueue the ones
         # that continue, so each ends up in exactly one queue.
@@ -4728,8 +4874,16 @@ class Scheduler(SchedulerInterface):
         pacer = self.dp_prefill_pacer
         cohort = self.prefill_cohort
         cohort_sync = cohort is not None and cohort.uses_dp_sync
+        lpd = self.layer_preemptive_pd
+        lpd_sync = lpd is not None and lpd.uses_dp_sync
         sync_sd = self._dp_sync_dynamic_sd
-        if hold is None and pacer is None and not cohort_sync and not sync_sd:
+        if (
+            hold is None
+            and pacer is None
+            and not cohort_sync
+            and not lpd_sync
+            and not sync_sd
+        ):
             return None
         row: list[float] = []
         if hold is not None:
@@ -4739,6 +4893,9 @@ class Scheduler(SchedulerInterface):
         if cohort_sync:
             assert cohort is not None
             row.extend(cohort.local_row())
+        if lpd_sync:
+            assert lpd is not None
+            row.extend(lpd.local_row(self.running, self.waiting))
         if sync_sd:
             row.append(float(len(self.running)))
         return tuple(row)
@@ -4750,11 +4907,14 @@ class Scheduler(SchedulerInterface):
         pacer = self.dp_prefill_pacer
         cohort = self.prefill_cohort
         cohort_sync = cohort is not None and cohort.uses_dp_sync
+        lpd = self.layer_preemptive_pd
+        lpd_sync = lpd is not None and lpd.uses_dp_sync
         sync_sd = self._dp_sync_dynamic_sd
         expected = (
             (PREFILL_HOLD_ROW_SIZE if hold is not None else 0)
             + (PACE_ROW_SIZE if pacer is not None else 0)
             + (COHORT_ROW_SIZE if cohort_sync else 0)
+            + (LAYER_PD_ROW_SIZE if lpd_sync else 0)
             + (DP_DYNAMIC_SD_ROW_SIZE if sync_sd else 0)
         )
         if expected == 0:
@@ -4782,6 +4942,14 @@ class Scheduler(SchedulerInterface):
             assert cohort is not None
             end = offset + COHORT_ROW_SIZE
             cohort.on_dp_sync(
+                [row[offset:end] for row in scheduler_states] if valid else [],
+                idle=all_idle or not valid,
+            )
+            offset = end
+        if lpd_sync:
+            assert lpd is not None
+            end = offset + LAYER_PD_ROW_SIZE
+            lpd.on_dp_sync(
                 [row[offset:end] for row in scheduler_states] if valid else [],
                 idle=all_idle or not valid,
             )
@@ -4817,6 +4985,12 @@ class Scheduler(SchedulerInterface):
             request_ids = set(request_ids)
         else:
             request_ids = self.requests.keys()
+        if self.layer_preemptive_pd is not None:
+            request_ids = self.layer_preemptive_pd.defer_aborts_if_protected(
+                request_ids, finished_status
+            )
+            if not request_ids:
+                return []
 
         running_requests_to_remove = set()
         waiting_requests_to_remove = []

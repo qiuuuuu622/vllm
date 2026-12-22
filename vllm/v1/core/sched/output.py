@@ -354,6 +354,13 @@ class SchedulerOutput:
     # CoW copies targeting the decoupled SSM state pool, when enabled.
     ssm_kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
 
+    # Layer-boundary preemptive P/D time-multiplexing fields (opt-in via
+    # VLLM_LAYER_PREEMPTIVE_PD=1). Default None/False => zero overhead when OFF.
+    prefill_layer_slice: tuple[int, int] | None = None
+    resume_paused_prefill: bool = False
+    is_partial_prefill_slice: bool = False
+    is_final_prefill_slice: bool = False
+
     # Explicit per-Mamba-group prefill checkpoint exports:
     # group_id -> {req_id: (query_offset, block_id)}.
     # None when no request exports a prefill checkpoint in this step.

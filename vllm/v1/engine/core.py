@@ -317,6 +317,8 @@ class EngineCore:
         )
         # Steps that scheduled tokens; empty schedule() calls don't count.
         self.num_executed_steps = 0
+        self._lpd_step_inflight: deque[tuple[float, Any, tuple[int, int] | None]] = deque()
+        self._lpd_last_done_ts: float = 0.0
 
         self.aborts_queue = queue.Queue[list[str]]()
 
@@ -770,19 +772,31 @@ class EngineCore:
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
+        self._lpd_record_launch()
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
-        grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+        if scheduler_output.is_partial_prefill_slice:
+            with self.log_error_detail(scheduler_output):
+                self._wait_for_output(future)
+            self._lpd_record_completion()
+            self._process_aborts_queue()
+            return {}, True
+        grammar_sched_output = scheduler_output
+        if scheduler_output.is_final_prefill_slice:
+            assert self.scheduler.layer_preemptive_pd is not None
+            grammar_sched_output = self.scheduler.layer_preemptive_pd.pop_final_output()
+        grammar_output = self.scheduler.get_grammar_bitmask(grammar_sched_output)
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
-        iteration_details = self._untimed_iteration_details(scheduler_output)
+        self._lpd_record_completion()
+        iteration_details = self._untimed_iteration_details(grammar_sched_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
         engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
+            grammar_sched_output, model_output
         )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
@@ -819,10 +833,33 @@ class EngineCore:
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
+    def _lpd_record_launch(self) -> None:
+        lpd = getattr(self.scheduler, "layer_preemptive_pd", None)
+        if lpd is not None:
+            self._lpd_step_inflight.append(
+                (time.monotonic(), lpd.last_scheduled_mode, lpd.last_scheduled_slice)
+            )
+
+    def _lpd_record_completion(self) -> None:
+        lpd = getattr(self.scheduler, "layer_preemptive_pd", None)
+        if lpd is not None and self._lpd_step_inflight:
+            t_done = time.monotonic()
+            t_launch, step_mode, step_slice = self._lpd_step_inflight.popleft()
+            t_start = max(t_launch, self._lpd_last_done_ts)
+            dur_ms = max(0.0, (t_done - t_start) * 1000.0)
+            self._lpd_last_done_ts = t_done
+            lpd.observe_step_duration(step_mode, step_slice, dur_ms)
+
     def _settle_oldest_batch(self) -> dict[int, EngineCoreOutputs]:
         """Wait for the oldest queued batch and update the scheduler from it."""
         assert self.batch_queue is not None
         future, scheduler_output, exec_model_fut = self.batch_queue.pop()
+        if scheduler_output.is_partial_prefill_slice:
+            with self.log_error_detail(scheduler_output):
+                self._wait_for_output(future)
+            self._lpd_record_completion()
+            self._process_aborts_queue()
+            return {}
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
@@ -830,13 +867,18 @@ class EngineCore:
                 # call failed - raise that exception.
                 exec_model_fut.result()
                 raise RuntimeError("unexpected error")
-        iteration_details = self._untimed_iteration_details(scheduler_output)
+        self._lpd_record_completion()
+        target_sched_output = scheduler_output
+        if scheduler_output.is_final_prefill_slice:
+            assert self.scheduler.layer_preemptive_pd is not None
+            target_sched_output = self.scheduler.layer_preemptive_pd.pop_final_output()
+        iteration_details = self._untimed_iteration_details(target_sched_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
         engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
+            target_sched_output, model_output
         )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
@@ -881,6 +923,7 @@ class EngineCore:
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            self._lpd_record_launch()
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -890,8 +933,12 @@ class EngineCore:
             if model_executed:
                 self.num_executed_steps += 1
 
-            if self.is_pooling_model or not model_executed:
-                # No sampling required (no requests scheduled).
+            if (
+                self.is_pooling_model
+                or not model_executed
+                or scheduler_output.is_partial_prefill_slice
+            ):
+                # No sampling required (no requests scheduled or partial layer slice).
                 future = cast(Future[ModelRunnerOutput], exec_future)
             else:
                 if not scheduler_output.pending_structured_output_tokens:
