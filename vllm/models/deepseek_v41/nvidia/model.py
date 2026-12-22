@@ -92,6 +92,8 @@ from vllm.model_executor.model_loader.weight_utils import (
     drop_checkpoint_cache_if_needed,
 )
 from vllm.model_executor.models.interfaces import (
+    SupportsLayerSlicing,
+    resolve_safe_layer_cuts,
     EagleModelMixin,
     SupportsEagle3,
     SupportsLoRA,
@@ -5650,6 +5652,7 @@ def _make_deepseek_v4_weights_mapper(
 
 class DeepseekV41LLMForCausalLM(
     nn.Module,
+    SupportsLayerSlicing,
     SupportsPP,
     SupportsEagle3,
     SupportsLoRA,
@@ -5853,6 +5856,11 @@ class DeepseekV41LLMForCausalLM(
         return self.model._run_boundary_decoder_subgraph(
             full_res_20, positions, input_ids, full_pm_19
         )
+
+    supports_layer_slicing: typing.ClassVar[typing.Literal[True]] = True
+
+    def get_safe_layer_cuts(self) -> tuple[int, ...]:
+        return resolve_safe_layer_cuts(self.config)
 
     def forward(
         self,

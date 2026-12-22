@@ -2145,3 +2145,76 @@ def supports_encoder_cudagraph(
     model: type[object] | object,
 ) -> TypeIs[type[SupportsEncoderCudaGraph]] | TypeIs[SupportsEncoderCudaGraph]:
     return isinstance(model, SupportsEncoderCudaGraph)
+
+
+def parse_layer_cuts(raw: str, num_layers: int) -> tuple[int, ...]:
+    """Parse comma-separated layer cut indices strictly inside `(0, num_layers)`."""
+    cuts: list[int] = []
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        val = int(tok)
+        if 0 < val < num_layers:
+            cuts.append(val)
+    return tuple(sorted(set(cuts)))
+
+
+def resolve_safe_layer_cuts(
+    hf_text_config: Any, override_raw: str = ""
+) -> tuple[int, ...]:
+    """Auto-discover lossless layer preemption boundaries from HF text config.
+
+    For architectures with cross-layer KV / sparse-index sharing (such as
+    DeepSeek-V4.1 `kv_source_layer_ids` & `index_source_layer_ids`), cuts only
+    at simultaneous source-layer entrances so zero intra-group `topk_indices`
+    or attention scratch must be stashed across suspended slices.
+    """
+    num_layers = int(getattr(hf_text_config, "num_hidden_layers", 0) or 0)
+    if num_layers <= 1:
+        return ()
+    if override_raw and override_raw.strip():
+        return parse_layer_cuts(override_raw, num_layers)
+    kv_src = getattr(hf_text_config, "kv_source_layer_ids", None)
+    idx_src = getattr(hf_text_config, "index_source_layer_ids", None)
+    if kv_src and idx_src:
+        shared = {int(x) for x in kv_src} & {int(x) for x in idx_src}
+        return tuple(sorted(c for c in shared if 0 < c < num_layers))
+    if kv_src:
+        return tuple(sorted(int(c) for c in set(kv_src) if 0 < int(c) < num_layers))
+    # Fallback for uniform architectures implementing SupportsLayerSlicing:
+    # quartile layer groups.
+    return tuple(
+        sorted({(num_layers * k) // 4 for k in (1, 2, 3) if 0 < (num_layers * k) // 4 < num_layers})
+    )
+
+
+@runtime_checkable
+class SupportsLayerSlicing(Protocol):
+    """Protocol for models supporting sub-forward `[s, e)` layer-slice execution
+    for `PrefillFiber` P/D time-multiplexing."""
+
+    supports_layer_slicing: ClassVar[Literal[True]] = True
+
+    def get_safe_layer_cuts(self) -> tuple[int, ...]:
+        """Return sorted layer indices `0 < c < num_layers` safe for preemption."""
+        ...
+
+
+@overload
+def supports_layer_slicing(
+    model: type[object],
+) -> TypeIs[type[SupportsLayerSlicing]]: ...
+
+
+@overload
+def supports_layer_slicing(
+    model: object,
+) -> TypeIs[SupportsLayerSlicing]: ...
+
+
+def supports_layer_slicing(
+    model: type[object] | object,
+) -> TypeIs[type[SupportsLayerSlicing]] | TypeIs[SupportsLayerSlicing]:
+    return isinstance(model, SupportsLayerSlicing)
+

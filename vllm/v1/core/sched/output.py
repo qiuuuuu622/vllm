@@ -4,6 +4,7 @@
 from array import array
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import IntEnum
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -42,6 +43,32 @@ else:
 # Shorter groups pickle, unpickle and stage faster as lists (measured break-even:
 # 40-48 ids).
 _MIN_BUFFERED_BLOCK_IDS = 48
+
+
+class FiberAction(IntEnum):
+    """Execution lifecycle command for a Runner-resident `PrefillFiber`."""
+
+    START = 1
+    RESUME = 2
+
+
+@dataclass(frozen=True, slots=True)
+class PrefillFiberOp:
+    """Compact layer-slice execution command attached to `SchedulerOutput`."""
+
+    action: FiberAction
+    start_layer: int
+    end_layer: int
+    is_final: bool = False
+    fiber_id: int = 0
+
+    @property
+    def is_partial(self) -> bool:
+        return not self.is_final
+
+    @property
+    def layer_slice(self) -> tuple[int, int]:
+        return (self.start_layer, self.end_layer)
 
 
 def _buffered_block_ids(block_ids: list[int]) -> "list[int] | array[int]":
@@ -354,12 +381,9 @@ class SchedulerOutput:
     # CoW copies targeting the decoupled SSM state pool, when enabled.
     ssm_kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
 
-    # Layer-boundary preemptive P/D time-multiplexing fields (opt-in via
-    # VLLM_LAYER_PREEMPTIVE_PD=1). Default None/False => zero overhead when OFF.
-    prefill_layer_slice: tuple[int, int] | None = None
-    resume_paused_prefill: bool = False
-    is_partial_prefill_slice: bool = False
-    is_final_prefill_slice: bool = False
+    # Single descriptor for PrefillFiber sub-forward execution (None when OFF
+    # or when executing Decode / un-sliced full-layer Prefill).
+    prefill_fiber_op: PrefillFiberOp | None = None
 
     # Explicit per-Mamba-group prefill checkpoint exports:
     # group_id -> {req_id: (query_offset, block_id)}.
@@ -398,6 +422,12 @@ class SchedulerOutput:
 
     def shares_requests_with(self, other: "SchedulerOutput") -> bool:
         """Whether any request is scheduled in both this step and `other`."""
+        if (
+            self.prefill_fiber_op is not None
+            and other.prefill_fiber_op is not None
+            and self.prefill_fiber_op.fiber_id == other.prefill_fiber_op.fiber_id
+        ):
+            return True
         return not self.num_scheduled_tokens.keys().isdisjoint(
             other.num_scheduled_tokens
         )

@@ -1604,7 +1604,16 @@ class DeepseekV41ModelState(DefaultModelState):
                     get_token_parallel_group(),
                     ubatch_idx=ubatch_idx,
                 )
-        if self.decoder_replay_layers is not None:
+        active_slice = getattr(self, "_active_layer_slice", None)
+        replay_cut = getattr(self.model, "decoder_replay_start", None)
+        skip_replay_prep = (
+            active_slice is not None
+            and replay_cut is not None
+            and active_slice[1] <= replay_cut
+        )
+        if self.decoder_replay_layers is not None and skip_replay_prep:
+            self.decoder_replay_layers.set_replay_batch(None, ubatch_idx)
+        elif self.decoder_replay_layers is not None:
             assert replay_start is not None
             self._prepare_replay_batch(
                 input_batch,

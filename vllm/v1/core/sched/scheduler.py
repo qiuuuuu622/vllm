@@ -77,7 +77,7 @@ from vllm.v1.core.sched.layer_preemptive_pd import (
     LayerPDStepMode,
     LayerPreemptivePDConfig,
     LayerPreemptivePDCoordinator,
-    parse_layer_cuts,
+    resolve_safe_layer_cuts,
 )
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
@@ -668,18 +668,13 @@ class Scheduler(SchedulerInterface):
                     "enable_chunked_prefill=True and "
                     "residual_sjf_preempt_prefills=False."
                 )
-        # Opt-in layer-boundary preemptive P/D time-multiplexing.
+        # Opt-in vLLM-native PrefillFiber + zero-SLA dual-gate P/D multiplexing.
         self.layer_preemptive_pd: LayerPreemptivePDCoordinator | None = None
         if envs.VLLM_LAYER_PREEMPTIVE_PD:
-            num_hidden_layers = int(
-                getattr(
-                    vllm_config.model_config.hf_text_config,
-                    "num_hidden_layers",
-                    0,
-                )
-            )
-            cuts = parse_layer_cuts(
-                envs.VLLM_LAYER_PREEMPTIVE_PD_CUTS, num_hidden_layers
+            hf_tc = vllm_config.model_config.hf_text_config
+            num_hidden_layers = int(getattr(hf_tc, "num_hidden_layers", 0) or 0)
+            cuts = resolve_safe_layer_cuts(
+                hf_tc, envs.VLLM_LAYER_PREEMPTIVE_PD_CUTS
             )
             if (
                 num_hidden_layers > 1
@@ -689,33 +684,27 @@ class Scheduler(SchedulerInterface):
                 lpd_cfg = LayerPreemptivePDConfig(
                     num_layers=num_hidden_layers,
                     cuts=cuts,
-                    decode_cadence=envs.VLLM_LAYER_PREEMPTIVE_PD_DECODE_CADENCE,
-                    prefill_slices_per_turn=envs.VLLM_LAYER_PREEMPTIVE_PD_PREFILL_SLICES,
+                    token_budget=self.max_num_scheduled_tokens,
                     max_prefill_tokens=envs.VLLM_LAYER_PREEMPTIVE_PD_MAX_PREFILL_TOKENS,
-                    target_tpot_ms=envs.VLLM_LAYER_PREEMPTIVE_PD_TARGET_TPOT_MS,
-                    num_spec_tokens=self.num_spec_tokens,
                 )
                 self.layer_preemptive_pd = LayerPreemptivePDCoordinator(
                     lpd_cfg,
                     dp_size=vllm_config.parallel_config.data_parallel_size,
                 )
                 logger.info_once(
-                    "Layer-boundary preemptive P/D enabled (VLLM_LAYER_PREEMPTIVE_PD=1): "
-                    "num_layers=%d, cuts=%s, target_tpot_ms=%.2f, decode_cadence=%d, "
-                    "prefill_slices=%d, max_prefill_tokens=%d, num_spec_tokens=%d, dp_sync=%s",
+                    "vLLM-native PrefillFiber P/D enabled (VLLM_LAYER_PREEMPTIVE_PD=1): "
+                    "num_layers=%d, safe_cuts=%s, token_budget=%d, "
+                    "max_prefill_tokens=%d, dp_sync=%s (zero external SLA knobs)",
                     lpd_cfg.num_layers,
                     lpd_cfg.cuts,
-                    lpd_cfg.target_tpot_ms,
-                    lpd_cfg.decode_cadence,
-                    lpd_cfg.prefill_slices_per_turn,
+                    lpd_cfg.token_budget,
                     lpd_cfg.max_prefill_tokens,
-                    lpd_cfg.num_spec_tokens,
                     self.layer_preemptive_pd.uses_dp_sync,
                 )
             else:
                 logger.warning_once(
                     "VLLM_LAYER_PREEMPTIVE_PD=1 ignored: requires pp_size==1, "
-                    "num_hidden_layers>1, and valid VLLM_LAYER_PREEMPTIVE_PD_CUTS."
+                    "num_hidden_layers>1, and non-empty safe layer cuts."
                 )
 
         # D24 (#15): Adaptive aged-lane escalation for residual_sjf (default OFF).
@@ -1335,8 +1324,15 @@ class Scheduler(SchedulerInterface):
                 assert lpd.next_layer_slice is not None
                 slice_s, slice_e = lpd.next_layer_slice
                 if slice_s > 0:
+                    paused_toks = (
+                        lpd.paused_orig_output.total_num_scheduled_tokens
+                        if lpd.paused_orig_output is not None
+                        else 0
+                    )
                     lpd.record_scheduled_step(
-                        LayerPDStepMode.PREFILL_SLICE, (slice_s, slice_e)
+                        LayerPDStepMode.PREFILL_SLICE,
+                        (slice_s, slice_e),
+                        prefill_tokens=paused_toks,
                     )
                     if lpd.has_paused_prefill:
                         return lpd.on_resume_slice_scheduled((slice_s, slice_e))
@@ -3123,13 +3119,17 @@ class Scheduler(SchedulerInterface):
         if lpd is not None:
             if lpd_new_slice is not None:
                 lpd.record_scheduled_step(
-                    LayerPDStepMode.PREFILL_SLICE, lpd_new_slice
+                    LayerPDStepMode.PREFILL_SLICE,
+                    lpd_new_slice,
+                    prefill_tokens=total_num_scheduled_tokens,
                 )
             elif lpd_decode_only:
                 lpd.record_scheduled_step(LayerPDStepMode.DECODE_ONLY, None)
             elif total_num_scheduled_tokens > 0 and not has_decoding_reqs:
                 lpd.record_scheduled_step(
-                    LayerPDStepMode.PREFILL_SLICE, (0, lpd.num_layers)
+                    LayerPDStepMode.PREFILL_SLICE,
+                    (0, lpd.num_layers),
+                    prefill_tokens=total_num_scheduled_tokens,
                 )
             else:
                 lpd.record_scheduled_step(LayerPDStepMode.UNRESTRICTED, None)
@@ -3139,8 +3139,6 @@ class Scheduler(SchedulerInterface):
             and total_num_scheduled_tokens > 0
             and lpd_new_slice[1] < lpd.num_layers
         ):
-            scheduler_output.prefill_layer_slice = lpd_new_slice
-            scheduler_output.is_partial_prefill_slice = True
             lpd.on_new_prefill_slice_scheduled(scheduler_output, lpd_new_slice)
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
@@ -3853,12 +3851,10 @@ class Scheduler(SchedulerInterface):
         if self.prefill_hold is not None:
             self.prefill_hold.on_step_finished(scheduler_output)
         itl_budget = self.itl_prefill_budget
-        lpd_yield = self.layer_preemptive_pd
-        track_decode_yield = (itl_budget is not None) or (lpd_yield is not None)
         itl_step_done_ts = time.monotonic() if itl_budget is not None else 0.0
         itl_new_req_ids = (
             {r.req_id for r in scheduler_output.scheduled_new_reqs}
-            if track_decode_yield and scheduler_output.scheduled_new_reqs
+            if itl_budget is not None and scheduler_output.scheduled_new_reqs
             else set()
         )
         itl_decoding_reqs = 0
@@ -4018,7 +4014,7 @@ class Scheduler(SchedulerInterface):
             status_before_stop = request.status
 
             if (
-                track_decode_yield
+                itl_budget is not None
                 and not output_is_stale
                 and generated_token_ids
                 and req_id not in itl_new_req_ids
@@ -4219,10 +4215,6 @@ class Scheduler(SchedulerInterface):
                     itl_decoding_reqs, itl_generated_tokens
                 )
             itl_budget.on_step_finished(itl_step_done_ts, scheduler_output)
-        if lpd_yield is not None and itl_decoding_reqs > 0:
-            lpd_yield.observe_decode_yield(
-                itl_decoding_reqs, itl_generated_tokens
-            )
 
         # Remove stopped requests from their queues, then enqueue the ones
         # that continue, so each ends up in exactly one queue.

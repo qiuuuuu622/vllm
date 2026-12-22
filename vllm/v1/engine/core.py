@@ -79,7 +79,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.prompt_hash_cache import PromptBlockHashCache
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import FiberAction, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     get_kv_cache_kind,
@@ -317,7 +317,7 @@ class EngineCore:
         )
         # Steps that scheduled tokens; empty schedule() calls don't count.
         self.num_executed_steps = 0
-        self._lpd_step_inflight: deque[tuple[float, Any, tuple[int, int] | None]] = deque()
+        self._lpd_step_inflight: deque[tuple[float, Any, tuple[int, int] | None, int]] = deque()
         self._lpd_last_done_ts: float = 0.0
 
         self.aborts_queue = queue.Queue[list[str]]()
@@ -774,14 +774,15 @@ class EngineCore:
             self.num_executed_steps += 1
         self._lpd_record_launch()
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
-        if scheduler_output.is_partial_prefill_slice:
+        fop = scheduler_output.prefill_fiber_op
+        if fop is not None and fop.is_partial:
             with self.log_error_detail(scheduler_output):
                 self._wait_for_output(future)
             self._lpd_record_completion()
             self._process_aborts_queue()
             return {}, True
         grammar_sched_output = scheduler_output
-        if scheduler_output.is_final_prefill_slice:
+        if fop is not None and fop.is_final and fop.action == FiberAction.RESUME:
             assert self.scheduler.layer_preemptive_pd is not None
             grammar_sched_output = self.scheduler.layer_preemptive_pd.pop_final_output()
         grammar_output = self.scheduler.get_grammar_bitmask(grammar_sched_output)
@@ -837,24 +838,30 @@ class EngineCore:
         lpd = getattr(self.scheduler, "layer_preemptive_pd", None)
         if lpd is not None:
             self._lpd_step_inflight.append(
-                (time.monotonic(), lpd.last_scheduled_mode, lpd.last_scheduled_slice)
+                (
+                    time.monotonic(),
+                    lpd.last_scheduled_mode,
+                    lpd.last_scheduled_slice,
+                    lpd.last_scheduled_prefill_tokens,
+                )
             )
 
     def _lpd_record_completion(self) -> None:
         lpd = getattr(self.scheduler, "layer_preemptive_pd", None)
         if lpd is not None and self._lpd_step_inflight:
             t_done = time.monotonic()
-            t_launch, step_mode, step_slice = self._lpd_step_inflight.popleft()
+            t_launch, step_mode, step_slice, step_toks = self._lpd_step_inflight.popleft()
             t_start = max(t_launch, self._lpd_last_done_ts)
             dur_ms = max(0.0, (t_done - t_start) * 1000.0)
             self._lpd_last_done_ts = t_done
-            lpd.observe_step_duration(step_mode, step_slice, dur_ms)
+            lpd.observe_step_duration(step_mode, step_slice, dur_ms, step_toks)
 
     def _settle_oldest_batch(self) -> dict[int, EngineCoreOutputs]:
         """Wait for the oldest queued batch and update the scheduler from it."""
         assert self.batch_queue is not None
         future, scheduler_output, exec_model_fut = self.batch_queue.pop()
-        if scheduler_output.is_partial_prefill_slice:
+        fop = scheduler_output.prefill_fiber_op
+        if fop is not None and fop.is_partial:
             with self.log_error_detail(scheduler_output):
                 self._wait_for_output(future)
             self._lpd_record_completion()
@@ -869,7 +876,7 @@ class EngineCore:
                 raise RuntimeError("unexpected error")
         self._lpd_record_completion()
         target_sched_output = scheduler_output
-        if scheduler_output.is_final_prefill_slice:
+        if fop is not None and fop.is_final and fop.action == FiberAction.RESUME:
             assert self.scheduler.layer_preemptive_pd is not None
             target_sched_output = self.scheduler.layer_preemptive_pd.pop_final_output()
         iteration_details = self._untimed_iteration_details(target_sched_output)
@@ -933,33 +940,42 @@ class EngineCore:
             if model_executed:
                 self.num_executed_steps += 1
 
+            fop_q = scheduler_output.prefill_fiber_op
             if (
                 self.is_pooling_model
                 or not model_executed
-                or scheduler_output.is_partial_prefill_slice
+                or (fop_q is not None and fop_q.is_partial)
             ):
                 # No sampling required (no requests scheduled or partial layer slice).
                 future = cast(Future[ModelRunnerOutput], exec_future)
             else:
-                if not scheduler_output.pending_structured_output_tokens:
-                    if scheduler_output.has_structured_output_spec_decode:
+                sample_so = (
+                    self.scheduler.layer_preemptive_pd.peek_final_output()
+                    if (
+                        fop_q is not None
+                        and fop_q.is_final
+                        and fop_q.action == FiberAction.RESUME
+                        and self.scheduler.layer_preemptive_pd is not None
+                    )
+                    else scheduler_output
+                )
+                if not sample_so.pending_structured_output_tokens:
+                    if sample_so.has_structured_output_spec_decode:
                         draft_token_ids = self.model_executor.take_draft_token_ids()
                         if draft_token_ids is not None:
                             self.scheduler.update_draft_token_ids_in_output(
-                                draft_token_ids, scheduler_output
+                                draft_token_ids, sample_so
                             )
                     # We aren't waiting for any tokens, get any grammar output
                     # and sample immediately.
-                    grammar_output = self.scheduler.get_grammar_bitmask(
-                        scheduler_output
-                    )
+                    grammar_output = self.scheduler.get_grammar_bitmask(sample_so)
                     future = self.model_executor.sample_tokens(
                         grammar_output, non_block=True
                     )
                 else:
                     # We need to defer sampling until we have processed the model
                     # outputs from the prior steps.
-                    self.deferred_step = (scheduler_output, exec_future)
+                    self.deferred_step = (sample_so, exec_future)
 
             if self.deferred_step is None:
                 # Add this step's future to the queue.

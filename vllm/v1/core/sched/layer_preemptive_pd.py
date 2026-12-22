@@ -1,67 +1,107 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Layer-boundary preemptive P/D time-multiplexing coordinator.
+"""vLLM-native zero-SLA layer-boundary preemptive P/D coordinator.
 
-When `target_tpot_ms > 0` (Phase 2 adaptive mode), replaces static cadence
-with an online-measured, zero-hardcoding SLA credit + request-proportional
-fair-share controller with dynamic multi-segment spanning:
-    B_sla  = max(0, target_tpot_ms * tok_per_step - T_dec)
-    B_fair = T_dec * (N_prefill / N_decode)
-    B_step = min(T_full, max(B_sla, B_fair))
+Architecture (Phase 3):
+1. Execution Plane (`PrefillFiber`):
+   - `START(0, e)` (`e < L`): schedules a pure full-width Prefill batch once,
+     detaches its ~30 KB `InputBatch` tensors in `GPUModelRunner` away from
+     `FULL_DECODE_ONLY` CUDA Graph static buffers, and stashes cross-layer
+     source-boundary activations.
+   - `RESUME(s, e)`: sends a zero-payload `SchedulerOutput` (`num_scheduled_tokens={}`)
+     that skips `update_requests` / `prepare_inputs` / H2D copies in the Worker.
+   - Full span `(0, L)`: runs native un-sliced forward (`prefill_fiber_op=None`)
+     with zero fiber or stash overhead.
+
+2. Control Plane (`FiberPDPolicy` — Zero External SLA Parameters):
+   - All DP ranks exchange raw step observations via `_FiberRankRow` in
+     `sync_dp_state` and run the exact same deterministic `update(rows)`.
+   - Gate 1 (Cross-DP Admission at `s == 0`): reuses `dp_prefill_hold._Cost3D`
+     (`extra_ms(M, S) = F + a*M + b*S`) + Online Ski-Rental in `req*ms` units to
+     coalesce skewed single-rank arrivals for up to `_MAX_SKI_HOLD_STEPS` pure
+     CG Decode steps, while releasing immediately (`buy_cost == 0`) under
+     balanced full load.
+   - Gate 2 (Super-Step Quantum DRR for `(s, e)`): unfolds vLLM's unified step
+     temporally into `1 CG Decode pass + 1 Prefill quantum` with intrinsic
+     per-Decode budget:
+         B_quantum = min(T_full, T_dec * max(1.0, N_P / N_D))
+     and minimum slice duration `>= 0.75 * T_dec` (unless `e == L`).
 """
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from collections.abc import Iterable, Sequence, Sized
 from dataclasses import dataclass
-from enum import Enum
-from typing import TYPE_CHECKING, Any
+from enum import IntEnum
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vllm.logger import init_logger
+from vllm.model_executor.models.interfaces import (
+    parse_layer_cuts,
+    resolve_safe_layer_cuts,
+)
+from vllm.v1.core.sched.dp_prefill_hold import _Cost3D
+from vllm.v1.core.sched.output import (
+    CachedRequestData,
+    FiberAction,
+    PrefillFiberOp,
+    SchedulerOutput,
+)
 
 if TYPE_CHECKING:
-    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
-# [num_ready_decode, num_pending_prefill_reqs, paused_next_layer,
-#  ewma_decode_ms, ewma_enc_ms_per_layer, ewma_tail_ms, ewma_tok_per_step]
-LAYER_PD_ROW_SIZE = 7
 
-_EWMA_ALPHA = 0.25
-_MAX_VALID_STEP_MS = 10_000.0
-_SPAN_FIT_TOLERANCE = 1.05
+class DoneStepKind(IntEnum):
+    NONE = 0
+    DECODE = 1
+    PREFILL_ENC = 2
+    PREFILL_WITH_TAIL = 3
 
 
-class LayerPDStepMode(Enum):
+class LayerPDStepMode(IntEnum):
     UNRESTRICTED = 0
     DECODE_ONLY = 1
     PREFILL_SLICE = 2
 
 
+class _FiberRankRow(NamedTuple):
+    """Per-rank raw observation all-reduced in `sync_dp_state`."""
+
+    done_kind: float
+    period_ms: float
+    done_tokens: float
+    done_enc_layers: float
+    ready_tokens: float
+    queued_prefills: float
+    ready_decodes: float
+    fiber_cursor: float
+
+
+LAYER_PD_ROW_SIZE = len(_FiberRankRow._fields)
+
+_EWMA_ALPHA = 0.25
+_DEC_INIT_SAMPLES = 3
+_STALL_FACTOR = 3.0
+_MAX_STALL_REJECTS = 5
+_MAX_VALID_STEP_MS = 10_000.0
+_SPAN_FIT_TOLERANCE = 1.05
+_MIN_SLICE_DEC_FRAC = 0.75
+_TAIL_MERGE_FRAC = 0.92
+_MAX_SKI_HOLD_STEPS = 3
+_MAX_QUEUE_SCAN = 128
+
+
 @dataclass(frozen=True)
 class LayerPreemptivePDConfig:
     num_layers: int
-    cuts: tuple[int, ...] = (8, 14, 20)
-    decode_cadence: int = 1
-    prefill_slices_per_turn: int = 1
+    cuts: tuple[int, ...]
+    token_budget: int
     max_prefill_tokens: int = 0
-    target_tpot_ms: float = 20.0
-    num_spec_tokens: int = 0
-
-
-def parse_layer_cuts(raw: str, num_layers: int) -> tuple[int, ...]:
-    cuts: list[int] = []
-    for tok in raw.split(","):
-        tok = tok.strip()
-        if not tok:
-            continue
-        val = int(tok)
-        if 0 < val < num_layers:
-            cuts.append(val)
-    return tuple(sorted(set(cuts)))
 
 
 def _ewma_update(old: float, sample: float, alpha: float = _EWMA_ALPHA) -> float:
@@ -70,36 +110,344 @@ def _ewma_update(old: float, sample: float, alpha: float = _EWMA_ALPHA) -> float
     return (1.0 - alpha) * old + alpha * sample
 
 
+class FiberPDPolicy:
+    """Deterministic zero-SLA dual-gate policy replicated identically across DP ranks."""
+
+    def __init__(self, config: LayerPreemptivePDConfig, *, dp_size: int) -> None:
+        self.config = config
+        self.dp_size = max(1, int(dp_size))
+        self._last_cut = config.cuts[-1] if config.cuts else config.num_layers
+        self._effective_budget = (
+            min(config.token_budget, config.max_prefill_tokens)
+            if config.max_prefill_tokens > 0
+            else config.token_budget
+        )
+
+        # Online hardware timing estimators (updated identically from all-gathered rows).
+        self._cost3d = _Cost3D()
+        self._t_dec_ms: float = 0.0
+        self._t_dec_init: list[float] = []
+        self._t_dec_warm: bool = False
+        self._t_dec_rejects: int = 0
+
+        self._enc_ms_per_layer: float = 0.0
+        self._tail_ms: float = 0.0
+
+        # Gate 1: Cross-DP Ski-Rental admission state (in req * ms).
+        self._ski_rent_req_ms: float = 0.0
+        self._ski_held_steps: int = 0
+
+        # Gate 2: Super-Step Quantum Deficit Round-Robin state (in ms).
+        self._deficit_ms: float = 0.0
+        self._last_mode: LayerPDStepMode = LayerPDStepMode.UNRESTRICTED
+        self._last_slice: tuple[int, int] | None = None
+        self._cold_toggle_decode_done: bool = False
+
+    def reset_idle(self) -> None:
+        self._ski_rent_req_ms = 0.0
+        self._ski_held_steps = 0
+        self._deficit_ms = 0.0
+        self._last_mode = LayerPDStepMode.UNRESTRICTED
+        self._last_slice = None
+        self._cold_toggle_decode_done = False
+
+    @property
+    def timing_ready(self) -> bool:
+        return self._t_dec_ms > 0.0 and (
+            self._enc_ms_per_layer > 0.0 or self._tail_ms > 0.0
+        )
+
+    def estimate_slice_ms(self, s: int, e: int) -> float:
+        enc_pl = self._enc_ms_per_layer
+        tail = self._tail_ms
+        if enc_pl <= 0.0 and tail > 0.0:
+            enc_pl = tail / max(1, self.config.num_layers - self._last_cut)
+        if tail <= 0.0 and enc_pl > 0.0:
+            tail = enc_pl * max(1, self.config.num_layers - self._last_cut) * 0.5
+        enc_layers = max(0, min(e, self._last_cut) - min(s, self._last_cut))
+        has_tail = 1.0 if e > self._last_cut else 0.0
+        return max(0.5, enc_layers * enc_pl + has_tail * tail)
+
+    def estimate_full_ms(self) -> float:
+        return self.estimate_slice_ms(0, self.config.num_layers)
+
+    def _learn(self, rows: list[_FiberRankRow]) -> None:
+        active = [
+            r
+            for r in rows
+            if int(r.done_kind) != DoneStepKind.NONE
+            and 0.05 <= r.period_ms <= _MAX_VALID_STEP_MS
+        ]
+        if not active:
+            return
+
+        # Pick dominant step kind across active ranks in this lockstep completion.
+        kind = DoneStepKind(max(int(r.done_kind) for r in active))
+        kind_rows = [r for r in active if int(r.done_kind) == int(kind)]
+        dur_ms = sum(r.period_ms for r in kind_rows) / len(kind_rows)
+
+        if kind == DoneStepKind.DECODE:
+            if not self._t_dec_warm:
+                self._t_dec_init.append(dur_ms)
+                ordered = sorted(self._t_dec_init)
+                self._t_dec_ms = ordered[(len(ordered) - 1) // 2]
+                if len(self._t_dec_init) >= _DEC_INIT_SAMPLES:
+                    self._t_dec_warm = True
+                    self._t_dec_init.clear()
+            elif dur_ms < _STALL_FACTOR * self._t_dec_ms:
+                self._t_dec_rejects = 0
+                self._t_dec_ms = _ewma_update(self._t_dec_ms, dur_ms)
+            else:
+                self._t_dec_rejects += 1
+                if self._t_dec_rejects >= _MAX_STALL_REJECTS:
+                    self._t_dec_ms = dur_ms
+                    self._t_dec_rejects = 0
+            return
+
+        # Prefill slice or full-model prefill completed.
+        max_tok = max(r.done_tokens for r in rows)
+        sum_tok = sum(r.done_tokens for r in rows)
+        enc_layers = max(int(round(r.done_enc_layers)) for r in kind_rows)
+        has_tail = kind == DoneStepKind.PREFILL_WITH_TAIL
+
+        # Normalize encoder per-layer timing to full token budget when step ran
+        # a smaller tail batch, so slice cost predictions reflect full chunks.
+        width_scale = (
+            min(2.0, max(0.35, max_tok / float(self._effective_budget)))
+            if self._effective_budget > 0 and max_tok > 0.0
+            else 1.0
+        )
+        norm_dur_ms = dur_ms / width_scale
+
+        if enc_layers > 0 and not has_tail:
+            self._enc_ms_per_layer = _ewma_update(
+                self._enc_ms_per_layer, norm_dur_ms / enc_layers
+            )
+        elif enc_layers == 0 and has_tail:
+            self._tail_ms = _ewma_update(self._tail_ms, norm_dur_ms)
+        elif enc_layers > 0 and has_tail:
+            if self._enc_ms_per_layer > 0.0 and self._tail_ms > 0.0:
+                pred_enc = enc_layers * self._enc_ms_per_layer
+                pred_tot = max(1e-3, pred_enc + self._tail_ms)
+                enc_share = norm_dur_ms * (pred_enc / pred_tot)
+                tail_share = norm_dur_ms - enc_share
+            else:
+                enc_frac = enc_layers / float(self.config.num_layers)
+                enc_share = norm_dur_ms * enc_frac
+                tail_share = norm_dur_ms - enc_share
+            self._enc_ms_per_layer = _ewma_update(
+                self._enc_ms_per_layer, enc_share / enc_layers
+            )
+            self._tail_ms = _ewma_update(self._tail_ms, tail_share)
+
+        # Feed full-40L-equivalent extra cost into _Cost3D(M_ktok, S_ktok) for Gate 1.
+        if max_tok > 0.0 and (self._enc_ms_per_layer > 0.0 or self._tail_ms > 0.0):
+            t_full_est = self.estimate_full_ms()
+            est_this = max(
+                1.0,
+                (enc_layers * self._enc_ms_per_layer if self._enc_ms_per_layer > 0 else 0.0)
+                + (self._tail_ms if has_tail and self._tail_ms > 0 else 0.0),
+            )
+            full_equiv_ms = dur_ms * (t_full_est / est_this)
+            self._cost3d.update(max_tok / 1e3, sum_tok / 1e3, full_equiv_ms)
+
+    def _should_hold_for_dp_coalescing(
+        self, rows: list[_FiberRankRow], total_decode: float, total_prefill: float
+    ) -> bool:
+        """Gate 1: Online Ski-Rental cross-DP coalescing before starting `s == 0`."""
+        if self.dp_size <= 1 or total_decode <= 0.0 or total_prefill <= 0.0:
+            return False
+        if self._t_dec_ms <= 0.0 or self._cost3d.w < 2.0:
+            return False
+        if self._ski_held_steps >= _MAX_SKI_HOLD_STEPS:
+            return False
+
+        m_ktok = max(r.ready_tokens for r in rows) / 1e3
+        s_ktok = sum(r.ready_tokens for r in rows) / 1e3
+        if m_ktok <= 0.0:
+            return False
+
+        # If every DP rank already has prefill work queued, holding saves nothing.
+        active_prefill_ranks = sum(1 for r in rows if r.ready_tokens > 0.0)
+        if active_prefill_ranks >= self.dp_size:
+            return False
+
+        cluster_cap_ktok = (self.dp_size * self._effective_budget) / 1e3
+        c = self._cost3d
+        f_waste = (
+            c.f * max(0.0, 1.0 - s_ktok / cluster_cap_ktok)
+            if cluster_cap_ktok > 0.0
+            else 0.0
+        )
+        a_waste = c.a * max(0.0, m_ktok - s_ktok / float(self.dp_size))
+        buy_cost_req_ms = 0.5 * total_decode * (f_waste + a_waste)
+        step_rent_req_ms = total_prefill * self._t_dec_ms
+
+        return (self._ski_rent_req_ms + step_rent_req_ms) < buy_cost_req_ms
+
+    def _choose_slice_span(self, start_layer: int, budget_ms: float) -> tuple[int, int] | None:
+        """Choose contiguous `(start_layer, end_layer)` matching `budget_ms`.
+
+        Enforces `min_quantum_ms = 0.75 * T_dec` (unless reaching `num_layers`) so
+        small prefix segments like `L0..2` (`~16ms`) automatically coalesce into
+        `L0..8` under DSpark (`T_dec ~ 42ms`) while unlocking automatically under
+        short non-speculative Decode steps (`T_dec ~ 15ms`).
+        """
+        boundaries = [c for c in self.config.cuts if c > start_layer] + [
+            self.config.num_layers
+        ]
+        min_quantum_ms = _MIN_SLICE_DEC_FRAC * self._t_dec_ms
+
+        # Find smallest valid boundary `>= min_quantum_ms` (or `num_layers`).
+        min_valid_end = boundaries[0]
+        for b in boundaries:
+            min_valid_end = b
+            if b == self.config.num_layers or self.estimate_slice_ms(start_layer, b) >= min_quantum_ms:
+                break
+
+        min_seg_ms = self.estimate_slice_ms(start_layer, min_valid_end)
+        if budget_ms * _SPAN_FIT_TOLERANCE < min_seg_ms:
+            return None
+
+        rem_full_ms = self.estimate_slice_ms(start_layer, self.config.num_layers)
+        if budget_ms >= _TAIL_MERGE_FRAC * rem_full_ms:
+            return (start_layer, self.config.num_layers)
+
+        chosen_end = min_valid_end
+        for b in boundaries:
+            if b <= min_valid_end:
+                continue
+            cand_ms = self.estimate_slice_ms(start_layer, b)
+            if cand_ms <= budget_ms * _SPAN_FIT_TOLERANCE:
+                chosen_end = b
+            else:
+                break
+
+        # Never leave a tiny orphan tail cheaper than `0.5 * T_dec`.
+        if chosen_end < self.config.num_layers:
+            tail_rem_ms = self.estimate_slice_ms(chosen_end, self.config.num_layers)
+            if tail_rem_ms < 0.5 * self._t_dec_ms and (
+                budget_ms * 1.25 >= rem_full_ms
+            ):
+                chosen_end = self.config.num_layers
+        return (start_layer, chosen_end)
+
+    def _cold_start_slice(self, start_layer: int) -> tuple[int, int]:
+        """Before 2-3 timing samples arrive, coalesce `<4`-layer micro-cuts."""
+        boundaries = [c for c in self.config.cuts if c > start_layer] + [
+            self.config.num_layers
+        ]
+        for b in boundaries:
+            if b == self.config.num_layers or (b - start_layer) >= 4:
+                return (start_layer, b)
+        return (start_layer, boundaries[0])
+
+    def update(
+        self, rows: Sequence[Sequence[float]], *, idle: bool = False
+    ) -> tuple[LayerPDStepMode, tuple[int, int] | None]:
+        if idle or not rows or any(
+            len(r) != LAYER_PD_ROW_SIZE or any(not math.isfinite(v) for v in r)
+            for r in rows
+        ):
+            self.reset_idle()
+            return LayerPDStepMode.UNRESTRICTED, None
+
+        parsed = [_FiberRankRow(*r) for r in rows]
+        self._learn(parsed)
+
+        total_decode = sum(r.ready_decodes for r in parsed)
+        total_prefill = sum(r.queued_prefills for r in parsed)
+        global_cursor = max(int(round(r.fiber_cursor)) for r in parsed)
+        has_prefill_work = (global_cursor > 0) or (total_prefill > 0.0)
+
+        # 1. Pure single-phase fast paths.
+        if not has_prefill_work:
+            self._ski_rent_req_ms = 0.0
+            self._ski_held_steps = 0
+            self._deficit_ms = 0.0
+            mode = (
+                LayerPDStepMode.DECODE_ONLY
+                if total_decode > 0.0
+                else LayerPDStepMode.UNRESTRICTED
+            )
+            self._last_mode, self._last_slice = mode, None
+            return mode, None
+
+        if total_decode <= 0.0:
+            self._ski_rent_req_ms = 0.0
+            self._ski_held_steps = 0
+            self._deficit_ms = 0.0
+            if global_cursor > 0:
+                span = (global_cursor, self.config.num_layers)
+                self._last_mode, self._last_slice = LayerPDStepMode.PREFILL_SLICE, span
+                return LayerPDStepMode.PREFILL_SLICE, span
+            self._last_mode, self._last_slice = LayerPDStepMode.UNRESTRICTED, None
+            return LayerPDStepMode.UNRESTRICTED, None
+
+        # 2. Both Decode and Prefill exist.
+        # Cold-start fallback for the first ~2 steps before online timers warm up.
+        if not self.timing_ready:
+            if self._last_mode == LayerPDStepMode.PREFILL_SLICE:
+                self._last_mode, self._last_slice = LayerPDStepMode.DECODE_ONLY, None
+                return LayerPDStepMode.DECODE_ONLY, None
+            span = self._cold_start_slice(global_cursor)
+            self._last_mode, self._last_slice = LayerPDStepMode.PREFILL_SLICE, span
+            return LayerPDStepMode.PREFILL_SLICE, span
+
+        t_dec = self._t_dec_ms
+        t_full = self.estimate_full_ms()
+
+        # Credit Super-Step Quantum earned if previous global turn was DECODE_ONLY.
+        if self._last_mode == LayerPDStepMode.DECODE_ONLY:
+            b_quantum = min(t_full, t_dec * max(1.0, total_prefill / total_decode))
+            self._deficit_ms = min(t_full, self._deficit_ms + b_quantum)
+
+        # Gate 1: Cross-DP Ski-Rental Admission (strictly before `s == 0`).
+        if global_cursor == 0 and self._should_hold_for_dp_coalescing(
+            parsed, total_decode, total_prefill
+        ):
+            self._ski_rent_req_ms += total_prefill * t_dec
+            self._ski_held_steps += 1
+            self._last_mode, self._last_slice = LayerPDStepMode.DECODE_ONLY, None
+            return LayerPDStepMode.DECODE_ONLY, None
+
+        self._ski_rent_req_ms = 0.0
+        self._ski_held_steps = 0
+
+        # Gate 2: Super-Step Quantum DRR span selection.
+        span = self._choose_slice_span(global_cursor, self._deficit_ms)
+        if span is None:
+            self._last_mode, self._last_slice = LayerPDStepMode.DECODE_ONLY, None
+            return LayerPDStepMode.DECODE_ONLY, None
+
+        spent_ms = self.estimate_slice_ms(span[0], span[1])
+        self._deficit_ms = max(0.0, self._deficit_ms - spent_ms)
+        self._last_mode, self._last_slice = LayerPDStepMode.PREFILL_SLICE, span
+        return LayerPDStepMode.PREFILL_SLICE, span
+
+
 class LayerPreemptivePDCoordinator:
-    """Deterministic per-rank coordinator kept in exact DP lockstep via sync_dp_state."""
+    """Per-rank Scheduler coordinator driving `PrefillFiber` and `FiberPDPolicy`."""
 
     def __init__(self, config: LayerPreemptivePDConfig, *, dp_size: int) -> None:
         self.config = config
         self.dp_size = max(1, int(dp_size))
         self.uses_dp_sync = self.dp_size > 1
-        self._last_cut: int = config.cuts[-1] if config.cuts else config.num_layers
-        self._default_tok_per_step: float = (
-            1.0 + 0.5 * max(0, int(config.num_spec_tokens))
-            if config.num_spec_tokens > 0
-            else 1.0
-        )
+        self._last_cut = config.cuts[-1] if config.cuts else config.num_layers
+        self.policy = FiberPDPolicy(config, dp_size=self.dp_size)
 
         self.next_mode: LayerPDStepMode = LayerPDStepMode.UNRESTRICTED
         self.next_layer_slice: tuple[int, int] | None = None
-        self._last_global_mode: LayerPDStepMode = LayerPDStepMode.UNRESTRICTED
-        self._last_global_slice: tuple[int, int] | None = None
-        self._decodes_since_prefill: int = 0
-        self._slices_since_decode: int = 0
-        self._sla_credit_ms: float = 0.0
 
-        self._ewma_decode_ms: float = 0.0
-        self._ewma_enc_ms_per_layer: float = 0.0
-        self._ewma_tail_ms: float = 0.0
-        self._ewma_tok_per_step: float = 0.0
-
+        # Scheduled step telemetry (consumed by EngineCore lag-free timer).
         self.last_scheduled_mode: LayerPDStepMode = LayerPDStepMode.UNRESTRICTED
         self.last_scheduled_slice: tuple[int, int] | None = None
+        self.last_scheduled_prefill_tokens: int = 0
+        self._completed_obs: deque[tuple[DoneStepKind, float, int, int]] = deque()
 
+        # Active suspended PrefillFiber handle on this rank.
+        self._fiber_seq: int = 0
+        self.active_fiber_id: int = 0
         self.paused_orig_output: SchedulerOutput | None = None
         self.paused_req_ids: set[str] = set()
         self.paused_next_layer: int = 0
@@ -107,6 +455,7 @@ class LayerPreemptivePDCoordinator:
         self._in_flight_finals: deque[tuple[SchedulerOutput, set[str]]] = deque()
         self._deferred_aborts: list[tuple[list[str], Any]] = []
 
+        # Diagnostics counters.
         self.total_prefill_slices: int = 0
         self.total_full_prefill_turns: int = 0
         self.total_decode_turns: int = 0
@@ -116,345 +465,164 @@ class LayerPreemptivePDCoordinator:
         return self.config.num_layers
 
     @property
-    def adaptive_enabled(self) -> bool:
-        return self.config.target_tpot_ms > 0.0
-
-    @property
     def has_paused_prefill(self) -> bool:
-        return self.paused_orig_output is not None and self.paused_next_layer > 0
-
-    @property
-    def has_in_flight_final(self) -> bool:
-        return bool(self._in_flight_finals)
+        return self.paused_orig_output is not None
 
     @property
     def protected_req_ids(self) -> set[str]:
         if not self._in_flight_finals:
             return self.paused_req_ids
-        out = set(self.paused_req_ids)
+        merged = set(self.paused_req_ids)
         for _, rids in self._in_flight_finals:
-            out.update(rids)
-        return out
-
-    def next_slice(self, cur_layer: int) -> tuple[int, int]:
-        for c in self.config.cuts:
-            if c > cur_layer:
-                return (cur_layer, c)
-        return (cur_layer, self.config.num_layers)
-
-    def _estimate_slice_ms(
-        self, s: int, e: int, enc_ms_pl: float, tail_ms: float
-    ) -> float:
-        if enc_ms_pl <= 0.0 and tail_ms <= 0.0:
-            return 0.0
-        enc_layers = max(0, min(e, self._last_cut) - s)
-        has_tail = e > self._last_cut
-        est = 0.0
-        if enc_layers > 0:
-            if enc_ms_pl > 0.0:
-                est += enc_layers * enc_ms_pl
-            elif tail_ms > 0.0:
-                tail_layers = max(1, self.config.num_layers - self._last_cut)
-                est += enc_layers * (tail_ms / tail_layers)
-        if has_tail:
-            if tail_ms > 0.0:
-                est += tail_ms
-            elif enc_ms_pl > 0.0:
-                tail_layers = max(1, self.config.num_layers - self._last_cut)
-                est += tail_layers * enc_ms_pl
-        return est
-
-    def _choose_slice_span(
-        self, start_layer: int, credit_ms: float, enc_ms_pl: float, tail_ms: float
-    ) -> tuple[int, int]:
-        s0, e_min = self.next_slice(start_layer)
-        if enc_ms_pl <= 0.0 and tail_ms <= 0.0:
-            return (s0, e_min)
-        candidates = [c for c in self.config.cuts if c > e_min]
-        if e_min < self.config.num_layers:
-            candidates.append(self.config.num_layers)
-        best_e = e_min
-        limit = credit_ms * _SPAN_FIT_TOLERANCE
-        for cand_e in candidates:
-            if self._estimate_slice_ms(s0, cand_e, enc_ms_pl, tail_ms) <= limit:
-                best_e = cand_e
-            else:
-                break
-        return (s0, best_e)
+            merged.update(rids)
+        return merged
 
     def record_scheduled_step(
-        self, mode: LayerPDStepMode, layer_slice: tuple[int, int] | None
+        self,
+        mode: LayerPDStepMode,
+        layer_slice: tuple[int, int] | None,
+        prefill_tokens: int = 0,
     ) -> None:
         self.last_scheduled_mode = mode
         self.last_scheduled_slice = layer_slice
+        self.last_scheduled_prefill_tokens = max(0, int(prefill_tokens))
 
     def observe_step_duration(
-        self, mode: LayerPDStepMode, layer_slice: tuple[int, int] | None, dur_ms: float
+        self,
+        mode: LayerPDStepMode,
+        layer_slice: tuple[int, int] | None,
+        dur_ms: float,
+        prefill_tokens: int = 0,
     ) -> None:
-        if dur_ms <= 0.0 or dur_ms > _MAX_VALID_STEP_MS:
+        if not (0.05 <= dur_ms <= _MAX_VALID_STEP_MS):
             return
         if mode == LayerPDStepMode.DECODE_ONLY:
-            self._ewma_decode_ms = _ewma_update(self._ewma_decode_ms, dur_ms)
+            self._completed_obs.append((DoneStepKind.DECODE, dur_ms, 0, 0))
             return
-        if mode == LayerPDStepMode.PREFILL_SLICE:
-            s, e = layer_slice if layer_slice is not None else (0, self.config.num_layers)
-            if e <= s:
-                return
-            enc_layers = max(0, min(e, self._last_cut) - s)
-            has_tail = e > self._last_cut
-            if enc_layers > 0 and not has_tail:
-                self._ewma_enc_ms_per_layer = _ewma_update(
-                    self._ewma_enc_ms_per_layer, dur_ms / enc_layers
-                )
-            elif enc_layers == 0 and has_tail:
-                self._ewma_tail_ms = _ewma_update(self._ewma_tail_ms, dur_ms)
-            elif enc_layers > 0 and has_tail:
-                if self._ewma_tail_ms > 0.0:
-                    enc_part = max(0.25 * dur_ms, dur_ms - self._ewma_tail_ms)
-                    self._ewma_enc_ms_per_layer = _ewma_update(
-                        self._ewma_enc_ms_per_layer, enc_part / enc_layers
-                    )
-                else:
-                    per_layer = dur_ms / (e - s)
-                    self._ewma_enc_ms_per_layer = _ewma_update(
-                        self._ewma_enc_ms_per_layer, per_layer
-                    )
-                    tail_layers = max(1, self.config.num_layers - self._last_cut)
-                    self._ewma_tail_ms = per_layer * tail_layers
+        if mode == LayerPDStepMode.PREFILL_SLICE and layer_slice is not None:
+            s, e = layer_slice
+            enc_layers = max(0, min(e, self._last_cut) - min(s, self._last_cut))
+            kind = (
+                DoneStepKind.PREFILL_WITH_TAIL
+                if e > self._last_cut
+                else DoneStepKind.PREFILL_ENC
+            )
+            self._completed_obs.append((kind, dur_ms, int(prefill_tokens), enc_layers))
 
-    def observe_decode_yield(
-        self, num_decode_reqs: int, num_generated_tokens: int
-    ) -> None:
-        if num_decode_reqs <= 0 or num_generated_tokens <= 0:
-            return
-        sample = float(num_generated_tokens) / float(num_decode_reqs)
-        if sample > 0.0:
-            self._ewma_tok_per_step = _ewma_update(self._ewma_tok_per_step, sample)
+    def observe_decode_yield(self, decoding_reqs: int, generated_tokens: int) -> None:
+        # Kept as no-op hook for API compatibility; Phase 3 control law requires
+        # zero external TPOT/yield SLA targets.
+        pass
 
-    def count_ready_decode(self, running: Sequence[Request]) -> int:
+    def _estimate_prefill_demand(
+        self, running: Sequence["Request"], waiting: Iterable["Request"] | Sized
+    ) -> tuple[int, int, int]:
+        """Return `(ready_decode_reqs, queued_prefill_reqs, ready_prefill_tokens)`."""
         protected = self.protected_req_ids
-        return sum(
-            1
-            for r in running
-            if (not r.is_prefill_chunk) and (r.request_id not in protected)
-        )
+        budget = self.policy._effective_budget
+        ready_decode = 0
+        queued_prefill = 0
+        ready_toks = 0
 
-    def count_pending_prefill(
-        self, running: Sequence[Request], waiting: Iterable[Request]
-    ) -> int:
-        waiting_cnt = (
-            len(waiting) if isinstance(waiting, Sized) else sum(1 for _ in waiting)
-        )
-        protected = self.protected_req_ids
-        running_prefill_cnt = sum(
-            1 for r in running if r.is_prefill_chunk and (r.request_id not in protected)
-        )
-        paused_cnt = len(self.paused_req_ids) if self.paused_next_layer > 0 else 0
-        return waiting_cnt + running_prefill_cnt + paused_cnt
+        for req in running:
+            if req.request_id in protected:
+                continue
+            if req.is_prefill_chunk:
+                queued_prefill += 1
+                rem = max(0, req.num_tokens - req.num_computed_tokens)
+                if ready_toks < budget:
+                    ready_toks += min(rem, budget - ready_toks)
+            else:
+                ready_decode += 1
 
-    def has_ready_decode(self, running: Sequence[Request]) -> bool:
-        return self.count_ready_decode(running) > 0
+        scanned = 0
+        for req in waiting:  # type: ignore[union-attr]
+            if scanned >= _MAX_QUEUE_SCAN:
+                break
+            scanned += 1
+            if req.request_id in protected:
+                continue
+            queued_prefill += 1
+            if ready_toks < budget:
+                rem = max(0, req.num_tokens - req.num_computed_tokens)
+                if rem == 0:
+                    rem = max(1, getattr(req, "num_prompt_tokens", 1))
+                ready_toks += min(rem, budget - ready_toks)
 
-    def has_pending_prefill(
-        self, running: Sequence[Request], waiting: Iterable[Request]
-    ) -> bool:
-        return self.count_pending_prefill(running, waiting) > 0
+        return ready_decode, queued_prefill, ready_toks
 
     def local_row(
-        self, running: Sequence[Request], waiting: Iterable[Request]
-    ) -> tuple[float, float, float, float, float, float, float]:
-        return (
-            float(self.count_ready_decode(running)),
-            float(self.count_pending_prefill(running, waiting)),
-            float(self.paused_next_layer),
-            float(self._ewma_decode_ms),
-            float(self._ewma_enc_ms_per_layer),
-            float(self._ewma_tail_ms),
-            float(self._ewma_tok_per_step),
+        self, running: Sequence["Request"], waiting: Iterable["Request"] | Sized
+    ) -> tuple[float, ...]:
+        ready_decode, queued_prefill, ready_toks = self._estimate_prefill_demand(
+            running, waiting
+        )
+        if self._completed_obs:
+            kind, dur_ms, done_toks, done_enc = self._completed_obs.popleft()
+        else:
+            kind, dur_ms, done_toks, done_enc = DoneStepKind.NONE, 0.0, 0, 0
+
+        return _FiberRankRow(
+            done_kind=float(int(kind)),
+            period_ms=float(dur_ms),
+            done_tokens=float(done_toks),
+            done_enc_layers=float(done_enc),
+            ready_tokens=float(ready_toks),
+            queued_prefills=float(queued_prefill),
+            ready_decodes=float(ready_decode),
+            fiber_cursor=float(self.paused_next_layer),
         )
 
-    def _on_dp_sync_static(self, global_paused: int) -> None:
-        if self._last_global_mode == LayerPDStepMode.PREFILL_SLICE:
-            self._slices_since_decode += 1
-            if self._slices_since_decode >= self.config.prefill_slices_per_turn:
-                self.next_mode = LayerPDStepMode.DECODE_ONLY
-                self.next_layer_slice = None
-                self._decodes_since_prefill = 0
-                self._slices_since_decode = 0
-            else:
-                self.next_mode = LayerPDStepMode.PREFILL_SLICE
-                self.next_layer_slice = self.next_slice(global_paused)
-        else:
-            if self._last_global_mode == LayerPDStepMode.DECODE_ONLY:
-                self._decodes_since_prefill += 1
-            else:
-                self._decodes_since_prefill = 0
-            if self._decodes_since_prefill >= self.config.decode_cadence:
-                self.next_mode = LayerPDStepMode.PREFILL_SLICE
-                self.next_layer_slice = self.next_slice(global_paused)
-                self._slices_since_decode = 0
-                self._decodes_since_prefill = 0
-            else:
-                self.next_mode = LayerPDStepMode.DECODE_ONLY
-                self.next_layer_slice = None
-
-    def _on_dp_sync_adaptive(
-        self,
-        total_decode: float,
-        total_prefill: float,
-        global_paused: int,
-        t_dec: float,
-        enc_ms_pl: float,
-        tail_ms: float,
-        tok_per_step: float,
+    def on_dp_sync(
+        self, rows: Sequence[Sequence[float]], *, idle: bool = False
     ) -> None:
-        if t_dec <= 0.0:
-            self.next_mode = LayerPDStepMode.DECODE_ONLY
-            self.next_layer_slice = None
-            self._sla_credit_ms = 0.0
-            return
-
-        t_full = self._estimate_slice_ms(0, self.config.num_layers, enc_ms_pl, tail_ms)
-        t_sla = self.config.target_tpot_ms * tok_per_step
-        b_sla = max(0.0, t_sla - t_dec)
-        b_fair = t_dec * (total_prefill / max(total_decode, 1.0))
-        b_raw = max(b_sla, b_fair)
-        b_step = min(t_full, b_raw) if t_full > 0.0 else b_raw
-        credit_cap = max(t_full, b_step, 1.0)
-
-        if self._last_global_mode == LayerPDStepMode.DECODE_ONLY:
-            self._sla_credit_ms = min(credit_cap, self._sla_credit_ms + b_step)
-        elif self._last_global_mode == LayerPDStepMode.PREFILL_SLICE:
-            if self._last_global_slice is not None:
-                spent = self._estimate_slice_ms(
-                    self._last_global_slice[0],
-                    self._last_global_slice[1],
-                    enc_ms_pl,
-                    tail_ms,
-                )
-            else:
-                spent = t_full
-            if spent <= 0.0:
-                self._sla_credit_ms = 0.0
-            else:
-                self._sla_credit_ms = max(-credit_cap, self._sla_credit_ms - spent)
-        else:
-            self._sla_credit_ms = 0.0
-
-        s0, e_min = self.next_slice(global_paused)
-        min_cost = self._estimate_slice_ms(s0, e_min, enc_ms_pl, tail_ms)
-        if min_cost <= 0.0:
-            can_prefill = self._last_global_mode == LayerPDStepMode.DECODE_ONLY
-        else:
-            can_prefill = self._sla_credit_ms >= min_cost
-
-        if can_prefill:
-            self.next_mode = LayerPDStepMode.PREFILL_SLICE
-            self.next_layer_slice = self._choose_slice_span(
-                global_paused, self._sla_credit_ms, enc_ms_pl, tail_ms
-            )
-        else:
-            self.next_mode = LayerPDStepMode.DECODE_ONLY
-            self.next_layer_slice = None
-
-    def on_dp_sync(self, rows: Sequence[Sequence[float]], *, idle: bool) -> None:
-        if idle or not rows:
-            self.next_mode = LayerPDStepMode.UNRESTRICTED
-            self.next_layer_slice = None
-            self._last_global_mode = LayerPDStepMode.UNRESTRICTED
-            self._last_global_slice = None
-            self._decodes_since_prefill = 0
-            self._slices_since_decode = 0
-            self._sla_credit_ms = 0.0
-            return
-
-        total_decode = sum(max(0.0, float(r[0])) for r in rows)
-        total_prefill = sum(max(0.0, float(r[1])) for r in rows)
-        global_paused = max(int(round(r[2])) for r in rows)
-
-        if total_decode <= 0.5:
-            if global_paused > 0:
-                self.next_mode = LayerPDStepMode.PREFILL_SLICE
-                self.next_layer_slice = (global_paused, self.config.num_layers)
-                self._last_global_mode = LayerPDStepMode.PREFILL_SLICE
-                self._last_global_slice = self.next_layer_slice
-            else:
-                self.next_mode = LayerPDStepMode.UNRESTRICTED
-                self.next_layer_slice = None
-                self._last_global_mode = LayerPDStepMode.UNRESTRICTED
-                self._last_global_slice = None
-            self._decodes_since_prefill = 0
-            self._slices_since_decode = 0
-            self._sla_credit_ms = 0.0
-            return
-
-        if total_prefill <= 0.5:
-            self.next_mode = LayerPDStepMode.DECODE_ONLY
-            self.next_layer_slice = None
-            self._last_global_mode = LayerPDStepMode.DECODE_ONLY
-            self._last_global_slice = None
-            self._decodes_since_prefill = 0
-            self._slices_since_decode = 0
-            self._sla_credit_ms = 0.0
-            return
-
-        if self.adaptive_enabled:
-            t_dec = float(rows[0][3]) if len(rows[0]) > 3 else 0.0
-            enc_ms_pl = float(rows[0][4]) if len(rows[0]) > 4 else 0.0
-            tail_ms = float(rows[0][5]) if len(rows[0]) > 5 else 0.0
-            tok_vals = [float(r[6]) for r in rows if len(r) > 6 and float(r[6]) > 0.0]
-            tok_per_step = (
-                sum(tok_vals) / len(tok_vals) if tok_vals else self._default_tok_per_step
-            )
-            self._on_dp_sync_adaptive(
-                total_decode=total_decode,
-                total_prefill=total_prefill,
-                global_paused=global_paused,
-                t_dec=t_dec,
-                enc_ms_pl=enc_ms_pl,
-                tail_ms=tail_ms,
-                tok_per_step=tok_per_step,
-            )
-        else:
-            self._on_dp_sync_static(global_paused)
-
-        self._last_global_mode = self.next_mode
-        self._last_global_slice = self.next_layer_slice
-        if self.next_mode == LayerPDStepMode.DECODE_ONLY:
+        mode, span = self.policy.update(rows, idle=idle)
+        self.next_mode = mode
+        self.next_layer_slice = span
+        if mode == LayerPDStepMode.DECODE_ONLY:
             self.total_decode_turns += 1
-        elif self.next_mode == LayerPDStepMode.PREFILL_SLICE:
+        elif mode == LayerPDStepMode.PREFILL_SLICE:
             self.total_prefill_slices += 1
-            if (
-                self.next_layer_slice is not None
-                and self.next_layer_slice[0] == 0
-                and self.next_layer_slice[1] >= self.config.num_layers
-            ):
+            if span is not None and span[0] == 0 and span[1] >= self.config.num_layers:
                 self.total_full_prefill_turns += 1
 
     def on_new_prefill_slice_scheduled(
         self, orig_output: SchedulerOutput, layer_slice: tuple[int, int]
-    ) -> None:
+    ) -> PrefillFiberOp:
         s, e = layer_slice
         assert s == 0 and e < self.config.num_layers
         assert self.paused_orig_output is None
+        self._fiber_seq += 1
+        self.active_fiber_id = self._fiber_seq
         self.paused_orig_output = orig_output
         self.paused_req_ids = set(orig_output.num_scheduled_tokens.keys())
         self.paused_next_layer = e
+        op = PrefillFiberOp(
+            action=FiberAction.START,
+            start_layer=s,
+            end_layer=e,
+            is_final=False,
+            fiber_id=self.active_fiber_id,
+        )
+        orig_output.prefill_fiber_op = op
+        return op
 
-    def on_resume_slice_scheduled(self, layer_slice: tuple[int, int]) -> SchedulerOutput:
-        from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-
+    def on_resume_slice_scheduled(
+        self, layer_slice: tuple[int, int]
+    ) -> SchedulerOutput:
         assert self.paused_orig_output is not None
         s, e = layer_slice
         assert s == self.paused_next_layer, (
-            f"Paused prefill layer mismatch: local={self.paused_next_layer}, slice={layer_slice}"
+            f"PrefillFiber cursor mismatch: local={self.paused_next_layer}, slice={layer_slice}"
         )
         orig = self.paused_orig_output
+        fid = self.active_fiber_id
         is_final = e >= self.config.num_layers
+        # Zero-payload IPC envelope: Worker already owns the detached PrefillFiber!
         resume_out = SchedulerOutput(
             scheduled_new_reqs=[],
             scheduled_cached_reqs=CachedRequestData.make_empty(),
-            num_scheduled_tokens=dict(orig.num_scheduled_tokens),
+            num_scheduled_tokens={},
             total_num_scheduled_tokens=orig.total_num_scheduled_tokens,
             scheduled_spec_decode_tokens={},
             scheduled_encoder_inputs={},
@@ -462,22 +630,30 @@ class LayerPreemptivePDCoordinator:
             free_encoder_mm_hashes=[],
             num_spec_tokens_to_schedule=orig.num_spec_tokens_to_schedule,
             skip_drafts=orig.skip_drafts if is_final else True,
-            prefill_layer_slice=(s, e),
-            resume_paused_prefill=True,
-            is_partial_prefill_slice=not is_final,
-            is_final_prefill_slice=is_final,
+            prefill_fiber_op=PrefillFiberOp(
+                action=FiberAction.RESUME,
+                start_layer=s,
+                end_layer=e,
+                is_final=is_final,
+                fiber_id=fid,
+            ),
         )
         if is_final:
             self._in_flight_finals.append((orig, set(self.paused_req_ids)))
             self.paused_orig_output = None
             self.paused_req_ids = set()
             self.paused_next_layer = 0
+            self.active_fiber_id = 0
         else:
             self.paused_next_layer = e
         return resume_out
 
+    def peek_final_output(self) -> SchedulerOutput:
+        assert self._in_flight_finals, "No in-flight final PrefillFiber slice to peek"
+        return self._in_flight_finals[0][0]
+
     def pop_final_output(self) -> SchedulerOutput:
-        assert self._in_flight_finals, "No in-flight final prefill slice to settle"
+        assert self._in_flight_finals, "No in-flight final PrefillFiber slice to pop"
         orig, _ = self._in_flight_finals.popleft()
         return orig
 
@@ -508,3 +684,15 @@ class LayerPreemptivePDCoordinator:
                 still.append((r_wait, status))
         self._deferred_aborts = still
         return ready
+
+
+__all__ = [
+    "DoneStepKind",
+    "FiberPDPolicy",
+    "LAYER_PD_ROW_SIZE",
+    "LayerPDStepMode",
+    "LayerPreemptivePDConfig",
+    "LayerPreemptivePDCoordinator",
+    "parse_layer_cuts",
+    "resolve_safe_layer_cuts",
+]

@@ -24,6 +24,7 @@ from torch import nn
 
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.models.interfaces import (
+    SupportsLayerSlicing,
     MultiModalEmbeddings,
     SupportsEagle3,
     SupportsEncoderCudaGraph,
@@ -123,6 +124,7 @@ def _make_deepseek_v4_vl_weights_mapper(
 )
 class DeepseekV41ForCausalLM(
     nn.Module,
+    SupportsLayerSlicing,
     DeepseekV4VLEncoderCudaGraphMixin,
     SupportsMultiModal,
     SupportsEncoderCudaGraph,
@@ -356,6 +358,11 @@ class DeepseekV41ForCausalLM(
         return self.language_model._run_boundary_decoder_subgraph(
             full_res_20, positions, input_ids, full_pm_19
         )
+
+    supports_layer_slicing = True
+
+    def get_safe_layer_cuts(self) -> tuple[int, ...]:
+        return self.language_model.get_safe_layer_cuts()
 
     def forward(
         self,

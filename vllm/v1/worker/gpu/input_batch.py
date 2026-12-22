@@ -147,6 +147,62 @@ class InputBatch:
     # profiling, CUDA graph capture).
     is_dummy: bool = False
 
+    def detach_for_fiber(self) -> "InputBatch":
+        """Clone backing GPU/CPU buffers (~30 KB) so a suspended `PrefillFiber`
+        is completely isolated from `self.input_buffers` used by interleaved
+        `FULL_DECODE_ONLY` CUDA Graph replays."""
+        from dataclasses import replace
+
+        fp = self.fast_prefill
+        if fp is not None:
+            fp = replace(fp, logits_indices_padded=fp.logits_indices_padded.clone())
+
+        return replace(
+            self,
+            req_ids=list(self.req_ids),
+            idx_mapping=self.idx_mapping.clone(),
+            idx_mapping_np=self.idx_mapping_np.copy(),
+            expanded_idx_mapping=self.expanded_idx_mapping.clone(),
+            expanded_local_pos=self.expanded_local_pos.clone(),
+            num_scheduled_tokens=self.num_scheduled_tokens.copy(),
+            num_draft_tokens_per_req=(
+                None
+                if self.num_draft_tokens_per_req is None
+                else self.num_draft_tokens_per_req.copy()
+            ),
+            query_start_loc=self.query_start_loc.clone(),
+            query_start_loc_np=self.query_start_loc_np.copy(),
+            seq_lens=self.seq_lens.clone(),
+            seq_lens_cpu_upper_bound=self.seq_lens_cpu_upper_bound.clone(),
+            dcp_local_seq_lens=(
+                None
+                if self.dcp_local_seq_lens is None
+                else self.dcp_local_seq_lens.clone()
+            ),
+            num_computed_tokens_np=self.num_computed_tokens_np.copy(),
+            prefill_len_np=self.prefill_len_np.copy(),
+            num_computed_prefill_tokens_np=self.num_computed_prefill_tokens_np.copy(),
+            is_prefilling_np=self.is_prefilling_np.copy(),
+            input_ids=self.input_ids.clone(),
+            positions=self.positions.clone(),
+            is_padding=self.is_padding.clone(),
+            logits_indices=self.logits_indices.clone(),
+            cu_num_logits=self.cu_num_logits.clone(),
+            cu_num_logits_np=self.cu_num_logits_np.copy(),
+            prompt_lens=(
+                None if self.prompt_lens is None else self.prompt_lens.clone()
+            ),
+            max_seq_len_np=(
+                None if self.max_seq_len_np is None else self.max_seq_len_np.copy()
+            ),
+            prefill_runs_as_decode_np=(
+                None
+                if self.prefill_runs_as_decode_np is None
+                else self.prefill_runs_as_decode_np.copy()
+            ),
+            fast_prefill=fp,
+        )
+
     @classmethod
     def make_dummy(
         cls,

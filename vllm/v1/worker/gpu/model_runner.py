@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NOTE: Coding style guide for this file:
@@ -83,7 +84,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
-from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.core.sched.output import FiberAction, GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.metrics.cudagraph import CUDAGraphStat
 from vllm.v1.outputs import (
@@ -448,8 +449,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # For transferring state from execute_model to subsequent sample_tokens call.
         self.execute_model_state: ExecuteModelState | None = None
-        # Layer-boundary preemptive P/D state (VLLM_LAYER_PREEMPTIVE_PD=1).
-        self._paused_prefill_slice_state: dict[str, Any] | None = None
+        # Runner-resident PrefillFiber state (VLLM_LAYER_PREEMPTIVE_PD=1).
+        self._prefill_fiber: PrefillFiber | None = None
         self._dummy_layer_slice_state: dict[str, Any] | None = None
 
         # Expert parallelism load balancer.
@@ -2217,8 +2218,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
-        is_resume_slice = (not dummy_run) and bool(
-            getattr(scheduler_output, "resume_paused_prefill", False)
+        fiber_op = None if dummy_run else scheduler_output.prefill_fiber_op
+        is_resume_slice = (
+            fiber_op is not None and fiber_op.action == FiberAction.RESUME
         )
         if not dummy_run and not is_resume_slice:
             self.draft_tokens_handler.begin_step(scheduler_output)
@@ -2246,111 +2248,144 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
 
         # Get batch descriptor and sync across DP ranks.
-        num_reqs = len(scheduler_output.num_scheduled_tokens)
-        num_toks = scheduler_output.total_num_scheduled_tokens
-        max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values())
-        batch_req_state, uniform_tok_count = self.gather_batch_req_state(
-            scheduler_output, dummy_run
-        )
-        if batch_req_state is not None:
-            num_toks = batch_req_state.num_tokens
-            if not batch_req_state.decode_graph_eligible:
-                # A query-length bound alone would admit a short prefill.
-                max_query_len = None
-            if self.pcp_manager is not None:
-                num_toks = self.pcp_manager.get_num_tokens_for_dispatch(
-                    batch_req_state.num_scheduled_tokens,
-                    batch_req_state.is_prefilling_np,
+        active_fiber: PrefillFiber | None = None
+        if is_resume_slice:
+            assert fiber_op is not None
+            active_fiber = self._prefill_fiber
+            assert active_fiber is not None, "RESUME PrefillFiberOp without active PrefillFiber"
+            assert active_fiber.fiber_id == fiber_op.fiber_id, (
+                f"PrefillFiber ID mismatch: runner={active_fiber.fiber_id} vs op={fiber_op.fiber_id}"
+            )
+            num_reqs = active_fiber.num_reqs
+            num_toks = active_fiber.num_toks
+            max_query_len = None
+            batch_req_state = None
+            uniform_tok_count = None
+            num_active_loras = active_fiber.num_active_loras
+            requires_eager = True
+            disables_ubatching = True
+            skip_compiled = False
+            split_point = None
+            has_mm_ubatch_blocker = False
+            local_num_spec_tokens = (
+                None
+                if getattr(self, "num_speculative_steps", 0) == 0
+                else active_fiber.num_spec_tokens_to_schedule
+            )
+            scheduler_config = getattr(self, "scheduler_config", None)
+            extra_dp_sync_values = active_fiber.extra_dp_sync_values
+            local_layer_slice = fiber_op.layer_slice
+            effective_skip_drafts = (
+                active_fiber.orig_skip_drafts if fiber_op.is_final else True
+            )
+            effective_spec_tokens = active_fiber.num_spec_tokens_to_schedule
+        else:
+            # Get batch descriptor and sync across DP ranks.
+            num_reqs = len(scheduler_output.num_scheduled_tokens)
+            num_toks = scheduler_output.total_num_scheduled_tokens
+            max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values())
+            batch_req_state, uniform_tok_count = self.gather_batch_req_state(
+                scheduler_output, dummy_run
+            )
+            if batch_req_state is not None:
+                num_toks = batch_req_state.num_tokens
+                if not batch_req_state.decode_graph_eligible:
+                    # A query-length bound alone would admit a short prefill.
+                    max_query_len = None
+                if self.pcp_manager is not None:
+                    num_toks = self.pcp_manager.get_num_tokens_for_dispatch(
+                        batch_req_state.num_scheduled_tokens,
+                        batch_req_state.is_prefilling_np,
+                    )
+
+            num_active_loras = 0
+            if self.lora_config:
+                req_ids = list(scheduler_output.num_scheduled_tokens.keys())
+                num_active_loras = get_num_active_loras_for_dispatch(
+                    self.lora_config, self.lora_state, req_ids, dummy_run
                 )
 
-        num_active_loras = 0
-        if self.lora_config:
-            req_ids = list(scheduler_output.num_scheduled_tokens.keys())
-            num_active_loras = get_num_active_loras_for_dispatch(
-                self.lora_config, self.lora_state, req_ids, dummy_run
+            requires_eager = (
+                batch_req_state is not None
+                and self.model_state.requires_eager(
+                    batch_req_state.prefill_len_np,
+                    batch_req_state.num_computed_prefill_tokens_np,
+                    batch_req_state.is_prefilling_np,
+                    num_toks,
+                    idx_mapping=batch_req_state.idx_mapping_np,
+                )
             )
+            disables_ubatching = (
+                batch_req_state is not None
+                and self.model_state.disables_ubatching(
+                    batch_req_state.prefill_len_np,
+                    batch_req_state.num_computed_prefill_tokens_np,
+                    batch_req_state.is_prefilling_np,
+                    num_toks,
+                    idx_mapping=batch_req_state.idx_mapping_np,
+                )
+            )
+            skip_compiled = False
+            if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
+                # Encoder-decoder models such as Whisper should run eager/non-compiled
+                # when encoder inputs are scheduled, because this step updates
+                # cross-attention cache with dynamic encoder outputs.
+                skip_compiled = True
 
-        requires_eager = (
-            batch_req_state is not None
-            and self.model_state.requires_eager(
-                batch_req_state.prefill_len_np,
-                batch_req_state.num_computed_prefill_tokens_np,
-                batch_req_state.is_prefilling_np,
-                num_toks,
-                idx_mapping=batch_req_state.idx_mapping_np,
-            )
-        )
-        disables_ubatching = (
-            batch_req_state is not None
-            and self.model_state.disables_ubatching(
-                batch_req_state.prefill_len_np,
-                batch_req_state.num_computed_prefill_tokens_np,
-                batch_req_state.is_prefilling_np,
-                num_toks,
-                idx_mapping=batch_req_state.idx_mapping_np,
-            )
-        )
-        skip_compiled = False
-        if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
-            # Encoder-decoder models such as Whisper should run eager/non-compiled
-            # when encoder inputs are scheduled, because this step updates
-            # cross-attention cache with dynamic encoder outputs.
-            skip_compiled = True
-
-        split_point = None
-        if (
-            self.dp_size == 1
-            and self.ubatch_runner is not None
-            and batch_req_state is not None
-            and self.pcp_manager is None
-        ):
-            splittable = splittable_prefills(
-                batch_req_state.is_prefilling_np,
-                batch_req_state.prefill_runs_as_decode_np,
-            )
-            mm_ranges = getattr(self.model_state, "mm_prefix_ranges", None)
-            split_point = recurrent_split_point(
-                batch_req_state.num_scheduled_tokens,
-                batch_req_state.num_computed_prefill_tokens_np,
-                splittable,
-                self.ubatch_runner.prefill_split_alignment,
-                spans=None
-                if mm_ranges is None
-                else [mm_ranges.get(req_id, ()) for req_id in batch_req_state.req_ids],
-                checkpoints=align_mamba_prefill_checkpoints(
-                    scheduler_output.mamba_prefill_checkpoints, batch_req_state.req_ids
-                ),
-                min_intra_req_tokens=self.ubatch_runner.prefill_split_min_req_tokens,
-            )
-        has_mm_ubatch_blocker = self._has_multimodal_ubatch_blocker(
-            scheduler_output, batch_req_state, dummy_run
-        )
-        local_num_spec_tokens = (
-            None
-            if dummy_run or getattr(self, "num_speculative_steps", 0) == 0
-            else scheduler_output.num_spec_tokens_to_schedule
-        )
-        scheduler_config = getattr(self, "scheduler_config", None)
-        extra_dp_sync_values = (
-            self.model_state.get_extra_dp_sync_values(
-                batch_req_state,
-                num_toks,
-                dummy_run,
-                num_computed_tokens_np=self.req_states.num_computed_tokens_np,
-            )
+            split_point = None
             if (
-                self.dp_size > 1
+                self.dp_size == 1
+                and self.ubatch_runner is not None
+                and batch_req_state is not None
                 and self.pcp_manager is None
-                and not is_profile
-                and context_len == 0
+            ):
+                splittable = splittable_prefills(
+                    batch_req_state.is_prefilling_np,
+                    batch_req_state.prefill_runs_as_decode_np,
+                )
+                mm_ranges = getattr(self.model_state, "mm_prefix_ranges", None)
+                split_point = recurrent_split_point(
+                    batch_req_state.num_scheduled_tokens,
+                    batch_req_state.num_computed_prefill_tokens_np,
+                    splittable,
+                    self.ubatch_runner.prefill_split_alignment,
+                    spans=None
+                    if mm_ranges is None
+                    else [mm_ranges.get(req_id, ()) for req_id in batch_req_state.req_ids],
+                    checkpoints=align_mamba_prefill_checkpoints(
+                        scheduler_output.mamba_prefill_checkpoints, batch_req_state.req_ids
+                    ),
+                    min_intra_req_tokens=self.ubatch_runner.prefill_split_min_req_tokens,
+                )
+            has_mm_ubatch_blocker = self._has_multimodal_ubatch_blocker(
+                scheduler_output, batch_req_state, dummy_run
             )
-            else None
-        )
-        local_layer_slice = (
-            None
-            if dummy_run
-            else getattr(scheduler_output, "prefill_layer_slice", None)
-        )
+            local_num_spec_tokens = (
+                None
+                if dummy_run or getattr(self, "num_speculative_steps", 0) == 0
+                else scheduler_output.num_spec_tokens_to_schedule
+            )
+            scheduler_config = getattr(self, "scheduler_config", None)
+            extra_dp_sync_values = (
+                self.model_state.get_extra_dp_sync_values(
+                    batch_req_state,
+                    num_toks,
+                    dummy_run,
+                    num_computed_tokens_np=self.req_states.num_computed_tokens_np,
+                )
+                if (
+                    self.dp_size > 1
+                    and self.pcp_manager is None
+                    and not is_profile
+                    and context_len == 0
+                )
+                else None
+            )
+            local_layer_slice = fiber_op.layer_slice if fiber_op is not None else None
+            effective_skip_drafts = scheduler_output.skip_drafts or (
+                fiber_op is not None and fiber_op.is_partial
+            )
+            effective_spec_tokens = scheduler_output.num_spec_tokens_to_schedule
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2376,7 +2411,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 and (self.dp_size > 1 or split_point is not None)
             ),
             uniform_decode=uniform_tok_count is not None,
-            allow_skip_drafts=scheduler_output.skip_drafts or scheduler_output.is_partial_prefill_slice,
+            allow_skip_drafts=effective_skip_drafts,
             num_spec_tokens=local_num_spec_tokens,
             sync_num_spec_tokens_max=bool(
                 scheduler_config is not None and scheduler_config.async_scheduling
@@ -2415,44 +2450,55 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         cudagraph_stats = None
+        lora_inputs: tuple[Any, ...] | None = None
         if not dummy_run:
-            assert batch_req_state is not None
-            if self.adaptive_verification is not None and self.pcp_manager is None:
-                num_toks = self.adaptive_verification.refill_draft_budget(
-                    batch_desc,
-                    dp_sync_state,
-                    num_toks,
-                    decode_graph_eligible=batch_req_state.decode_graph_eligible,
+            if is_resume_slice:
+                assert active_fiber is not None
+                if self.observability_config.cudagraph_metrics:
+                    cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
+                input_batch = active_fiber.input_batch
+                block_tables, slot_mappings = self.prepare_attn(input_batch)
+                lora_inputs = active_fiber.lora_inputs
+                if self.lora_config and lora_inputs is not None:
+                    self._set_active_loras(*lora_inputs)
+            else:
+                assert batch_req_state is not None
+                if self.adaptive_verification is not None and self.pcp_manager is None:
+                    num_toks = self.adaptive_verification.refill_draft_budget(
+                        batch_desc,
+                        dp_sync_state,
+                        num_toks,
+                        decode_graph_eligible=batch_req_state.decode_graph_eligible,
+                    )
+                    batch_req_state = batch_req_state._replace(num_tokens=num_toks)
+                # Common case.
+                # Prepare all the inputs and copy to the input buffers.
+                if self.observability_config.cudagraph_metrics:
+                    cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
+                input_batch = self.prepare_inputs(
+                    scheduler_output, batch_req_state, batch_desc, num_active_loras
                 )
-                batch_req_state = batch_req_state._replace(num_tokens=num_toks)
-            # Common case.
-            # Prepare all the inputs and copy to the input buffers.
-            if self.observability_config.cudagraph_metrics:
-                cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
-            input_batch = self.prepare_inputs(
-                scheduler_output, batch_req_state, batch_desc, num_active_loras
-            )
-            block_tables, slot_mappings = self.prepare_attn(input_batch)
-            # Mamba prefix-cache pre-copy: migrate recurrent state across block
-            # boundaries before the forward. Runs only on real batches, and
-            # before model_state.prepare_attn gathers num_accepted_tokens so the
-            # boundary reset is visible to the attention metadata.
-            self.model_state.preprocess_state(
-                input_batch,
-                block_tables,
-                self.kv_cache_config,
-                self.req_states.num_computed_tokens.gpu,
-            )
+                block_tables, slot_mappings = self.prepare_attn(input_batch)
+                # Mamba prefix-cache pre-copy: migrate recurrent state across block
+                # boundaries before the forward. Runs only on real batches, and
+                # before model_state.prepare_attn gathers num_accepted_tokens so the
+                # boundary reset is visible to the attention metadata.
+                self.model_state.preprocess_state(
+                    input_batch,
+                    block_tables,
+                    self.kv_cache_config,
+                    self.req_states.num_computed_tokens.gpu,
+                )
 
-            if self.lora_config:
-                # Activate LoRA adapters.
-                lora_inputs = self.lora_state.make_lora_inputs(
-                    input_batch.req_ids,
-                    input_batch.idx_mapping_np,
-                    input_batch.num_scheduled_tokens,
-                    np.diff(input_batch.cu_num_logits_np),
-                )
-                self._set_active_loras(*lora_inputs)
+                if self.lora_config:
+                    # Activate LoRA adapters.
+                    lora_inputs = self.lora_state.make_lora_inputs(
+                        input_batch.req_ids,
+                        input_batch.idx_mapping_np,
+                        input_batch.num_scheduled_tokens,
+                        np.diff(input_batch.cu_num_logits_np),
+                    )
+                    self._set_active_loras(*lora_inputs)
         else:
             # No actual tokens to run. A dummy run for DP or memory profiling.
             # DP padding can exceed max_model_len; split so each dummy request
@@ -2552,54 +2598,68 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                     for groups in attn_groups
                 ]
-            attn_metadata = self.model_state.prepare_attn(
-                input_batch,
-                batch_desc.cg_mode,
-                block_tables,
-                slot_mappings,
-                attn_groups,
-                self.kv_cache_config,
-                # FULL replay reads capture-time metadata buffers. Re-stage them
-                # from the zeroed dummy block tables instead of retaining state
-                # indices from the previous real batch.
-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
-            )
+            self.model_state._active_layer_slice = synced_layer_slice
+            try:
+                attn_metadata = self.model_state.prepare_attn(
+                    input_batch,
+                    batch_desc.cg_mode,
+                    block_tables,
+                    slot_mappings,
+                    attn_groups,
+                    self.kv_cache_config,
+                    # FULL replay reads capture-time metadata buffers. Re-stage them
+                    # from the zeroed dummy block tables instead of retaining state
+                    # indices from the previous real batch.
+                    for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                )
+            finally:
+                self.model_state._active_layer_slice = None
 
         input_ids = input_batch.input_ids
         inputs_embeds = None
         ec_connector_output = None
-        if self.uses_inputs_embeds and self.is_first_pp_rank:
-            # Prepare inputs_embeds (MM encoder outputs and/or prompt_embeds
-            # overlay). Only first PP rank prepares them.
-            if dummy_run:
-                # Obtain embeddings of correct shape for compiled model. The
-                # model reads these instead of input_ids, so embed the random ids.
-                inputs_embeds = self.model_state.dummy_inputs_embeds(
-                    input_batch.num_tokens_after_padding,
-                    input_ids if randomize_inputs else None,
-                )
-            else:
-                scheduled_encoder_inputs = scheduler_output.scheduled_encoder_inputs
-                if self.supports_mm_inputs and self.lora_config is not None:
-                    set_active_mm_loras(
-                        model=self.model,
-                        lora_manager=self.lora_manager,
-                        encoder_cache=self.encoder_cache,
-                        req_id_to_index=self.req_states.req_id_to_index,
-                        lora_state=self.lora_state,
-                        scheduled_encoder_inputs=scheduled_encoder_inputs,
-                    )
-                with self.ec_connector.maybe_get_output(
-                    scheduler_output
-                ) as ec_connector_output:
-                    inputs_embeds = self.model_state.prepare_inputs_embeds(
-                        scheduled_encoder_inputs,
-                        input_batch,
-                        self.req_states,
-                        batch_desc.cg_mode,
-                    )
+        if is_resume_slice:
+            assert active_fiber is not None
+            inputs_embeds = active_fiber.inputs_embeds
             if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
                 input_ids = None
+            extra_model_inputs = active_fiber.extra_model_inputs
+        else:
+            if self.uses_inputs_embeds and self.is_first_pp_rank:
+                # Prepare inputs_embeds (MM encoder outputs and/or prompt_embeds
+                # overlay). Only first PP rank prepares them.
+                if dummy_run:
+                    # Obtain embeddings of correct shape for compiled model. The
+                    # model reads these instead of input_ids, so embed the random ids.
+                    inputs_embeds = self.model_state.dummy_inputs_embeds(
+                        input_batch.num_tokens_after_padding,
+                        input_ids if randomize_inputs else None,
+                    )
+                else:
+                    scheduled_encoder_inputs = scheduler_output.scheduled_encoder_inputs
+                    if self.supports_mm_inputs and self.lora_config is not None:
+                        set_active_mm_loras(
+                            model=self.model,
+                            lora_manager=self.lora_manager,
+                            encoder_cache=self.encoder_cache,
+                            req_id_to_index=self.req_states.req_id_to_index,
+                            lora_state=self.lora_state,
+                            scheduled_encoder_inputs=scheduled_encoder_inputs,
+                        )
+                    with self.ec_connector.maybe_get_output(
+                        scheduler_output
+                    ) as ec_connector_output:
+                        inputs_embeds = self.model_state.prepare_inputs_embeds(
+                            scheduled_encoder_inputs,
+                            input_batch,
+                            self.req_states,
+                            batch_desc.cg_mode,
+                        )
+                if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
+                    input_ids = None
+            extra_model_inputs = self.model_state.prepare_inputs(
+                input_batch, self.req_states
+            )
 
         model_inputs = {
             "input_ids": input_ids,
@@ -2608,7 +2668,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             "intermediate_tensors": None,
             # NOTE: Values returned by `prepare_inputs` will override the default
             # values above.
-            **self.model_state.prepare_inputs(input_batch, self.req_states),
+            **extra_model_inputs,
         }
         if not self.is_first_pp_rank:
             # Update for non-first PP ranks.
@@ -2696,7 +2756,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         slice_state_in = (
                             self._dummy_layer_slice_state
                             if dummy_run
-                            else self._paused_prefill_slice_state
+                            else (
+                                None
+                                if self._prefill_fiber is None
+                                else self._prefill_fiber.slice_state
+                            )
                         )
                         if synced_layer_slice[0] == 0:
                             slice_state_in = None
@@ -2723,21 +2787,51 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         if isinstance(model_output, dict) and "_layer_slice_state" in model_output:
+            new_slice_state = model_output["_layer_slice_state"]
             if dummy_run:
-                self._dummy_layer_slice_state = model_output["_layer_slice_state"]
+                self._dummy_layer_slice_state = new_slice_state
+            elif is_resume_slice:
+                assert self._prefill_fiber is not None
+                self._prefill_fiber.slice_state = new_slice_state
             else:
-                self._paused_prefill_slice_state = model_output["_layer_slice_state"]
+                cloned_extra = {
+                    k: (v.clone() if isinstance(v, torch.Tensor) else v)
+                    for k, v in extra_model_inputs.items()
+                }
+                cloned_embeds = (
+                    inputs_embeds.clone()
+                    if isinstance(inputs_embeds, torch.Tensor)
+                    else inputs_embeds
+                )
+                self._prefill_fiber = PrefillFiber(
+                    fiber_id=fiber_op.fiber_id if fiber_op is not None else 0,
+                    input_batch=input_batch.detach_for_fiber(),
+                    inputs_embeds=cloned_embeds,
+                    extra_model_inputs=cloned_extra,
+                    num_reqs=num_reqs,
+                    num_toks=num_toks,
+                    num_active_loras=num_active_loras,
+                    extra_dp_sync_values=(
+                        tuple(int(v) for v in extra_dp_sync_values)
+                        if extra_dp_sync_values is not None
+                        else None
+                    ),
+                    num_spec_tokens_to_schedule=scheduler_output.num_spec_tokens_to_schedule,
+                    orig_skip_drafts=scheduler_output.skip_drafts,
+                    lora_inputs=lora_inputs,
+                    slice_state=new_slice_state,
+                )
             self.execute_model_state = None
             from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 
             return EMPTY_MODEL_RUNNER_OUTPUT
 
         if synced_layer_slice is not None:
-            # Final slice completed: release stashed activations immediately.
+            # Final slice completed: release stashed PrefillFiber immediately.
             if dummy_run:
                 self._dummy_layer_slice_state = None
             else:
-                self._paused_prefill_slice_state = None
+                self._prefill_fiber = None
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2765,9 +2859,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         skip_drafts = (
             dp_sync_state.skip_drafts
             if dp_sync_state is not None
-            else scheduler_output.skip_drafts
+            else effective_skip_drafts
         )
-        local_spec_tokens = scheduler_output.num_spec_tokens_to_schedule
+        local_spec_tokens = effective_spec_tokens
         if skip_drafts:
             synced_spec_tokens = 0
         elif dp_sync_state is not None and dp_sync_state.num_spec_tokens is not None:
@@ -3299,6 +3393,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @property
     def pcp_manager_cls(self) -> type[pcp.PCPManager]:
         return pcp.PCPManager
+
+
+@dataclass
+class PrefillFiber:
+    """Runner-resident suspended Prefill context detached from `self.input_buffers`
+    so interleaved `FULL_DECODE_ONLY` CUDA Graphs never alias its tensors."""
+
+    fiber_id: int
+    input_batch: InputBatch
+    inputs_embeds: torch.Tensor | None
+    extra_model_inputs: dict[str, torch.Tensor | None]
+    num_reqs: int
+    num_toks: int
+    num_active_loras: int
+    extra_dp_sync_values: tuple[int, ...] | None
+    num_spec_tokens_to_schedule: int
+    orig_skip_drafts: bool
+    lora_inputs: tuple[Any, ...] | None = None
+    slice_state: dict[str, Any] | None = None
 
 
 class ExecuteModelState(NamedTuple):
