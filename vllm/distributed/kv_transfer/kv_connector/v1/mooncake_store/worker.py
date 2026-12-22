@@ -4212,6 +4212,35 @@ class LookupKeyClient:
             return not self.circuit_breaker.is_open
         return state.result is None and not state.future.done() and state.deadline > now
 
+    def peek_hit_length(
+        self,
+        req_id: str,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        start_tokens: int = 0,
+    ) -> int:
+        """Side-effect-free probe of an already-completed lookup/prefetch."""
+        if self._closed:
+            return 0
+        state = self._lookups.get(req_id)
+        if state is None:
+            return 0
+        now = time.monotonic()
+        signature = _lookup_signature(num_tokens, block_hashes)
+        if self._is_stale(state, signature, now) or state.start_tokens > start_tokens:
+            return 0
+        result = state.result
+        if result is None:
+            if not state.future.done():
+                return 0
+            try:
+                if state.future.cancelled() or state.future.exception() is not None:
+                    return 0
+                result = state.future.result()
+            except Exception:
+                return 0
+        return int(result.hit_length)
+
     def prefetch(
         self,
         req_id: str,
