@@ -240,15 +240,18 @@ $$B_{\text{quantum}} = \min\!\left(\hat{T}_{\text{full}},\; \hat{T}_{\text{dec}}
 
 ### 2.4 代码改动文件与环境变量清单
 
-#### 涉及核心文件清单（相对 `local-main` 共 12 个代码文件，`+1,822 / -208` 行，零 CUDA 内核改动）
+#### 涉及核心文件清单（相对 `local-main` 共 15 个代码文件，`+2,024 / -236` 行，零 CUDA 内核改动）
 
 | 文件路径 | 核心职责说明 |
 | :--- | :--- |
 | `vllm/model_executor/models/interfaces.py` | 定义 `@runtime_checkable class SupportsLayerSlicing` 协议、`resolve_safe_layer_cuts()` 与 `parse_layer_cuts()` |
 | `vllm/v1/core/sched/output.py` | 定义 `FiberAction(START, RESUME)` 与 `PrefillFiberOp`；扩展 `SchedulerOutput.prefill_fiber_op` 与同 `fiber_id` 依赖检测 `shares_requests_with()` |
-| `vllm/v1/core/sched/layer_preemptive_pd.py` | 实现零 SLA 双门控策略 `FiberPDPolicy`（8 维 `_FiberRankRow` 在线学习、`_Cost3D` Ski-Rental 门控 ①、超步量子 DRR 门控 ②）与 `LayerPreemptivePDCoordinator` |
-| `vllm/v1/core/sched/scheduler.py` | 接入 `resolve_safe_layer_cuts()` 与 `LayerPreemptivePDCoordinator`：纯 Decode / 纯 Prefill 切换、零负载 `RESUME` 早返回、8 维 DP 行同步、受保护纤程 `abort` 延迟回收 |
-| `vllm/v1/engine/core.py` | 同步 `step()` 与异步 `step_with_batch_queue()` / `_settle_oldest_batch()` 支持部分切片免采样、`peek/pop_final_output()` 语法掩码对接与无滞后纯 GPU 步耗时采集 |
+| `vllm/v1/core/sched/layer_preemptive_pd.py` | 实现零 SLA 双门控策略 `FiberPDPolicy`（8 维 `_FiberRankRow` 在线学习、解除硬截断的 `_Cost3D` Ski-Rental + `dp_size * T_full` 物理防饿死 + `1 * T_full` 停滞早停 + `no_local_decode` 功守恒快路径、超步量子 DRR 与 `CUTS=none` 全层模式）、`LayerPreemptivePDCoordinator` 及 DP0 周期遥测 `[LPD DP0]` |
+| `vllm/v1/core/sched/scheduler.py` | 接入 `LayerPreemptivePDCoordinator`（支持 `CUTS=none` 纯全层无切片模式）：纯 Decode / 纯 Prefill 切换、全层 `(0, L)` 无本地 Prefill 卡 Cut 2 搭便车执行 Decode、零负载 `RESUME` 早返回、8 维 DP 行同步、受保护纤程 `abort` 延迟回收，以及精确扣除 Prefix Cache 后的 `get_pending_prefill_tokens()` |
+| `vllm/v1/metrics/stats.py` | `SchedulerStats` 新增 `num_pending_prefill_tokens` 字段（零开销透传每卡真实在跑未计算 Prefill 积压） |
+| `vllm/v1/engine/core.py` | 支持部分切片免采样、`peek/pop_final_output()` 语法掩码对接、无滞后纯 GPU 步耗时采集；并在 `_maybe_publish_request_counts()` 按 chunk 波次量化发布 `num_pending_prefill_tokens` |
+| `vllm/v1/engine/coordinator.py` | `EngineState.request_counts` 扩展第 4 维 `pending_prefill_tokens` 透传给前端 DP 路由 |
+| `vllm/v1/engine/core_client.py` | `DPLBAsyncMPClient.get_core_engine_for_request()` 实现零魔数 Token-Aware DP LB（以 `pending_prefill_tokens / max_num_batched_tokens` 计入打分，消除长冷启跨卡偏斜与热请求队头阻塞） |
 | `vllm/v1/worker/gpu/input_batch.py` | 新增 `InputBatch.detach_for_fiber()`（克隆 `~30 KB` 索引与位置缓冲，彻底隔离 CUDA Graph 静态输入缓冲原地改写） |
 | `vllm/v1/worker/gpu/model_runner.py` | 定义 `PrefillFiber`；实现 `START` 双缓冲分离与激活挂载、`RESUME` 5 重跳过极速恢复、`_dummy_layer_slice_state` 生命周期与终片 `DSpark` 草稿恢复 |
 | `vllm/v1/worker/gpu/dp_utils.py` | `sync_cudagraph_and_dp_padding` 扩展第 `8..9` 行同步 `layer_slice`，确保含空闲 `_dummy_run` 卡在内的全集群锁步 Eager 切片执行 |
@@ -257,13 +260,13 @@ $$B_{\text{quantum}} = \min\!\left(\hat{T}_{\text{full}},\; \hat{T}_{\text{dec}}
 | `vllm/models/deepseek_v41/nvidia/vl_model.py` | `DeepseekV41ForCausalLM` 实现 `SupportsLayerSlicing` 并透传 `layer_slice` / `layer_slice_state` |
 | `vllm/envs.py` | 收敛为极简零 SLA 环境变量接口（默认全部关闭，零侵入） |
 
-#### 环境变量配置表（Phase 3 极简零 SLA 接口）
+#### 环境变量配置表（极简零 SLA 接口）
 
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| **`VLLM_LAYER_PREEMPTIVE_PD`** | `0` | **唯一必选总开关**：设为 `1` 启用 `PrefillFiber` + 零 SLA 双门控层边界抢占 P/D（默认 `0` 零开销关闭） |
-| `VLLM_LAYER_PREEMPTIVE_PD_CUTS` | `""` | 可选层切点覆盖（逗号分隔，如 `"8,14,20"`）；默认空字符串由 `resolve_safe_layer_cuts()` 自动从模型配置推导无损源层切点 `(2, 8, 14, 20)` |
-| `VLLM_LAYER_PREEMPTIVE_PD_MAX_PREFILL_TOKENS` | `0` | 可选单卡 Prefill 切片最大 token 上限；默认 `0` 直接继承 `--max-num-batched-tokens`（如 `3072`） |
+| **`VLLM_LAYER_PREEMPTIVE_PD`** | `0` | **必选总开关**：设为 `1` 启用零 SLA P/D 分相调度（默认 `0` 零开销关闭） |
+| **`VLLM_LAYER_PREEMPTIVE_PD_CUTS`** | `""` | 层切点模式：**`"none"` / `"full"`**（**推荐用于吞吐 / `wall time` 优先，即 `LPD6` 极简形态**：禁用层切片、100% 走 `(0, L)` 全层分相 + Cut 2 空闲卡搭便车，零暂存/零 L2 驱逐税）；空字符串 `""` 为默认，由 `resolve_safe_layer_cuts()` 自动推导无损源层切点 `(2, 8, 14, 20)`；也可手工指定逗号分隔切点如 `"8,14,20"` |
+| `VLLM_LAYER_PREEMPTIVE_PD_MAX_PREFILL_TOKENS` | `0` | 可选单卡 Prefill 最大 token 上限；默认 `0` 直接继承 `--max-num-batched-tokens`（如 `3072` / `4096` / `8192`） |
 
 ---
 
@@ -514,4 +517,137 @@ exec /srv/glm/envs/vllm-blackwell-sm120/bin/python -m vllm.entrypoints.openai.ap
 /srv/glm/envs/vllm-blackwell-sm120/bin/python /tmp/test_phase3_dp2_lockstep.py
 /srv/glm/envs/vllm-blackwell-sm120/bin/python /tmp/test_phase3_dsv41_e2e_equivalence.py
 /srv/glm/envs/vllm-blackwell-sm120/bin/python /tmp/test_phase3_async_mp_dspark.py
+```
+---
+
+## 4. Phase 4（`LPD6`）：回归极简内生美学 —— 面向极致 `wall time` 与集群吞吐 `Agg` 的三大物理杠杆实证
+
+在完成 Phase 3（`LPD3`）之后，我们进一步以**集群端到端 `wall time` 与平均有效吞吐 `Agg (tok/s)`** 为北极星，做了两轮第一性原理探索：先探索了单卡内时空异步重叠（`LPD4`），经 8 卡硅片证伪其性价比后**果断断舍离**，转而直击跨卡木桶气泡、固定权重税与 DP 路由偏斜，最终收敛出仅 **`6` 个文件、`+202 / -28` 行**、零 CUDA 内核改动、零外部魔数的极简终版 **`LPD6`**。
+
+---
+
+### 4.1 断舍离复盘：为什么放弃单卡 GreenCtx 时空异步重叠（`LPD4`）？
+
+在 `LPD3` 之后，我们曾完整实现并 8 卡打通了 **单卡内非对称 CUDA GreenContext (`172/24 SMs`) + 切片边界异步 Source-Layer Indexer/Engram Co-Exec (`LPD4`)**，并修复了全链路 8 卡并发安全问题（CuTe-DSL `use_coop` 死锁、mHC per-stream 计数器隔离、`WorkspaceManager` 动态 lane 零显存税、DP8 非对称 `all_reduce` 等）。
+
+但 8 卡实测数据（表 4）揭示了冷峻的 **Amdahl 物理上限**：
+- 静态切 `116/56 SMs`（`LPD4-v1`）因在 `98%` 纯 Decode 步搁浅 `56 SMs` 并触发 GDDR7/L2 争抢，导致 W3 `Agg` 反降 `-7.3%`（`4,385 → 4,066 tok/s`）；
+- 修正为非对称 `172/24 SMs`（`LPD4-v2`）后 Decode 税归零、异步命中率达 `64.1%`，但对端到端吞吐的净收益仍仅 **`+1.2%`（W3: `4,385 → 4,438`）~ `+2.8%`（W4: `90.5s → 88.1s`）**。
+- **第一性原理根因**：暂停切片边界上仅有 `3/8` 个 Indexer 源层（`L2/L8/L14`）+ Engram 可安全预计算，仅占单次 Prefill 耗时的 `~9–10%`；且它与最大化吞吐（减少切片、打整块 `(0, 40)`）**物理反向耦合**。为了 `+1.2%–2.8%` 背上 **`17` 个文件、`+1,584` 行**多流并发复杂度违背系统内生美学，因此主线**彻底裁撤 `LPD4`**，将全部火力聚焦到真正占 `34%+` 墙钟的调度与批宽物理大头。
+
+---
+
+### 4.2 剩余墙钟瓶颈的第一性原理诊断
+
+对 `LPD3 / LPD4-v2` 在 W3 (`C=128`) 与 W4 (`Mixed 80/20`) 的逐秒遥测审计抓出三笔硬账：
+1. **跨 DP8 单卡 Prefill / 7 卡 `0`-token 空转气泡（占 W3 墙钟 `~34%`）**：
+   - `LPD3` 中遗留的硬编码 `_MAX_SKI_HOLD_STEPS = 3`（仅 `~150ms`）把 Gate 1 的 `_Cost3D` Online Ski-Rental 提前截断在盈亏平衡点的 `~1.6%`，导致平均仅 **`~1.8 / 8` 张卡** 就匆忙发车，其余 `6+` 张卡以 `0` token 锁步陪跑；
+   - 即便在全层 `(0, 40)` 轮次（无切片暂存），`scheduler.py` 仍对本地无 Prefill 的空闲 rank 强设 `lpd_prefill_only = True`，白白跳过它们队列里 `16` 条就绪的 Decode 请求。
+2. **窄批宽固定过路费税（`F_0` 占比高达 `45%–50%`）**：
+   - 单次 40 层 Prefill 耗时遵循 $T_{\text{prefill}}(M) = F_0 + a \cdot M$（固定权重加载 + 39 层 EP8 屏障 $F_0 \approx 100\text{–}130\text{ms}$，边际斜率 $a \approx 43\text{–}55\text{ms/ktok}$）。
+   - `--max-num-batched-tokens 3072` 恰好将 `5,120` 热尾拆成 `3072 + 2048` 两轮、将 `128K` 冷启拆成 `42` 轮，反复缴纳固定过路费；同时 `HYBRID_CHUNK_PIPELINE`（`MAX_CHUNK=1024`）在 `3072` 下仅 `3` 个微块，流水线头尾气泡占比达 `33.3%`（`8192` 下 `8` 微块摊薄至 `12.5%`）。
+3. **W4 前端 DP 路由 `6.69×` 长尾偏斜（`20s` 单卡木桶）**：
+   - `DPLBAsyncMPClient.get_core_engine_for_request()` 仅按 `waiting + running` 请求条数打分，完全无视长冷启积压。实测 W4 中 `Engine 007` 吃下 **`308,173`** prompt tokens（`12:11:12` 才结束），而 `Engine 003` 仅 **`46,077`** tokens（`12:10:52` 已空转，早了整整 **20 秒**）。
+
+---
+
+### 4.3 `LPD6` 极简三大核心机制（仅 6 文件 `+202 / -28` 行，零魔数）
+
+1. **机制 ①：解除截断的跨 DP Ski-Rental + `1×T_full` 停滞早停 + `no_local_decode` 守恒保护（`layer_preemptive_pd.py`）**
+   - 删除硬编码 `_MAX_SKI_HOLD_STEPS = 3`；`_Cost3D` 改为拟合相对纯 Decode 的真实边际滞后 `extra_ms = max(0.0, full_equiv_ms - T_dec)`（同步防零 token 步骤污染计时器）。
+   - 引入三条纯物理护栏：
+     - **功守恒护栏（`no_local_decode`）**：任一有就绪 Prefill 的卡若本地 `ready_decodes == 0`，立即放行，绝不让有 Prefill 的卡在 Decode 持有期白白空转；
+     - **全集群防饿死上界**：持有时间不超过 `dp_size * T_full`；
+     - **到达停滞早停（`1 * T_full`）**：追踪持有期间的 `peak_active_ranks`，若连续 `1 * T_full` 无新卡加入（如 W2/W4 排空尾期或低 QPS 孤儿请求），立即释放，彻底消除排空长尾延迟，而高负载稳态（如 W3 每 `~150ms` 有新卡到达）自然聚齐至 **`6.8 / 8` 张卡**。
+   - 新增 DP0 周期性遥测 `[LPD DP0]`（每 15s 汇总 `avg_active_ranks`、`ski_holds`、`full_pref / pref_slices`、`freeride_ranks` 与 `_Cost3D` 参数）。
+
+2. **机制 ②：Cut 2 空闲卡搭便车 Decode + `CUTS=none` 纯全层无切片高吞吐模式（`scheduler.py` + `layer_preemptive_pd.py`）**
+   - **Cut 2 搭便车**：当全局调度为全层 `(0, L)` 轮次时，本地无任何待 Prefill 请求的 rank 设 `lpd_prefill_only = False`，直接排入本地就绪 Decode 请求搭便车执行（`dp_utils.py` 跨 DP 取 `min(cg_mode) == NONE`，全集群走原生 Eager 路径 100% 安全，且 `record_scheduled_step` 上报 `prefill_tokens = 0` 不污染 `_Cost3D`）。
+   - **极简全层无切片模式（`VLLM_LAYER_PREEMPTIVE_PD_CUTS=none`）**：在面向极致 `wall time` 与 `Agg` 的部署中，将 `cuts` 置空 `()`，彻底免除层边界微切片的暂存与 L2 驱逐税，**100% 的 Prefill 轮次都走 `(0, L)` 并全量激活 Cut 2 搭便车**；叠加 `no_local_decode` 立即全层快路径，消除单卡长冷启在排空期等待赤字积累的空窗。
+
+3. **机制 ③：防 Prefix-Cache 误判的 Token-Aware DP 负载均衡（`stats.py` / `scheduler.py` / `core.py` / `coordinator.py` / `core_client.py`）**
+   - **关键防坑设计**：前端无法区分 `256K` 98%-hit 热请求（真实工作量 `5K`）与 `128K` 0%-hit 冷请求（真实工作量 `128K`），因此 `Scheduler.get_pending_prefill_tokens()` **仅汇总 `self.running` 中已过 Prefix Cache 查表的 `r.is_prefill_chunk` 剩余未计算 token**，100% 反映真实未命中工作量。
+   - `EngineCore` 在 `_maybe_publish_request_counts()` 中按 chunk 波次量化变化触发上报（冷启每推进 1 个 chunk 实时刷新，纯 Decode 零 ZMQ 刷屏），经 `DPCoordinator` 透传第 4 维 `pending_prefill_tokens` 至 `DPLBAsyncMPClient`。
+   - 前端路由打分零魔数叠加无量纲剩余波次数：
+     $$\text{score}_i = \max(\text{client\_count} \cdot \text{inflight}_i,\; w_i + r_i) + \text{kv\_penalty}_i + \frac{\text{pending\_prefill\_tokens}_i}{\text{max\_num\_batched\_tokens}}$$
+   - 效果：一旦某卡开始啃 `64K–128K` 冷启，后续新到达的冷/热请求立刻避让该卡，**热请求不再被冷请求队头阻塞**（W4 `HotTTFT p90` 从 `15.32s` 暴降 **`6.0×`** 至 **`2.56s`**），8 张卡在 W4 结束时刻**同一秒齐刷刷收工**。
+
+---
+
+### 4.4 部署批宽选型指南：`3072` vs `4096` vs `8192` 的物理边界与显存账本
+
+`--max-num-batched-tokens` 是**面向流量画像的部署级杠杆**（绝不写死进调度代码）：
+- **SM120 硬件内核兼容性实证**：现役 `Humming W4A8` + `FlashInfer RDMA HYBRID_CHUNK_PIPELINE`（`MAX_CHUNK=1024`）把大 Prefill 切为 `1024` 微块全双工流水、`b12x l2_stripe` 按 `1024` 行驻留 L2、`Cake Sparse MLA` 按 `_PRIMS_TS_MAX_ROWS=4096` 分块。`8192 = 8 × 1024 = 2 × 4096` 完美对齐全部硬件瓦片，实测 `WARMUP` 纯 250K 冷启提速 **`+13.5%`**（`21.9s → 19.0s`），全套 **`tx_pfc = 0`**。
+- **精确显存账本（`extensible_kv_cache` 实测）**：DeepSeek-V4.1-Flash 采用 `nvfp4_ds_mla`（仅 4 个 KV 源层），`1.84M` tokens KV 仅占 `2.12 GiB`；但 `8192` 的 PyTorch 瞬态激活预留从 `3072` 的 `2.60 GiB` 升至 **`5.22 GiB`**（`+2.62 GiB`）。在 `0.90` 固定上限下会把 DP5 的可用 KV 压至 `0`，而调至 `--gpu-memory-utilization 0.94`（仍保留 `5.7 GiB` 物理冗余 + `5.22 GiB` 瞬态池）即可获得 **`2,066,938` KV tokens（`1.97×` of `1M`）**。
+- **按真实流量选型建议**：
+
+| 业务流量画像 | 推荐批宽与显存参数 | 原因 |
+| :--- | :--- | :--- |
+| **长上下文 `95%–98%`-hit Agent（如 `agentx-fast`，尾长 `2K–6K`）/ 冷热混部 / 长文档 RAG** | `--max-num-batched-tokens 8192` + `--gpu-memory-utilization 0.94` + `VLLM_LAYER_PREEMPTIVE_PD_CUTS=none` | 摊薄 $F_0$ 固定税与 RDMA 头尾气泡，单轮吞下 `5K` 热尾或打包多条短尾，冷启轮次砍掉 `2.6×`，`tx_pfc=0` |
+| **中低并发 `99.5%+`-hit 超短尾 Agent（每轮 `<1K` 且海量会话拼 KV 缓存留存率）** | `--max-num-batched-tokens 3072` 或 `4096` + `--gpu-memory-utilization 0.90` + `VLLM_LAYER_PREEMPTIVE_PD_CUTS=none` | 实际 $M \ll 3072$ 时 `8192` 无批宽红利，保留 `2.62 GiB`（约 `2.2M` NVFP4 KV tokens）防止 Prefix Cache 驱逐，同时完整享受 `LPD6` 机制 ①②③ 的通用调度与 Token-Aware LB 红利 |
+
+---
+
+### 4.5 7 组 8 卡端到端完整消融实测（`8× RTX PRO 6000 Blackwell`, `DP8 + EP8`）
+
+以下 7 组测试均运行于同一台物理机、完全相同的固定随机种子（`W1=101, W2=202, W3=404, W4=505`）和 `/tmp/bench_realistic_pd_p4.py` 压测脚本：
+
+#### 表 4：W3（Staggered Closed-Loop Pure-Hot `C=128`，`256K 98%`-hit + `5,120` 尾，`out=1024`）—— 纯吞吐主战场
+
+| 版本 | 形态说明 | `ok` | **`AllAgg` (tok/s)** | **`SteadyAgg [15..75s]`** | `Goodput` (`SLA`) | `TPOT50` / `ITL90` / `E2E50` | 8 卡均功 / `tx_pfc` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `BASE` | `Cohort Hold` + `long_prefill=256` (`3K`) | 304 | 3,465.3 | 3,003.7 | 775.1 (22.4%) | 31.0ms / — / 34.6s | 2,449 W / 0 |
+| `LPD2` | Phase 2 SLA-Credit (`3K`) | 389 | 4,450.7 | 4,454.4 | 2,643.0 (59.4%) | 21.0ms / — / 24.8s | 2,730 W / 11 |
+| `LPD3` | Phase 3 零 SLA `PrefillFiber` (`3K`) | 382 | 4,385.0 | 4,334.9 | 1,653.0 (37.7%) | 23.7ms / 237.8ms / 26.2s | 2,608 W / 18 |
+| `LPD4-v2` | `LPD3` + GreenCtx `172/24` 异步 Co-Exec (`3K`, 已裁撤) | 381 | 4,438.2 | 4,317.9 | 1,630.8 (36.7%) | 23.0ms / 253.3ms / 25.8s | 2,611 W / 7 |
+| `LPD5-3K` | + Cut 1（解除 3 步截断）+ Cut 2 搭便车 (`3K`) | 421 | 4,816.2 | 5,000.5 | 3,649.3 (75.8%) | 19.9ms / 208.6ms / 22.7s | 2,754 W / 10 |
+| `LPD5-8K` | `LPD5` + 批宽 `8192 @ 0.94` + 关 Co-Exec | 432 | 4,901.0 | 5,188.3 | 3,789.2 (77.3%) | 19.9ms / 133.8ms / 22.6s | 2,802 W / **0** |
+| **`LPD6-8K`** | **极简终版：`8K` + `CUTS=none` 无切片 + `1×T_full` 早停 + Token-Aware DP LB** | **450** (**+48.0%**) | **5,122.6** (**+47.8%** vs BASE) | **5,495.5** (**+83.0%** vs BASE, **+27.3%** vs LPD4-v2) | **4,485.2 (87.6%)** (**5.79×** BASE) | **19.2ms** / **112.9ms** / **22.0s** | **2,859 W** / **0** |
+
+#### 表 5：W4（Poisson Mixed 80% 256K-Hot / 20% 64K–128K-Cold `QPS=2.0`，`79` 请求）—— 长短混部主战场
+
+| 版本 | **`wall`** | **`AllAgg` (tok/s)** | `Goodput` (`SLA`) | `HotTTFT p50 / p90` | `HotTPOT50` / `ITL90` / `HotE2E50` | `ColdTTFT50` / `ColdE2E50` | `tx_pfc` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `LPD3` (`3K`) | 90.5s | 825.8 | 28.3 (5.1%) | 1.52 / 15.27s | 28.2ms / 266.0ms / 32.4s | 24.63s / 37.5s | 0 |
+| `LPD4-v2` (`3K`+CoExec) | 88.1s | 848.8 | 23.3 (3.8%) | 1.55 / 15.32s | 30.2ms / 265.8ms / 35.1s | 23.34s / 38.3s | 0 |
+| `LPD5-3K` (Cut 1+2) | 93.2s | 802.3 | 38.5 (7.6%) | 1.61 / 15.29s | 26.7ms / 257.4ms / 31.5s | 22.03s / 36.9s | 2 |
+| `LPD5-8K` (`8K`, 关CoExec) | 76.2s | 980.5 | 483.5 (50.6%) | 1.61 / 10.96s | 21.7ms / 218.6ms / 27.7s | 17.43s / 27.3s | **0** |
+| **`LPD6-8K` (极简终版)** | **67.6s** (**-20.5s** vs LPD4-v2) | **1,105.6** (**+30.3%**) | **908.7 (81.0%)** (**39.0×** LPD4-v2) | **1.33 / 2.56s** (**6.0×** 降幅) | **19.2ms** / **76.6ms** / **21.8s** | **15.82s** / **24.8s** | **0** |
+
+#### 表 6：W1 (`QPS=2.5`) & W2 (`QPS=3.5`) 真实泊松持续热流
+
+| 版本 | W1 `wall` / `AllAgg` / `HotE2E50` / `TPOT50` / `SLA` | W2 `wall` / `AllAgg` / `HotE2E50` / `TPOT50` / `SLA` |
+| :--- | :---: | :---: |
+| `BASE` | 68.1s / 1,953.5 / 35.3s / 31.5ms / 18.5% | 65.2s / 2,624.2 / 33.0s / 30.3ms / 26.3% |
+| `LPD4-v2` | 62.7s / 2,124.3 / 24.7s / 22.6ms / 40.8% | 62.2s / 2,750.5 / 26.8s / 24.6ms / 38.3% |
+| `LPD5-3K` | 63.3s / 2,103.7 / 15.9s / 13.8ms / 99.2% | **61.4s** / 2,783.9 / **17.0s** / **14.9ms** / **100.0%** |
+| **`LPD6-8K`** | **62.3s** / **2,135.2** / **15.7s** / **13.9ms** / **100.0%** (`ITL90=60.0ms`, `pfc=0`) | **61.4s** / **2,785.3** / 17.3s / 15.4ms / **100.0%** (`ITL90=70.1ms`) |
+
+---
+
+### 4.6 第一性原理 Roofline 效率审计：单机调度层已逼近物理极限
+
+基于 `LPD6-8K` W3 稳态 `61s` 窗口（`12:52:45..12:53:46`）的精确时间守恒拆解：
+- **纯 CG Decode**：`727` 步 × `50.8ms` = **`36.9s`（`60.5%`）**，`avg_running = 15.15 / 16`（**`94.7%`** 并发满编）；
+- **全层 `(0, 40)` Prefill**：`37` 轮 = **`24.1s`（`39.5%`）**，`pref_slices == full_pref == 37`（**`100%` 零切片**），平均 **`6.82 / 8` 张卡齐发（`85.2%`**），剩余空闲卡槽通过 Cut 2 全量搭便车；
+- **固定算子速度下的绝对调度理论天花板**（假设 `16/16` 零排队 + `8/8` 零空转）：`161.3 ms/req`（`98.6ms` Decode + `62.6ms` Prefill）= **`6,348.8 tok/s`**；
+- **`LPD6-8K` 已实测达成**：bench 稳态 **`5,495.5 tok/s`（`86.6%` 调度效率）**、引擎 10s 实时均值 **`5,745 tok/s`（`90.5%` 调度效率）**！
+
+**工程结论**：单机 `DP8 + EP8` 调度层已基本压干至物理极限（剩余 `<10%` 主要为单步跨卡 token 数木桶 `mean/max = 5,609/8,192`），不再适合继续在调度器上堆叠复杂补丁。下一阶段数量级提速必须转向 **算子/微架构 Profiling**（砍 `T_dec = 50.8ms` 中的 GDDR7/RDMA/250K-Indexer/DSpark 耗时，以及 `a_prefill = 60ms/ktok` 耗时）或 **多机物理 PD 分离**。
+
+---
+
+### 4.7 `LPD6` 极简终版复现启动命令
+
+```bash
+# 核心极简开关（在 Track B 标准启动脚本基础上仅需以下配置）
+export VLLM_LAYER_PREEMPTIVE_PD=1
+export VLLM_LAYER_PREEMPTIVE_PD_CUTS=none   # 吞吐/wall 优先：纯全层无切片 + 100% Cut 2 搭便车（如需压极端单步 ITL 改为 ""）
+export VLLM_PREFILL_COHORT_SYNC=0
+export VLLM_DP_PREFILL_PACE=0
+
+# CLI 关键参数（长尾/冷热混部推荐 8192 @ 0.94；紧 KV 超短尾 Agent 可切回 3072/4096 @ 0.90）
+#   --gpu-memory-utilization 0.94
+#   --max-num-batched-tokens 8192
+#   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,12,16,20,24,28,32]}'
 ```
