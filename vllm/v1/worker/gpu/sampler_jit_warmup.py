@@ -147,6 +147,7 @@ def warm_vocab_sharded_and_stochastic_samplers(model_runner: Any) -> int:
                         fly_entropy_top_k=int(rs.fly_entropy_top_k),
                         skip_masked_vocab_blocks=skip_masked,
                         apply_target_temp=(dt != torch.float32),
+                        typical_kappa=float(getattr(rs, "typical_kappa", 0.0)),
                     )
                     compiled += 1
 

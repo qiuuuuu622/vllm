@@ -106,6 +106,7 @@ _IGNORED_SPECULATIVE_COMPILE_FIELDS = frozenset(
         "synthetic_acceptance_rates",
         "synthetic_acceptance_length",
         "fly_entropy_threshold",
+        "typical_posterior_kappa",
     }
 )
 _STATIC_EPLB_STEP_INTERVAL_THRESHOLD = 100_000
