@@ -147,6 +147,19 @@ from vllm.models.kimi_k3.nvidia.ops.attn_res import (
     attn_res_with_mxfp8,
     uses_native_sm100_attn_res,
 )
+from vllm.models.kimi_k3.nvidia.ops.sm120_pcie_ipc_ar_attn_res import (
+    SM120_IPC_ATTN_RES_MAX_ROWS,
+    DeferredCollectiveDelta,
+    can_defer_collective_to_attn_res,
+    can_defer_mlp_output_collective,
+    can_defer_moe_output_collective,
+    can_defer_o_proj_all_reduce,
+    fused_collective_attn_res,
+    fused_collective_attn_res_with_mxfp8,
+    materialize_deferred_collective_delta,
+    sp_pad_for_reduce_scatter,
+    warmup_sm120_pcie_ipc_attn_res,
+)
 from vllm.models.kimi_k3.nvidia.ring_hop_overlap import (
     sp_embed_tokens_lossless_rs,
     try_run_eager_attention_with_deferred_combine,
@@ -693,6 +706,23 @@ class KimiMLP(nn.Module):
         self._can_fuse_gate_up_mxfp8_input = False
         self._can_sp_ag_gate_up_mxfp8 = False
         self._humming_down_act_params: Any = None
+        self._skip_output_collective = False
+
+    @contextmanager
+    def _defer_output_collective(self):
+        """Temporarily omit the trailing `sp_reduce_scatter` or `down_proj`
+        `all_reduce` so the unreduced partial can fuse into the next AttnRes."""
+        prev_skip = getattr(self, "_skip_output_collective", False)
+        orig_reduce = getattr(self.down_proj, "reduce_results", False)
+        self._skip_output_collective = True
+        if not self.shard_sequence_parallel and orig_reduce:
+            self.down_proj.reduce_results = False
+        try:
+            yield
+        finally:
+            self._skip_output_collective = prev_skip
+            if not self.shard_sequence_parallel and orig_reduce:
+                self.down_proj.reduce_results = orig_reduce
 
     def process_weights_after_loading(self) -> None:
         padded_k_weight = getattr(self.down_proj, "b12x_mxfp8_padded_k_weight", None)
@@ -707,13 +737,14 @@ class KimiMLP(nn.Module):
         allow_flashinfer_cutlass = getattr(
             envs, "VLLM_SM120_FLASHINFER_CUTLASS_MXFP8_FUSE", None
         )
+        decode_attn_res_fuse = bool(
+            getattr(envs, "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", False)
+            or getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
+        )
         sp_ag_mxfp8 = getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
         if (
             (
-                (
-                    envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
-                    and not self.shard_sequence_parallel
-                )
+                (decode_attn_res_fuse and not self.shard_sequence_parallel)
                 or (sp_ag_mxfp8 and self.shard_sequence_parallel)
             )
             and getattr(self.gate_up_proj, "bias", None) is None
@@ -982,7 +1013,10 @@ class KimiMLP(nn.Module):
         """Whether `_post_attn_norm` may fuse swizzled MXFP8 quantization into
         AttnRes for this dense `KimiMLP` on SM120 decode (CUDA-Graph safe)."""
         if not (
-            envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            (
+                envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+                or getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
+            )
             and getattr(self, "_can_fuse_gate_up_mxfp8_input", False)
             and not getattr(self, "shard_sequence_parallel", False)
             and hidden_states.is_cuda
@@ -1108,7 +1142,9 @@ class KimiMLP(nn.Module):
             "or gemm_rs_ar."
         )
         out, _ = self.down_proj(x)
-        if self.shard_sequence_parallel:
+        if self.shard_sequence_parallel and not getattr(
+            self, "_skip_output_collective", False
+        ):
             out = sp_reduce_scatter(out)
         return out
 
@@ -1137,11 +1173,16 @@ class KimiMLP(nn.Module):
                 x = sp_all_gather(x)
         x = self._forward_gate_up_act(x)
 
-        if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(x):
+        skip_collective = getattr(self, "_skip_output_collective", False)
+        if (
+            not skip_collective
+            and self.gemm_rs_ar is not None
+            and self.gemm_rs_ar.should_run(x)
+        ):
             return self.gemm_rs_ar.apply(x, self.down_proj)
 
         x, _ = self.down_proj(x)
-        if self.shard_sequence_parallel:
+        if self.shard_sequence_parallel and not skip_collective:
             x = sp_reduce_scatter(x)
         return x
 
@@ -1671,6 +1712,7 @@ class KimiMoE(nn.Module):
             not (
                 envs.VLLM_PREFILL_QUANT_FUSION
                 or envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+                or getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
             )
             or self.use_mega_moe
             or self.routed_expert_down_proj is None
@@ -2097,7 +2139,10 @@ class KimiMoE(nn.Module):
             return False
         num_tokens, hidden_size = hidden_states.shape
         if (
-            getattr(envs, "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", False)
+            (
+                getattr(envs, "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", False)
+                or getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
+            )
             and 0 < num_tokens <= 256
             and hidden_size == 7168
         ):
@@ -2133,7 +2178,8 @@ class KimiMoE(nn.Module):
         *,
         prequantized_mxfp8: QuantizedActivation | None = None,
         prequantized_humming_mxfp8: QuantizedActivation | None = None,
-    ) -> torch.Tensor:
+        allow_defer_collective: bool = False,
+    ) -> torch.Tensor | DeferredCollectiveDelta:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
         ep = self._hybrid_ep_layer() if self.use_mega_moe else None
@@ -2195,10 +2241,14 @@ class KimiMoE(nn.Module):
                 )
             ):
                 shared_mxfp8 = quantize_mxfp8_activation_swizzled(hidden_states)
+        decode_mxfp8_fuse = bool(
+            envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            or getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
+        )
         down_proj_in: torch.Tensor | QuantizedActivation | None = shared_mxfp8
         if (
             down_proj_in is not None
-            and envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            and decode_mxfp8_fuse
             and num_tokens <= 256
         ):
             from vllm.model_executor.kernels.linear.decode_gemv import (
@@ -2244,7 +2294,7 @@ class KimiMoE(nn.Module):
             use_shared_mxfp8 = shared_mxfp8 is not None and can_share
             if (
                 use_shared_mxfp8
-                and envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+                and decode_mxfp8_fuse
                 and num_tokens <= 256
                 and self.shared_experts is not None
             ):
@@ -2263,19 +2313,64 @@ class KimiMoE(nn.Module):
                 shared_experts_in = prequantized_humming_mxfp8
             else:
                 shared_experts_in = hidden_states
+            if (
+                allow_defer_collective
+                and getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
+                and can_defer_moe_output_collective(self, num_tokens)
+            ):
+                assert self.shared_experts is not None
+                with self.shared_experts._defer_output_collective():
+                    if isinstance(topk_ids, tuple):
+                        routing_front = self._ensure_overlap_routing_front()
+                        with routing_front.given(*topk_ids):
+                            unreduced_shared, routed_local = cast(
+                                tuple[torch.Tensor, torch.Tensor | None],
+                                self.experts(
+                                    hidden_states=routed_hidden_states,
+                                    router_logits=router_output,
+                                    shared_experts_input=shared_experts_in,
+                                    return_unreduced_shared_and_routed=True,
+                                ),
+                            )
+                    else:
+                        unreduced_shared, routed_local = cast(
+                            tuple[torch.Tensor, torch.Tensor | None],
+                            self.experts(
+                                hidden_states=routed_hidden_states,
+                                router_logits=router_output,
+                                shared_experts_input=shared_experts_in,
+                                return_unreduced_shared_and_routed=True,
+                            ),
+                        )
+                return DeferredCollectiveDelta(
+                    collective_input=unreduced_shared.view(-1, hidden_size),
+                    rows=num_tokens,
+                    delta_local=(
+                        None
+                        if routed_local is None
+                        else routed_local.view(num_tokens, hidden_size)
+                    ),
+                    is_all_reduce=not self.use_sequence_parallel,
+                )
             if isinstance(topk_ids, tuple):
                 routing_front = self._ensure_overlap_routing_front()
                 with routing_front.given(*topk_ids):
-                    final_hidden_states = self.experts(
+                    final_hidden_states = cast(
+                        torch.Tensor,
+                        self.experts(
+                            hidden_states=routed_hidden_states,
+                            router_logits=router_output,
+                            shared_experts_input=shared_experts_in,
+                        ),
+                    )
+            else:
+                final_hidden_states = cast(
+                    torch.Tensor,
+                    self.experts(
                         hidden_states=routed_hidden_states,
                         router_logits=router_output,
                         shared_experts_input=shared_experts_in,
-                    )
-            else:
-                final_hidden_states = self.experts(
-                    hidden_states=routed_hidden_states,
-                    router_logits=router_output,
-                    shared_experts_input=shared_experts_in,
+                    ),
                 )
         return final_hidden_states.view(num_tokens, hidden_size)
 
@@ -2454,10 +2549,34 @@ class KimiDecoderLayer(nn.Module):
 
     def _pre_attn_norm_mxfp8(
         self,
-        hidden_states: torch.Tensor | None,
+        hidden_states: torch.Tensor | DeferredCollectiveDelta | None,
         residual: torch.Tensor,
         prefix_sum: torch.Tensor,
     ) -> tuple[torch.Tensor, QuantizedActivation, torch.Tensor, torch.Tensor]:
+        if isinstance(hidden_states, DeferredCollectiveDelta):
+            if hidden_states.delta_local is not None:
+                pending = pop_pending_chunk_combine(hidden_states.delta_local)
+                if pending is not None:
+                    wait_pending_chunk_combine(pending)
+            else:
+                flush_pending_chunk_combine()
+            out_states, prequantized_mxfp8, prefix_sum = (
+                fused_collective_attn_res_with_mxfp8(
+                    prefix_sum,
+                    hidden_states,
+                    residual,
+                    self.self_attention_res_norm.weight,
+                    self.self_attention_res_proj.weight.squeeze(0),
+                    self.input_layernorm.weight,
+                    num_blocks=self.prev_valid_blocks,
+                    block_write_idx=(
+                        self.block_write_idx if self.is_block_write_layer else -1
+                    ),
+                    eps=self.self_attention_res_norm.variance_epsilon,
+                    output_norm_eps=self.input_layernorm.variance_epsilon,
+                )
+            )
+            return out_states, prequantized_mxfp8, prefix_sum, residual
         if hidden_states is None:
             flush_pending_chunk_combine()
         else:
@@ -2480,12 +2599,13 @@ class KimiDecoderLayer(nn.Module):
 
     def _pre_attn_norm(
         self,
-        hidden_states: torch.Tensor | None,
+        hidden_states: torch.Tensor | DeferredCollectiveDelta | None,
         residual: torch.Tensor | None,
         prefix_sum: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         if not self.use_attn_res:
             flush_pending_chunk_combine()
+            hidden_states = materialize_deferred_collective_delta(hidden_states)
             assert hidden_states is not None
             if residual is None:
                 residual = hidden_states
@@ -2496,6 +2616,28 @@ class KimiDecoderLayer(nn.Module):
 
         assert prefix_sum is not None
         assert residual is not None
+        if isinstance(hidden_states, DeferredCollectiveDelta):
+            if hidden_states.delta_local is not None:
+                pending = pop_pending_chunk_combine(hidden_states.delta_local)
+                if pending is not None:
+                    wait_pending_chunk_combine(pending)
+            else:
+                flush_pending_chunk_combine()
+            out_states, prefix_sum = fused_collective_attn_res(
+                prefix_sum,
+                hidden_states,
+                residual,
+                self.self_attention_res_norm.weight,
+                self.self_attention_res_proj.weight.squeeze(0),
+                self.input_layernorm.weight,
+                num_blocks=self.prev_valid_blocks,
+                block_write_idx=(
+                    self.block_write_idx if self.is_block_write_layer else -1
+                ),
+                eps=self.self_attention_res_norm.variance_epsilon,
+                output_norm_eps=self.input_layernorm.variance_epsilon,
+            )
+            return out_states, prefix_sum, residual
         hidden_states = _attn_res_with_pending_combine(
             prefix_sum,
             hidden_states,
@@ -2512,7 +2654,7 @@ class KimiDecoderLayer(nn.Module):
 
     def _post_attn_norm(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | DeferredCollectiveDelta,
         residual: torch.Tensor,
         prefix_sum: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
@@ -2523,7 +2665,7 @@ class KimiDecoderLayer(nn.Module):
 
     def _post_attn_norm_impl(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | DeferredCollectiveDelta,
         residual: torch.Tensor,
         prefix_sum: torch.Tensor | None,
         *,
@@ -2532,18 +2674,50 @@ class KimiDecoderLayer(nn.Module):
         torch.Tensor, QuantizedActivation | None, torch.Tensor | None, torch.Tensor
     ]:
         if not self.use_attn_res:
-            hidden_states, residual = self.post_attention_layernorm(
-                hidden_states, residual
-            )
-            return hidden_states, None, prefix_sum, residual
+            mat_states = materialize_deferred_collective_delta(hidden_states)
+            assert mat_states is not None
+            mat_states, residual = self.post_attention_layernorm(mat_states, residual)
+            return mat_states, None, prefix_sum, residual
 
         assert prefix_sum is not None
+        mlp_valid_blocks = self.prev_valid_blocks + self.is_block_write_layer
+        if isinstance(hidden_states, DeferredCollectiveDelta):
+            if fuse_mxfp8:
+                out_states, shared_mxfp8, prefix_sum = (
+                    fused_collective_attn_res_with_mxfp8(
+                        prefix_sum,
+                        hidden_states,
+                        residual,
+                        self.mlp_res_norm.weight,
+                        self.mlp_res_proj.weight.squeeze(0),
+                        self.post_attention_layernorm.weight,
+                        num_blocks=mlp_valid_blocks,
+                        block_write_idx=-1,
+                        eps=self.mlp_res_norm.variance_epsilon,
+                        output_norm_eps=self.post_attention_layernorm.variance_epsilon,
+                        replace_prefix=self.is_block_write_layer,
+                    )
+                )
+                return out_states, shared_mxfp8, prefix_sum, residual
+            out_states, prefix_sum = fused_collective_attn_res(
+                prefix_sum,
+                hidden_states,
+                residual,
+                self.mlp_res_norm.weight,
+                self.mlp_res_proj.weight.squeeze(0),
+                self.post_attention_layernorm.weight,
+                num_blocks=mlp_valid_blocks,
+                block_write_idx=-1,
+                eps=self.mlp_res_norm.variance_epsilon,
+                output_norm_eps=self.post_attention_layernorm.variance_epsilon,
+                replace_prefix=self.is_block_write_layer,
+            )
+            return out_states, None, prefix_sum, residual
         if self.is_block_write_layer:
             prefix_sum = hidden_states
             prefix_delta = None
         else:
             prefix_delta = hidden_states
-        mlp_valid_blocks = self.prev_valid_blocks + self.is_block_write_layer
         if fuse_mxfp8:
             hidden_states, shared_mxfp8 = attn_res_with_mxfp8(
                 prefix_sum,
@@ -2574,7 +2748,7 @@ class KimiDecoderLayer(nn.Module):
 
     def _post_attn_norm_dual_mxfp8(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | DeferredCollectiveDelta,
         residual: torch.Tensor,
         prefix_sum: torch.Tensor | None,
     ) -> tuple[
@@ -2585,12 +2759,37 @@ class KimiDecoderLayer(nn.Module):
         torch.Tensor,
     ]:
         if not self.use_attn_res:
-            hidden_states, residual = self.post_attention_layernorm(
-                hidden_states, residual
-            )
-            return hidden_states, None, None, prefix_sum, residual
+            mat_states = materialize_deferred_collective_delta(hidden_states)
+            assert mat_states is not None
+            mat_states, residual = self.post_attention_layernorm(mat_states, residual)
+            return mat_states, None, None, prefix_sum, residual
 
         assert prefix_sum is not None
+        mlp_valid_blocks = self.prev_valid_blocks + self.is_block_write_layer
+        if isinstance(hidden_states, DeferredCollectiveDelta):
+            out_states, shared_mxfp8, shared_humming_mxfp8, prefix_sum = (
+                fused_collective_attn_res_with_mxfp8(
+                    prefix_sum,
+                    hidden_states,
+                    residual,
+                    self.mlp_res_norm.weight,
+                    self.mlp_res_proj.weight.squeeze(0),
+                    self.post_attention_layernorm.weight,
+                    num_blocks=mlp_valid_blocks,
+                    block_write_idx=-1,
+                    eps=self.mlp_res_norm.variance_epsilon,
+                    output_norm_eps=self.post_attention_layernorm.variance_epsilon,
+                    replace_prefix=self.is_block_write_layer,
+                    emit_humming_scales=True,
+                )
+            )
+            return (
+                out_states,
+                shared_mxfp8,
+                shared_humming_mxfp8,
+                prefix_sum,
+                residual,
+            )
         if self.is_block_write_layer:
             prefix_sum = hidden_states
             prefix_delta = None
@@ -2899,10 +3098,10 @@ class KimiDecoderLayer(nn.Module):
     def _try_sp_ag_mxfp8_pre_attn_and_attention(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor | None,
+        hidden_states: Any,
         residual: torch.Tensor,
         prefix_sum: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    ) -> tuple[Any, torch.Tensor, torch.Tensor] | None:
         """SM120 decode SP-AG-MXFP8 fast path: fuses local MXFP8 packing into
         sharded AttnRes, optionally projects exact BF16 DSA `wkv_index` into
         the packed tail, gathers int32 rows over PCIe IPC (-48.4% / -46.2%
@@ -2936,41 +3135,76 @@ class KimiDecoderLayer(nn.Module):
             return None
 
         block_write_idx = self.block_write_idx if self.is_block_write_layer else -1
+        ipc_fuse_enabled = bool(
+            getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
+        )
+        is_deferred_delta = ipc_fuse_enabled and not (
+            hidden_states is None or isinstance(hidden_states, torch.Tensor)
+        )
+        delta_probe = None if is_deferred_delta else hidden_states
         if not _sm120_sp_ag_mxfp8_eligible(
             prefix_sum,
-            hidden_states,
+            delta_probe,
             residual,
             self.prev_valid_blocks,
             block_write_idx,
         ):
             return None
 
-        if hidden_states is None:
-            flush_pending_chunk_combine()
-        else:
-            pending = pop_pending_chunk_combine(hidden_states)
-            if pending is not None:
-                wait_pending_chunk_combine(pending)
-
         from vllm.models.kimi_k3.nvidia.ops.sp_ag_mxfp8 import (
             packed_mxfp8_row_bytes,
             sp_all_gather_packed_mxfp8,
         )
 
-        packed_i32, bf16_shard = attn_res_packed_mxfp8(
-            prefix_sum,
-            hidden_states,
-            residual,
-            self.self_attention_res_norm.weight,
-            self.self_attention_res_proj.weight.squeeze(0),
-            self.input_layernorm.weight,
-            num_blocks=self.prev_valid_blocks,
-            block_write_idx=block_write_idx,
-            eps=self.self_attention_res_norm.variance_epsilon,
-            output_norm_eps=self.input_layernorm.variance_epsilon,
-            extra_bf16_cols=extra_wkv_cols,
-            emit_bf16_out=extra_wkv_cols > 0,
-        )
+        if is_deferred_delta:
+            from vllm.models.kimi_k3.nvidia.ops.sm120_pcie_ipc_ar_attn_res import (
+                fused_collective_attn_res_packed_mxfp8,
+            )
+
+            deferred_in = hidden_states
+            if deferred_in.delta_local is not None:
+                pending = pop_pending_chunk_combine(deferred_in.delta_local)
+                if pending is not None:
+                    wait_pending_chunk_combine(pending)
+            else:
+                flush_pending_chunk_combine()
+            packed_i32, bf16_shard = fused_collective_attn_res_packed_mxfp8(
+                prefix_sum,
+                deferred_in,
+                residual,
+                self.self_attention_res_norm.weight,
+                self.self_attention_res_proj.weight.squeeze(0),
+                self.input_layernorm.weight,
+                num_blocks=self.prev_valid_blocks,
+                block_write_idx=block_write_idx,
+                eps=self.self_attention_res_norm.variance_epsilon,
+                output_norm_eps=self.input_layernorm.variance_epsilon,
+                extra_bf16_cols=extra_wkv_cols,
+                emit_bf16_out=extra_wkv_cols > 0,
+            )
+        else:
+            tensor_in = hidden_states
+            if tensor_in is None:
+                flush_pending_chunk_combine()
+            else:
+                pending = pop_pending_chunk_combine(tensor_in)
+                if pending is not None:
+                    wait_pending_chunk_combine(pending)
+
+            packed_i32, bf16_shard = attn_res_packed_mxfp8(
+                prefix_sum,
+                tensor_in,
+                residual,
+                self.self_attention_res_norm.weight,
+                self.self_attention_res_proj.weight.squeeze(0),
+                self.input_layernorm.weight,
+                num_blocks=self.prev_valid_blocks,
+                block_write_idx=block_write_idx,
+                eps=self.self_attention_res_norm.variance_epsilon,
+                output_norm_eps=self.input_layernorm.variance_epsilon,
+                extra_bf16_cols=extra_wkv_cols,
+                emit_bf16_out=extra_wkv_cols > 0,
+            )
         if extra_wkv_cols > 0:
             assert bf16_shard is not None
             mxfp8_bf16_cols = packed_mxfp8_row_bytes(prefix_sum.shape[1]) // 2
@@ -2985,7 +3219,7 @@ class KimiDecoderLayer(nn.Module):
             extra_bf16_cols=extra_wkv_cols,
         )
         if precomputed_wkv is not None:
-            attn_out = self.self_attn(
+            attn_out: torch.Tensor | DeferredCollectiveDelta = self.self_attn(
                 hidden_states=pre_attn_mxfp8.data,
                 positions=positions,
                 prequantized_mxfp8=pre_attn_mxfp8,
@@ -2997,19 +3231,44 @@ class KimiDecoderLayer(nn.Module):
                 positions=positions,
                 prequantized_mxfp8=pre_attn_mxfp8,
             )
+        assert isinstance(attn_out, torch.Tensor)
         if attn_out.shape[0] == full_num_tokens:
-            attn_out = sp_reduce_scatter(attn_out)
+            if ipc_fuse_enabled and getattr(self, "use_attn_res", True):
+                from vllm.models.kimi_k3.nvidia.ops import (
+                    sm120_pcie_ipc_ar_attn_res as _ipc_ar,
+                )
+
+                if _ipc_ar.can_defer_collective_to_attn_res(
+                    attn_out, shard_rows, is_all_reduce=False
+                ):
+                    attn_out = _ipc_ar.DeferredCollectiveDelta(
+                        collective_input=_ipc_ar.sp_pad_for_reduce_scatter(attn_out),
+                        rows=shard_rows,
+                        delta_local=None,
+                        is_all_reduce=False,
+                    )
+                else:
+                    attn_out = sp_reduce_scatter(attn_out)
+            else:
+                attn_out = sp_reduce_scatter(attn_out)
         return attn_out, prefix_sum, residual
 
     def forward(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor | None,
+        hidden_states: torch.Tensor | DeferredCollectiveDelta | None,
         residual: torch.Tensor | None,
         prefix_sum: torch.Tensor | None = None,
+        *,
+        allow_defer_collective: bool = False,
         **kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    ) -> tuple[
+        torch.Tensor | DeferredCollectiveDelta, torch.Tensor | None, torch.Tensor
+    ]:
         pre_attn_mxfp8: QuantizedActivation | None = None
+        ipc_fuse_enabled = bool(
+            getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
+        )
         can_pre_attn_fuse = (
             not self.use_sequence_parallel
             and self.use_attn_res
@@ -3025,7 +3284,7 @@ class KimiDecoderLayer(nn.Module):
             not can_pre_attn_fuse
             and getattr(self, "_defer_last_combine_mode", 0) >= 3
             and self.use_attn_res
-            and hidden_states is not None
+            and isinstance(hidden_states, torch.Tensor)
             and residual is not None
             and prefix_sum is not None
         ):
@@ -3063,6 +3322,7 @@ class KimiDecoderLayer(nn.Module):
         assert hidden_states is not None
 
         if not attn_done:
+            assert isinstance(hidden_states, torch.Tensor)
             if self.use_sequence_parallel:
                 ring_hop_out = try_run_ring_hop_attention(
                     self, hidden_states, positions
@@ -3075,31 +3335,105 @@ class KimiDecoderLayer(nn.Module):
                     hidden_states = hidden_states[: positions.shape[0]]
                     M = hidden_states.shape[0]
                     # Attention.
-                    hidden_states = self._run_self_attn(positions, hidden_states)
+                    attn_raw = self._run_self_attn(positions, hidden_states)
                     # GEMM-RS returns the local sequence shard; standard O-proj
                     # preserves M.
-                    if hidden_states.shape[0] == M:
-                        # Add SP padding if needed, and then perform reduce scatter.
-                        hidden_states = sp_reduce_scatter(hidden_states)
+                    if attn_raw.shape[0] == M:
+                        if (
+                            ipc_fuse_enabled
+                            and self.use_attn_res
+                            and prefix_sum is not None
+                            and can_defer_collective_to_attn_res(
+                                attn_raw,
+                                int(prefix_sum.shape[0]),
+                                is_all_reduce=False,
+                            )
+                        ):
+                            hidden_states = DeferredCollectiveDelta(
+                                collective_input=sp_pad_for_reduce_scatter(attn_raw),
+                                rows=int(prefix_sum.shape[0]),
+                                delta_local=None,
+                                is_all_reduce=False,
+                            )
+                        else:
+                            # Add SP padding if needed, and perform reduce scatter.
+                            hidden_states = sp_reduce_scatter(attn_raw)
+                    else:
+                        hidden_states = attn_raw
             else:
                 # Attention.
-                hidden_states = self._run_self_attn(
-                    positions, hidden_states, prequantized_mxfp8=pre_attn_mxfp8
-                )
+                if (
+                    ipc_fuse_enabled
+                    and self.use_attn_res
+                    and prefix_sum is not None
+                    and can_defer_o_proj_all_reduce(self.self_attn, prefix_sum)
+                ):
+                    o_proj = self.self_attn.o_proj
+                    orig_reduce = o_proj.reduce_results
+                    o_proj.reduce_results = False
+                    try:
+                        attn_unreduced = self._run_self_attn(
+                            positions,
+                            hidden_states,
+                            prequantized_mxfp8=pre_attn_mxfp8,
+                        )
+                    finally:
+                        o_proj.reduce_results = orig_reduce
+                    hidden_states = DeferredCollectiveDelta(
+                        collective_input=attn_unreduced,
+                        rows=int(prefix_sum.shape[0]),
+                        delta_local=None,
+                        is_all_reduce=True,
+                    )
+                else:
+                    hidden_states = self._run_self_attn(
+                        positions, hidden_states, prequantized_mxfp8=pre_attn_mxfp8
+                    )
 
+        post_attn_probe = (
+            prefix_sum
+            if isinstance(hidden_states, DeferredCollectiveDelta)
+            and prefix_sum is not None
+            else cast(torch.Tensor, hidden_states)
+        )
         if (
             self.use_attn_res
             and residual is not None
             and prefix_sum is not None
             and isinstance(self.mlp, KimiMLP)
-            and self.mlp.can_consume_prequantized_mxfp8(hidden_states)
+            and self.mlp.can_consume_prequantized_mxfp8(post_attn_probe)
         ):
-            hidden_states, shared_mxfp8, prefix_sum, residual = (
+            norm_states, shared_mxfp8, prefix_sum, residual = (
                 self._post_attn_norm_impl(
                     hidden_states, residual, prefix_sum, fuse_mxfp8=True
                 )
             )
             assert shared_mxfp8 is not None
+            rows = int(norm_states.shape[0])
+            if (
+                allow_defer_collective
+                and ipc_fuse_enabled
+                and can_defer_mlp_output_collective(
+                    self.mlp, rows, use_sequence_parallel=self.use_sequence_parallel
+                )
+            ):
+                with self.mlp._defer_output_collective():
+                    mlp_unreduced = self.mlp(shared_mxfp8)
+                coll_in = (
+                    sp_pad_for_reduce_scatter(mlp_unreduced)
+                    if self.use_sequence_parallel
+                    else mlp_unreduced
+                )
+                return (
+                    DeferredCollectiveDelta(
+                        collective_input=coll_in,
+                        rows=rows,
+                        delta_local=None,
+                        is_all_reduce=not self.use_sequence_parallel,
+                    ),
+                    prefix_sum,
+                    residual,
+                )
             hidden_states = self.mlp(shared_mxfp8)
             return hidden_states, prefix_sum, residual
 
@@ -3108,38 +3442,72 @@ class KimiDecoderLayer(nn.Module):
             and residual is not None
             and prefix_sum is not None
             and isinstance(self.mlp, KimiMoE)
-            and self.mlp.can_consume_prequantized_mxfp8(hidden_states)
+            and self.mlp.can_consume_prequantized_mxfp8(post_attn_probe)
         )
         if fuse_mxfp8:
             assert isinstance(self.mlp, KimiMoE)
             if getattr(self.mlp, "_can_share_humming_mxfp8_input", False):
                 (
-                    hidden_states,
+                    norm_states,
                     shared_mxfp8,
                     shared_humming_mxfp8,
                     prefix_sum,
                     residual,
                 ) = self._post_attn_norm_dual_mxfp8(hidden_states, residual, prefix_sum)
                 hidden_states = self.mlp(
-                    hidden_states,
+                    norm_states,
                     prequantized_mxfp8=shared_mxfp8,
                     prequantized_humming_mxfp8=shared_humming_mxfp8,
+                    allow_defer_collective=allow_defer_collective,
                 )
             else:
-                hidden_states, shared_mxfp8, prefix_sum, residual = (
+                norm_states, shared_mxfp8, prefix_sum, residual = (
                     self._post_attn_norm_impl(
                         hidden_states, residual, prefix_sum, fuse_mxfp8=True
                     )
                 )
-                hidden_states = self.mlp(hidden_states, prequantized_mxfp8=shared_mxfp8)
+                hidden_states = self.mlp(
+                    norm_states,
+                    prequantized_mxfp8=shared_mxfp8,
+                    allow_defer_collective=allow_defer_collective,
+                )
             return hidden_states, prefix_sum, residual
 
-        hidden_states, prefix_sum, residual = self._post_attn_norm(
+        norm_states, prefix_sum, residual = self._post_attn_norm(
             hidden_states, residual, prefix_sum
         )
 
         # MoE/MLP.
-        hidden_states = self.mlp(hidden_states)
+        if isinstance(self.mlp, KimiMoE):
+            hidden_states = self.mlp(
+                norm_states, allow_defer_collective=allow_defer_collective
+            )
+        elif (
+            allow_defer_collective
+            and ipc_fuse_enabled
+            and isinstance(self.mlp, KimiMLP)
+            and can_defer_mlp_output_collective(
+                self.mlp,
+                int(norm_states.shape[0]),
+                use_sequence_parallel=self.use_sequence_parallel,
+            )
+        ):
+            rows = int(norm_states.shape[0])
+            with self.mlp._defer_output_collective():
+                mlp_unreduced = self.mlp(norm_states)
+            coll_in = (
+                sp_pad_for_reduce_scatter(mlp_unreduced)
+                if self.use_sequence_parallel
+                else mlp_unreduced
+            )
+            hidden_states = DeferredCollectiveDelta(
+                collective_input=coll_in,
+                rows=rows,
+                delta_local=None,
+                is_all_reduce=not self.use_sequence_parallel,
+            )
+        else:
+            hidden_states = self.mlp(norm_states)
         return hidden_states, prefix_sum, residual
 
 
@@ -3333,6 +3701,29 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             and is_qwen3_dflash_draft
         )
 
+    def cudagraph_warmup_breakpoints(self) -> tuple[int, ...]:
+        if not getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False):
+            return ()
+        tp_size = get_tensor_model_parallel_world_size()
+        if self.use_sequence_parallel and tp_size > 1:
+            return (
+                SM120_IPC_ATTN_RES_MAX_ROWS,
+                SM120_IPC_ATTN_RES_MAX_ROWS * tp_size,
+            )
+        return (SM120_IPC_ATTN_RES_MAX_ROWS,)
+
+    def cudagraph_pre_capture_key(self) -> Hashable:
+        return (type(self), id(self))
+
+    def prepare_for_cudagraph_capture(
+        self,
+        num_tokens: int,
+        attn_metadata: Any | None,
+    ) -> None:
+        del num_tokens, attn_metadata
+        if getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False):
+            warmup_sm120_pcie_ipc_attn_res(get_tp_group())
+
     def make_empty_intermediate_tensors(
         self,
         batch_size: int,
@@ -3491,18 +3882,29 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             hidden_states = None
             residual = block_residual
 
+        is_last_pp_rank = get_pp_group().is_last_rank
         try:
             for layer_idx, layer in enumerate(
                 self.layers[self.start_layer : self.end_layer],
                 start=self.start_layer,
             ):
+                can_defer_layer_out = (
+                    self.use_attn_res
+                    and ((layer_idx + 1) not in self.aux_hidden_state_layers)
+                    and (is_last_pp_rank or (layer_idx + 1) < self.end_layer)
+                )
                 hidden_states, prefix_sum, residual = layer(
                     positions=positions,
                     hidden_states=hidden_states,
                     prefix_sum=prefix_sum,
                     residual=residual,
+                    allow_defer_collective=can_defer_layer_out,
                 )
                 if (layer_idx + 1) in self.aux_hidden_state_layers:
+                    if isinstance(hidden_states, DeferredCollectiveDelta):
+                        hidden_states = materialize_deferred_collective_delta(
+                            hidden_states
+                        )
                     if self.use_attn_res:
                         assert prefix_sum is not None
                         assert residual is not None
@@ -3511,6 +3913,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                         )
                     else:
                         flush_pending_chunk_combine()
+                        assert hidden_states is not None
                         assert residual is not None
                         aux_hidden_state = hidden_states + residual
 
@@ -3518,8 +3921,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
 
             assert hidden_states is not None
             assert residual is not None
-            if not get_pp_group().is_last_rank:
+            if not is_last_pp_rank:
                 flush_pending_chunk_combine()
+                if isinstance(hidden_states, DeferredCollectiveDelta):
+                    hidden_states = materialize_deferred_collective_delta(hidden_states)
+                assert isinstance(hidden_states, torch.Tensor)
                 if prefix_sum is not None:
                     hidden_states = hidden_states + prefix_sum
                 if self.use_sequence_parallel and aux_hidden_states:
@@ -3538,20 +3944,43 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
 
             if self.use_attn_res:
                 assert prefix_sum is not None
-                hidden_states = _attn_res_with_pending_combine(
-                    prefix_sum,
-                    hidden_states,
-                    residual,
-                    self.output_attn_res_norm.weight,
-                    self.output_attn_res_proj.weight.squeeze(0),
-                    None,
-                    num_blocks=self.num_attn_res_blocks,
-                    block_write_idx=-1,
-                    eps=self.output_attn_res_norm.variance_epsilon,
-                    output_norm_eps=0.0,
-                )
+                if isinstance(hidden_states, DeferredCollectiveDelta):
+                    if hidden_states.delta_local is not None:
+                        pending = pop_pending_chunk_combine(hidden_states.delta_local)
+                        if pending is not None:
+                            wait_pending_chunk_combine(pending)
+                    else:
+                        flush_pending_chunk_combine()
+                    hidden_states, _ = fused_collective_attn_res(
+                        prefix_sum,
+                        hidden_states,
+                        residual,
+                        self.output_attn_res_norm.weight,
+                        self.output_attn_res_proj.weight.squeeze(0),
+                        None,
+                        num_blocks=self.num_attn_res_blocks,
+                        block_write_idx=-1,
+                        eps=self.output_attn_res_norm.variance_epsilon,
+                        output_norm_eps=0.0,
+                    )
+                else:
+                    hidden_states = _attn_res_with_pending_combine(
+                        prefix_sum,
+                        hidden_states,
+                        residual,
+                        self.output_attn_res_norm.weight,
+                        self.output_attn_res_proj.weight.squeeze(0),
+                        None,
+                        num_blocks=self.num_attn_res_blocks,
+                        block_write_idx=-1,
+                        eps=self.output_attn_res_norm.variance_epsilon,
+                        output_norm_eps=0.0,
+                    )
             else:
                 flush_pending_chunk_combine()
+                if isinstance(hidden_states, DeferredCollectiveDelta):
+                    hidden_states = materialize_deferred_collective_delta(hidden_states)
+                assert isinstance(hidden_states, torch.Tensor)
                 hidden_states = hidden_states + residual
         except BaseException:
             abort_pending_chunk_combine()
@@ -3917,6 +4346,29 @@ class KimiLinearForCausalLM(
         if self.specialized_decode is not None:
             return self.specialized_decode.embed_input_ids(input_ids)
         return self.model.embed_input_ids(input_ids)
+
+    def cudagraph_warmup_breakpoints(self) -> tuple[int, ...]:
+        if not getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False):
+            return ()
+        tp_size = get_tensor_model_parallel_world_size()
+        if self.use_sequence_parallel and tp_size > 1:
+            return (
+                SM120_IPC_ATTN_RES_MAX_ROWS,
+                SM120_IPC_ATTN_RES_MAX_ROWS * tp_size,
+            )
+        return (SM120_IPC_ATTN_RES_MAX_ROWS,)
+
+    def cudagraph_pre_capture_key(self) -> Hashable:
+        return (type(self), id(self))
+
+    def prepare_for_cudagraph_capture(
+        self,
+        num_tokens: int,
+        attn_metadata: Any | None,
+    ) -> None:
+        del num_tokens, attn_metadata
+        if getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False):
+            warmup_sm120_pcie_ipc_attn_res(get_tp_group())
 
     def make_empty_intermediate_tensors(
         self,

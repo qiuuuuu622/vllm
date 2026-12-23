@@ -728,8 +728,13 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             warmup_pcie_ipc_vocab_all_to_all,
         )
         from vllm.distributed.parallel_state import get_tp_group
+        from vllm.models.kimi_k3.nvidia.ops.sm120_pcie_ipc_ar_attn_res import (
+            warmup_sm120_pcie_ipc_attn_res,
+        )
 
-        warmup_pcie_ipc_vocab_all_to_all(get_tp_group())
+        tp_group = get_tp_group()
+        warmup_pcie_ipc_vocab_all_to_all(tp_group)
+        warmup_sm120_pcie_ipc_attn_res(tp_group)
 
         # Calibrate the MLA DCP All-to-All combine strategy once per unique model
         # geometry (disk-cached, rank-0 broadcast) after PCIe IPC setup and before

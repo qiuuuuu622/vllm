@@ -299,6 +299,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_ATTN_RES_FUSE_MOE_ADD: bool = False
     VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE: bool = False
     VLLM_KIMI_K3_SM120_SP_AG_MXFP8: bool = False
+    VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE: bool = False
     VLLM_KIMI_K3_OVERLAP_TOPK_QUANT_WITH_DOWN_PROJ: bool = False
     VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D: bool = False
     VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D_MIN_TOKENS: int = 8192
@@ -2638,6 +2639,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # KDA/DSA/MLP linears without duplicating full-batch mxfp8_e4m3_quantize.
     "VLLM_KIMI_K3_SM120_SP_AG_MXFP8": lambda: (
         os.getenv("VLLM_KIMI_K3_SM120_SP_AG_MXFP8", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in SM120 CUDA-Graph-safe single-kernel lossless BF16 PCIe-IPC
+    # ReduceScatter/AllReduce + Kimi-K3 H=7168 AttnRes (+ RMSNorm and
+    # swizzled/Humming/packed MXFP8) fusion across intra-node TP2/TP4/TP8.
+    "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE": lambda: (
+        os.getenv("VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", "0").strip().lower()
         in ("true", "1", "yes", "on")
     ),
     # Opt-in CUDA-Graph-safe Kimi-K3 non-MegaMoE decode overlap: runs grouped

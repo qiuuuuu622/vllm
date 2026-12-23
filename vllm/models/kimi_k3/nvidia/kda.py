@@ -1134,8 +1134,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         self._init_recoverssm_device_state(self.conv1d.weight.device)
         self._can_fuse_o_norm_o_proj_mxfp8 = False
         self._can_fuse_in_proj_mxfp8 = False
-        decode_attn_res_fuse = getattr(
-            envs, "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", False
+        decode_attn_res_fuse = bool(
+            getattr(envs, "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", False)
+            or getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
         )
         sp_ag_mxfp8 = getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
         defer_last_combine = int(getattr(envs, "VLLM_KIMI_K3_DEFER_LAST_COMBINE", 0))
@@ -1212,7 +1213,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         AttnRes and hand the resulting `QuantizedActivation` straight into
         `in_proj_qkvgfab` (CUDA-Graph safe on SM120 decode)."""
         if not (
-            envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            (
+                envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+                or getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
+            )
             and getattr(self, "_can_fuse_in_proj_mxfp8", False)
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16

@@ -570,6 +570,16 @@ def _warm_situ_and_mul_mxfp8_swizzled(worker: Worker) -> None:
                 if k > 0 and k % 128 == 0:
                     quant_ks.append(k)
 
+    if (
+        getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
+        and dtype == torch.bfloat16
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+    ):
+        hidden_cfg = getattr(worker.model_config.hf_text_config, "hidden_size", None)
+        if hidden_cfg == 7168:
+            quant_ks.append(7168)
+
     unique_situ = tuple(dict.fromkeys(situ_profiles))
     unique_ks = tuple(dict.fromkeys(quant_ks))
     if not unique_situ and not unique_ks:
