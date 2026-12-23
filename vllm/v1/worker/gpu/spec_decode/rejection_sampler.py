@@ -3,8 +3,6 @@
 from collections.abc import Iterable, Iterator
 from typing import Any
 
-import os
-
 import numpy as np
 import torch
 
@@ -24,6 +22,7 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     rejection_sample,
+    warm_typical_block_kernels,
 )
 
 # Cap on the FP32 target-logits buffer materialized by apply_sampling_params.
@@ -202,9 +201,6 @@ class RejectionSampler:
         self.fly_window_size = 0
         self.fly_entropy_threshold = spec_config.fly_entropy_threshold
         self.fly_entropy_top_k = spec_config.fly_entropy_top_k
-        cfg_kappa = getattr(spec_config, "typical_posterior_kappa", 0.0) or 0.0
-        env_kappa = float(os.getenv("VLLM_TYPICAL_POSTERIOR_KAPPA", "0.0") or 0.0)
-        self.typical_kappa = float(cfg_kappa if cfg_kappa > 0.0 else env_kappa)
         self.synthetic_conditional_rates: torch.Tensor | None = None
         if rejection_sample_method == "synthetic":
             assert spec_config.synthetic_acceptance_rates is not None
@@ -223,6 +219,27 @@ class RejectionSampler:
         elif rejection_sample_method == "fly":
             assert spec_config.fly_window_size is not None
             self.fly_window_size = spec_config.fly_window_size
+        self.typical_kappa = float(
+            getattr(spec_config, "dspark_typical_posterior_kappa", None) or 0.0
+        )
+        target_cfg = getattr(spec_config, "target_model_config", None)
+        if (
+            self.typical_kappa > 1.0
+            and self.use_block_verification
+            and self.watermark_key is None
+            and not getattr(spec_config, "prefill_context_kv_only", False)
+            and target_cfg is not None
+            and hasattr(target_cfg, "get_vocab_size")
+            and isinstance(getattr(target_cfg, "dtype", None), torch.dtype)
+        ):
+            warm_typical_block_kernels(
+                device,
+                int(target_cfg.get_vocab_size()),
+                target_cfg.dtype,
+                int(self.num_speculative_steps or 0),
+                use_fp64=bool(getattr(sampler, "use_fp64_gumbel", False)),
+                typical_kappa=self.typical_kappa,
+            )
 
     def _get_logprobs_tensors(
         self,

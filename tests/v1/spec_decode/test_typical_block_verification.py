@@ -327,30 +327,182 @@ def test_typical_block_rescues_cascade_collapse_without_tail_leak():
     assert step4_leaks == 0
 
 
-def test_speculative_config_typical_posterior_kappa_validation():
-    cfg_ok = SpeculativeConfig(
-        method="ngram",
-        num_speculative_tokens=5,
-        prompt_lookup_max=4,
-        rejection_sample_method="block",
-        typical_posterior_kappa=1.8,
-    )
-    assert cfg_ok.typical_posterior_kappa == 1.8
+def test_dspark_typical_posterior_kappa_four_domain_locks():
+    """Verify `dspark_typical_posterior_kappa` is strictly locked to:
+    1) method == 'dspark' (via _METHOD_SPECIFIC_OPTIONS);
+    2) DeepSeek-V4/V4.1 DSpark (`DSparkDraftModel` / `DSparkV41DraftModel`);
+    3) `draft_sample_method == 'probabilistic'` and `rejection_sample_method == 'block'`;
+    4) `tensor_parallel_size == 1` (DP+EP full-vocab verification);
+    5) excluded from `SpeculativeConfig.compile_factors()` so toggling kappa never
+       invalidates `torch.compile` / `startup_plan` caches.
+    """
+    from types import SimpleNamespace
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
-    with pytest.raises(ValueError, match="must be 0.0 \\(disabled\\) or > 1.0"):
+    # Lock 1: Non-DSpark methods (e.g. ngram) immediately reject the option.
+    with pytest.raises(
+        ValueError,
+        match="dspark_typical_posterior_kappa is not supported with speculative method",
+    ):
         SpeculativeConfig(
             method="ngram",
             num_speculative_tokens=5,
             prompt_lookup_max=4,
             rejection_sample_method="block",
-            typical_posterior_kappa=0.8,
+            dspark_typical_posterior_kappa=1.8,
         )
 
-    with pytest.raises(ValueError, match="rejection_sample_method='block'"):
-        SpeculativeConfig(
-            method="ngram",
+    def _make_dspark_spec(
+        arch: str = "DSparkV41DraftModel",
+        draft_sample: str = "probabilistic",
+        rej_sample: str = "block",
+        tp_size: int = 1,
+        kappa: float | None = 1.8,
+    ) -> SimpleNamespace:
+        hf_cfg = SimpleNamespace(model_type="deepseek_v41", vocab_size=129280)
+        return SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                hf_config=hf_cfg,
+                architectures=[arch],
+                dtype=torch.bfloat16,
+                head_dtype=torch.bfloat16,
+            ),
+            target_model_config=SimpleNamespace(
+                hf_config=hf_cfg,
+                architectures=["DeepseekV41ForCausalLM"],
+                dtype=torch.bfloat16,
+                get_vocab_size=lambda: 129280,
+            ),
+            target_parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
+            dspark_draft_topk=None,
+            dspark_typical_posterior_kappa=kappa,
+            draft_sample_method=draft_sample,
+            rejection_sample_method=rej_sample,
+            quantization=None,
+            draft_lm_head_quantization=None,
             num_speculative_tokens=5,
-            prompt_lookup_max=4,
-            rejection_sample_method="standard",
-            typical_posterior_kappa=1.8,
         )
+
+    # Valid DSV4.1 DP+EP probabilistic block configuration passes cleanly (1.8, 0.0, None).
+    for ok_kappa in (1.8, 0.0, None):
+        DSparkSpeculatorConfig.apply_options(_make_dspark_spec(kappa=ok_kappa))
+
+    # Lock 2: Non-DeepSeek DSpark architectures are rejected.
+    for other_arch in ("Qwen3DSparkModel", "MuseSparkDSparkModel", "MistralLarge4DSparkModel"):
+        with pytest.raises(ValueError, match="only supported by DeepSeek-V4/V4.1 DSpark"):
+            DSparkSpeculatorConfig.apply_options(_make_dspark_spec(arch=other_arch))
+
+    # Value boundary: (0.0, 1.0] is rejected.
+    for bad_kappa in (0.5, 1.0):
+        with pytest.raises(ValueError, match=r"must be 0.0 \(disabled\) or > 1.0"):
+            DSparkSpeculatorConfig.apply_options(_make_dspark_spec(kappa=bad_kappa))
+
+    # Lock 3a: Non-probabilistic drafting is rejected.
+    with pytest.raises(ValueError, match="draft_sample_method='probabilistic'"):
+        DSparkSpeculatorConfig.apply_options(_make_dspark_spec(draft_sample="greedy"))
+
+    # Lock 3b: Non-block verification is rejected.
+    for bad_rej in ("strict", "synthetic", "fly"):
+        with pytest.raises(ValueError, match="rejection_sample_method='block'"):
+            DSparkSpeculatorConfig.apply_options(_make_dspark_spec(rej_sample=bad_rej))
+
+    # Lock 4: TP > 1 is rejected to prevent fallback from vocab-sharded verification.
+    with pytest.raises(ValueError, match="tensor_parallel_size=1"):
+        DSparkSpeculatorConfig.apply_options(_make_dspark_spec(tp_size=8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_typical_block_self_warmup_eliminates_live_jit():
+    """Verify `RejectionSampler.__init__` pre-warms all reachable BF16/FP32 x
+    DraftLogitsCache/None x skip_masked Triton specializations when
+    `dspark_typical_posterior_kappa > 1.0`, incurring 0 live Triton JIT compiles."""
+    from types import SimpleNamespace
+    import triton.compiler
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+    device = torch.device("cuda:0")
+    vocab_size = 1024
+    num_steps = 5
+
+    fake_sampler = SimpleNamespace(use_fp64_gumbel=False)
+    fake_spec = SimpleNamespace(
+        num_speculative_tokens=num_steps,
+        enable_adaptive_verification=False,
+        rejection_sample_method="block",
+        fly_window_size=None,
+        fly_entropy_threshold=0.3,
+        fly_entropy_top_k=3,
+        dspark_typical_posterior_kappa=1.8,
+        synthetic_acceptance_rates=None,
+        prefill_context_kv_only=False,
+        target_model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            get_vocab_size=lambda: vocab_size,
+        ),
+    )
+
+    rs = RejectionSampler(fake_sampler, fake_spec, device)
+    assert rs.typical_kappa == pytest.approx(1.8)
+
+    jit_calls = 0
+    orig_compile = triton.compiler.compile
+
+    def _spy_compile(*args, **kwargs):
+        nonlocal jit_calls
+        jit_calls += 1
+        return orig_compile(*args, **kwargs)
+
+    q_len = num_steps + 1
+    n_reqs = 4
+    n_logits = n_reqs * q_len
+    cu = torch.arange(0, n_logits + 1, q_len, dtype=torch.int32, device=device)
+    r_pos = torch.arange(n_logits, dtype=torch.int64, device=device)
+    r_idx = torch.arange(n_reqs, dtype=torch.int64, device=device)
+    exp_idx = r_idx.repeat_interleave(q_len)
+    exp_pos = torch.arange(q_len, dtype=torch.int32, device=device).repeat(n_reqs)
+    draft_toks = torch.zeros(n_logits, dtype=torch.int32, device=device)
+    r_temp = torch.full((n_reqs,), 0.8, dtype=torch.float32, device=device)
+    d_temp = torch.ones((n_reqs,), dtype=torch.float32, device=device)
+    r_seeds = torch.arange(n_reqs, dtype=torch.int64, device=device)
+
+    dl = object.__new__(DraftLogitsCache)
+    dl.values = torch.zeros((n_reqs, num_steps, vocab_size), dtype=torch.bfloat16, device=device)
+    dl.row_mapping = None
+    dl.inverse_row_mapping = None
+    dl.is_vocab_sharded = False
+    dl.vocab_start = 0
+    dl.valid_vocab_width = vocab_size
+
+    triton.compiler.compile = _spy_compile
+    try:
+        for dt, apply_temp in (
+            (torch.bfloat16, True),
+            (torch.bfloat16, False),
+            (torch.float32, False),
+        ):
+            t_logits = torch.randn((n_logits, vocab_size), dtype=dt, device=device)
+            for dl_arg in (dl, None):
+                for skip_masked in (False, True):
+                    rejection_sample(
+                        t_logits,
+                        dl_arg,
+                        draft_toks,
+                        cu,
+                        r_pos,
+                        r_idx,
+                        exp_idx,
+                        exp_pos,
+                        r_temp,
+                        r_seeds,
+                        num_steps,
+                        draft_temperature=d_temp,
+                        use_fp64=False,
+                        use_block_verification=True,
+                        skip_masked_vocab_blocks=skip_masked,
+                        apply_target_temp=apply_temp,
+                        typical_kappa=rs.typical_kappa,
+                    )
+    finally:
+        triton.compiler.compile = orig_compile
+
+    assert jit_calls == 0, f"Expected 0 live Triton JIT compiles after self-warmup, got {jit_calls}"

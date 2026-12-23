@@ -1084,7 +1084,6 @@ def _warmup_bf16_sampler_and_rejection_kernels(model_runner: GPUModelRunner) -> 
                     fly_entropy_top_k=int(rs.fly_entropy_top_k),
                     skip_masked_vocab_blocks=skip_masked_blocks,
                     apply_target_temp=apply_target_temp,
-                    typical_kappa=float(getattr(rs, "typical_kappa", 0.0)),
                 )
                 compiled += 1
 

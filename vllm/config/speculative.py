@@ -127,6 +127,7 @@ _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 _METHOD_SPECIFIC_OPTIONS = (
     "draft_temperature_scale",
     "dspark_draft_topk",
+    "dspark_typical_posterior_kappa",
     "draft_early_exit",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
@@ -810,6 +811,14 @@ class SpeculativeConfig:
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
 
+    dspark_typical_posterior_kappa: float | None = Field(default=None, ge=0.0)
+    """For DeepSeek-V4/V4.1 probabilistic DSpark block verification under TP=1
+    (DP+EP), Shannon AEP typical-set outer-boundary multiplier (kappa > 1.0,
+    e.g. 1.8). De-concentrates over-confident Markov draft denominators inside
+    the target's typical set (-ln p_T < kappa * H(p_T)) while remaining
+    strictly lossless (KL = 0) outside the typical set and on skewed/low-entropy
+    steps. None or 0.0 (default) disables typical-set de-concentration."""
+
     xpress_topc: int | None = Field(default=None, ge=0)
     """For XPress drafting, score each Jacobi pass only on the drafter's top-C
     base-logit candidates. 0 disables the narrowing and scores the full
@@ -829,14 +838,6 @@ class SpeculativeConfig:
 
     fly_entropy_top_k: int = Field(default=3, ge=1)
     """Number of largest target probabilities used by FLy's entropy gate."""
-
-    typical_posterior_kappa: float = Field(default=0.0, ge=0.0)
-    """Shannon AEP typical-set outer-boundary multiplier (kappa) for block
-    verification (`rejection_sample_method="block"`). When > 1.0 (e.g. 1.8),
-    de-concentrates over-confident draft denominators inside the target's
-    typical set (-ln p_T < kappa * H(p_T)) while remaining strictly lossless
-    (KL = 0) outside the typical set and on low-entropy / skewed distributions.
-    0.0 (default) disables typical-set de-concentration."""
 
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
@@ -889,11 +890,11 @@ class SpeculativeConfig:
             "draft_sample_method",
             "draft_temperature_scale",
             "dspark_draft_topk",
+            "dspark_typical_posterior_kappa",
             "xpress_topc",
             "fly_window_size",
             "fly_entropy_threshold",
             "fly_entropy_top_k",
-            "typical_posterior_kappa",
         }
         factors = get_compile_factors(self, ignored_factors)
         # Eagle3 and extract_hidden_states affect the computation graph because
@@ -2298,18 +2299,6 @@ class SpeculativeConfig:
                 "FLy cost overlay enabled with synthetic acceptance: "
                 "entropy is computed but never used to defer rejections."
             )
-
-        if self.typical_posterior_kappa > 0.0:
-            if self.typical_posterior_kappa <= 1.0:
-                raise ValueError(
-                    "typical_posterior_kappa must be 0.0 (disabled) or > 1.0 "
-                    f"(got {self.typical_posterior_kappa})."
-                )
-            if self.rejection_sample_method != "block":
-                raise ValueError(
-                    "typical_posterior_kappa > 0 requires "
-                    "rejection_sample_method='block'."
-                )
 
         if (
             self.rejection_sample_method in ("synthetic", "fly")

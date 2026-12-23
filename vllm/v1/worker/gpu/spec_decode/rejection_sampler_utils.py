@@ -1706,3 +1706,83 @@ def rejection_sample(
         num_warps=1,
     )
     return sampled, num_sampled
+
+
+def warm_typical_block_kernels(
+    device: torch.device,
+    vocab_size: int,
+    model_dtype: torch.dtype,
+    num_speculative_steps: int,
+    *,
+    use_fp64: bool,
+    typical_kappa: float,
+) -> int:
+    """Pre-compile Triton specializations for Shannon AEP typical-set block
+    verification at RejectionSampler init so live serving steps incur zero
+    runtime Triton JIT stalls without touching shared warmup modules."""
+    if (
+        device.type != "cuda"
+        or vocab_size <= 0
+        or num_speculative_steps <= 0
+        or typical_kappa <= 1.0
+    ):
+        return 0
+
+    q_len = num_speculative_steps + 1
+    n_reqs = 2
+    n_logits = n_reqs * q_len
+    cu = torch.arange(0, n_logits + 1, q_len, dtype=torch.int32, device=device)
+    r_pos = torch.arange(n_logits, dtype=torch.int64, device=device)
+    r_idx = torch.arange(n_reqs, dtype=torch.int64, device=device)
+    exp_idx = r_idx.repeat_interleave(q_len)
+    exp_pos = torch.arange(q_len, dtype=torch.int32, device=device).repeat(n_reqs)
+    draft_toks = torch.zeros(n_logits, dtype=torch.int32, device=device)
+    r_temp = torch.full((n_reqs,), 0.6, dtype=torch.float32, device=device)
+    d_temp = torch.ones((n_reqs,), dtype=torch.float32, device=device)
+    r_seeds = torch.zeros((n_reqs,), dtype=torch.int64, device=device)
+
+    fake_dl = object.__new__(DraftLogitsCache)
+    fake_dl.values = torch.zeros(
+        (n_reqs, num_speculative_steps, vocab_size),
+        dtype=model_dtype,
+        device=device,
+    )
+    fake_dl.row_mapping = None
+    fake_dl.inverse_row_mapping = None
+    fake_dl.is_vocab_sharded = False
+    fake_dl.vocab_start = 0
+    fake_dl.valid_vocab_width = vocab_size
+
+    dtype_temp_pairs: list[tuple[torch.dtype, bool]] = [(torch.float32, False)]
+    if model_dtype != torch.float32:
+        dtype_temp_pairs.append((model_dtype, True))
+        dtype_temp_pairs.append((model_dtype, False))
+    else:
+        dtype_temp_pairs.append((torch.float32, True))
+
+    compiled = 0
+    for dt, apply_temp in dtype_temp_pairs:
+        t_logits = torch.zeros((n_logits, vocab_size), dtype=dt, device=device)
+        for dl_arg in (None, fake_dl):
+            for skip_masked in (False, True):
+                rejection_sample(
+                    t_logits,
+                    dl_arg,
+                    draft_toks,
+                    cu,
+                    r_pos,
+                    r_idx,
+                    exp_idx,
+                    exp_pos,
+                    r_temp,
+                    r_seeds,
+                    num_speculative_steps,
+                    draft_temperature=d_temp,
+                    use_fp64=use_fp64,
+                    use_block_verification=True,
+                    skip_masked_vocab_blocks=skip_masked,
+                    apply_target_temp=apply_temp,
+                    typical_kappa=typical_kappa,
+                )
+                compiled += 1
+    return compiled

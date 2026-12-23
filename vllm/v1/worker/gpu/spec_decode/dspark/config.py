@@ -37,6 +37,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     )
     supported_options = DFlashSpeculatorConfig.supported_options | {
         "dspark_draft_topk",
+        "dspark_typical_posterior_kappa",
         "draft_lm_head_quantization",
     }
     uses_separate_workspace_lane = True
@@ -177,6 +178,41 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                     "Qwen3DSparkModel and Qwen3OmniDSparkModel"
                 )
             hf_config.dspark_draft_topk = dspark_draft_topk
+
+        typical_kappa = getattr(spec, "dspark_typical_posterior_kappa", None)
+        if typical_kappa is not None:
+            supported_typical_archs = {"DSparkDraftModel", "DSparkV41DraftModel"}
+            if not supported_typical_archs.intersection(draft.architectures):
+                raise ValueError(
+                    "dspark_typical_posterior_kappa is only supported by "
+                    "DeepSeek-V4/V4.1 DSpark (DSparkDraftModel, "
+                    "DSparkV41DraftModel)"
+                )
+            if 0.0 < typical_kappa <= 1.0:
+                raise ValueError(
+                    "dspark_typical_posterior_kappa must be 0.0 (disabled) "
+                    f"or > 1.0 (got {typical_kappa})."
+                )
+            if typical_kappa > 1.0:
+                if getattr(spec, "draft_sample_method", None) != "probabilistic":
+                    raise ValueError(
+                        "dspark_typical_posterior_kappa > 1.0 requires "
+                        "draft_sample_method='probabilistic'."
+                    )
+                if getattr(spec, "rejection_sample_method", None) != "block":
+                    raise ValueError(
+                        "dspark_typical_posterior_kappa > 1.0 requires "
+                        "rejection_sample_method='block'."
+                    )
+                target_pc = getattr(spec, "target_parallel_config", None)
+                if (
+                    target_pc is not None
+                    and getattr(target_pc, "tensor_parallel_size", 1) > 1
+                ):
+                    raise ValueError(
+                        "dspark_typical_posterior_kappa > 1.0 requires "
+                        "tensor_parallel_size=1 (DP+EP full-vocab verification)."
+                    )
 
         if spec.quantization and "MuseSparkDSparkModel" in draft.architectures:
             # Only the ROCm Muse Spark drafter reads its quantized weights

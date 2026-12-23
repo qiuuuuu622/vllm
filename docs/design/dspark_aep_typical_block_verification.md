@@ -1,4 +1,4 @@
-# 面向 SM120 单机混部 DP8+EP8 下 DeepSeek-V4.1 DSpark 的香农 AEP 典型集块验证优化 (`typical_posterior_kappa`)
+# 面向 SM120 单机混部 DP8+EP8 下 DeepSeek-V4.1 DSpark 的香农 AEP 典型集块验证优化 (`dspark_typical_posterior_kappa`)
 
 > **Target Architecture**: `8× NVIDIA RTX PRO 6000 Blackwell (SM120)` · 单机 P/D 混部 `DP8 + EP8` · `DeepSeek-V4.1-Flash (DSV4.1)` · `DSpark` Semi-Autoregressive Speculative Decoding
 
@@ -6,9 +6,9 @@
 
 本 PR 针对半自回归投机解码器 **DSpark**（3 层块并行骨干 + 一阶低秩 `markov_head`）在**随机采样（$T \in [0.6, 1.0]$）、开放域高熵生成与 `250K+` 超长上下文 Agent 热流**下的接受率坍塌问题，提出并实现了极简的**香农渐近均分性（Shannon AEP）典型集去过度集中化块验证（AEP Typical-Gated Block Verification）**。
 
-- **极致克制的代码体积**：核心运行时改动仅涉及 `rejection_sampler_utils.py` 与 `rejection_sampler.py`（外加 `SpeculativeConfig` 参数注册与 AOT/Warmup 透传），有效 Python/Triton 代码仅 **约 85 行**；**0 行 C++/CUDA 编译改动、0 额外 Kernel Launch、0 额外常驻显存开销**，且 100% 兼容 `VLLM_BF16_SAMPLER=1` 原地 BF16 采样优化。
-- **默认零侵入**：新增配置项 `typical_posterior_kappa: float = 0.0`（默认 `0.0` 关闭，与现网 `Block` / `Standard` 验证逐比特 100% 一致）。
-- **单一通用配置 18 战 18 胜**：在 `8× NVIDIA RTX PRO 6000 Blackwell (SM120, DP8+EP8)` 上针对 **DeepSeek-V4.1-Flash** 完成横跨 **6 大真实/公开基准 × 4 档并发（`C = 32, 64, 128, 192`）= 18 组工作负载、累计 `22,940` 条真实请求** 的严苛“一票否决”评测。单一通用配置（`num_speculative_tokens=5, rejection_sample_method="block", typical_posterior_kappa=1.8`）在全部 18 组负载的稳态吞吐（`Steady TPS`）与纯解码延迟（`TPOT p50`）上 **18/18 全面净胜** `K=4 Standard` 基线与 `K=5 Block` 零代码基线：
+- **极致克制的代码体积**：核心运行时改动仅涉及 `rejection_sampler_utils.py` 与 `rejection_sampler.py`（外加 `DSparkSpeculatorConfig` 四重专属硬锁与 `RejectionSampler` 内聚 JIT 预热，与公共 `warmup.py` / `envs.py` 零耦合），有效 Python/Triton 代码仅 **约 85 行**；**0 行 C++/CUDA 编译改动、0 额外 Kernel Launch、0 额外常驻显存开销**，且 100% 兼容 `VLLM_BF16_SAMPLER=1` 原地 BF16 采样优化。
+- **默认零侵入**：新增专属配置项 `dspark_typical_posterior_kappa: float | None = None`（默认 `None` 关闭，且由 `DSparkSpeculatorConfig` 严格锁死仅在 `method="dspark"` + `DSparkV41DraftModel / DSparkDraftModel` + `draft_sample_method="probabilistic"` + `rejection_sample_method="block"` + `TP=1 (DP+EP)` 下允许开启，对所有其他模型与投机算法 100% 物理隔离）。
+- **单一通用配置 18 战 18 胜**：在 `8× NVIDIA RTX PRO 6000 Blackwell (SM120, DP8+EP8)` 上针对 **DeepSeek-V4.1-Flash** 完成横跨 **6 大真实/公开基准 × 4 档并发（`C = 32, 64, 128, 192`）= 18 组工作负载、累计 `22,940` 条真实请求** 的严苛“一票否决”评测。单一通用配置（`num_speculative_tokens=5, rejection_sample_method="block", dspark_typical_posterior_kappa=1.8`）在全部 18 组负载的稳态吞吐（`Steady TPS`）与纯解码延迟（`TPOT p50`）上 **18/18 全面净胜** `K=4 Standard` 基线与 `K=5 Block` 零代码基线：
   - **`250K` AgentX `98%` Prefix-Hit 热流**：稳态吞吐提升 **`+14.6% ~ +25.8%`**（相对 `K=4` 基线 **`+8.9% ~ +31.3%`**），`TPOT p50` 直降 **`-36.3% ~ -50.9%`**（`C=64` 下从 `29.66 ms` 降至 `18.89 ms`；`C=192` 下从 `51.04 ms` 腰斩至 `25.04 ms`）；
   - **`SpecBench` 全量 480 条（13 个子域）**：`13/13` 个子域 `TPOT` 无死角全面提速，稳态吞吐提升 **`+3.3% ~ +5.5%`**（相对 `K=4` **`+4.5% ~ +10.1%`**）；
   - **长链 `<think>` 竞赛数学（`200 MATH L3-5 + 30 AIME-2024`）**：稳态吞吐提升 **`+7.2% ~ +8.3%`**（相对 `K=4` **`+8.2% ~ +13.6%`**），准确率完全无损（`C=64`: **`79.57%`** vs `K=4` `79.57%`，高于原生 `K=5 Block` `74.35%`）；
@@ -79,7 +79,7 @@ pytest -v tests/v1/spec_decode/test_typical_block_verification.py \
 ```
 
 ### 4.2 8× SM120 服务端启用配置
-只需在 `--speculative-config` 中指定 `"num_speculative_tokens": 5, "draft_sample_method": "probabilistic", "rejection_sample_method": "block", "typical_posterior_kappa": 1.8`（无需任何其它外部开关或环境变量）：
+只需在 `--speculative-config` 中指定 `"num_speculative_tokens": 5, "draft_sample_method": "probabilistic", "rejection_sample_method": "block", "dspark_typical_posterior_kappa": 1.8`（无需任何其它外部开关或环境变量）：
 
 ```bash
 python -m vllm.entrypoints.openai.api_server \
@@ -95,7 +95,7 @@ python -m vllm.entrypoints.openai.api_server \
   --attention-backend FLASHINFER_MLA_SPARSE_DSV41 \
   --kernel-config '{"flashinfer_sparse_mla_kernel":"cake"}' \
   --moe-backend humming \
-  --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","typical_posterior_kappa":1.8,"enable_adaptive_verification":false}' \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","dspark_typical_posterior_kappa":1.8,"enable_adaptive_verification":false}' \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,12,16,20,24,28,32]}'
 ```
 
@@ -106,8 +106,8 @@ python -m vllm.entrypoints.openai.api_server \
 - **测试硬件**：`8× NVIDIA RTX PRO 6000 Blackwell Server Edition (SM120, 95 GiB GDDR7)` + `8× 400G ConnectX RoCEv2 (GIN/GDAKI)`，`DP8 + EP8`。
 - **对比锚点**（全量固定随机种子与请求到达节奏，同参 `max_model_len=262144, max_num_batched_tokens=4096 @ 0.94`）：
   - **`B0_K4_Std`**：现网默认基线（`K=4, rejection_sample_method="standard"`）
-  - **`B1_K5_Block`**：零代码无损基线（`K=5, rejection_sample_method="block", typical_posterior_kappa=0.0`）
-  - **`U1_AEP_TypBlock`（本 PR）**：`K=5, rejection_sample_method="block", typical_posterior_kappa=1.8`
+  - **`B1_K5_Block`**：零代码无损基线（`K=5, rejection_sample_method="block", dspark_typical_posterior_kappa=0.0`）
+  - **`U1_AEP_TypBlock`（本 PR）**：`K=5, rejection_sample_method="block", dspark_typical_posterior_kappa=1.8`
 - **核心指标说明**：
   - `Steady TPS`：剥离前 15% 预热爬坡与末 15% 单请求 EOS 排空拖尾后的 `[T_p15, T_p85]` 满载稳态集群发射吞吐（`tok/s`）；
   - `Agg TPS`：端到端全批完成吞吐（`total_out_tokens / wall_p100`）；
