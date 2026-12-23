@@ -1066,3 +1066,64 @@ def test_mamba_prefill_split_declarative_matrix(
                 < blk.block_hash_num_tokens
                 <= (slot + 1) * spec.block_size
             )
+
+
+def test_subblock_tail_scan_packs_final_chunk_without_deferred_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Mamba block-aligned split leaves a sub-block budget remainder
+    (e.g. 100 - 64 = 36 < block_size=64, mirroring 4096 - 2304 = 1792 < 2304),
+    opt-in VLLM_SCHED_MAMBA_SUBBLOCK_TAIL_SCAN packs behind-head final-chunk
+    short-suffix requests into the remainder while keeping the deferred long
+    request first in FIFO order and out of `deferred_waiting`."""
+    import vllm.envs as envs
+
+    from .utils import create_scheduler
+
+    block_size = 64
+
+    def _build_sched() -> tuple[Scheduler, list[Request]]:
+        sched = create_scheduler(
+            max_num_seqs=8,
+            max_num_batched_tokens=100,
+            enable_prefix_caching=True,
+            block_size=block_size,
+        )
+        sched.need_mamba_block_aligned_split = True
+        sched.mamba_block_size = block_size
+        sched.cache_config.mamba_block_size = block_size
+        req_head = create_requests(
+            num_requests=1, num_tokens=64, max_tokens=2, block_size=block_size
+        )[0]
+        req_head.request_id = "req_head"
+        req_long = create_requests(
+            num_requests=1, num_tokens=200, max_tokens=2, block_size=block_size
+        )[0]
+        req_long.request_id = "req_long"
+        req_short = create_requests(
+            num_requests=1, num_tokens=24, max_tokens=2, block_size=block_size
+        )[0]
+        req_short.request_id = "req_short_tail"
+        reqs = [req_head, req_long, req_short]
+        for r in reqs:
+            sched.add_request(r)
+        return sched, reqs
+
+    # Default (0): strict FCFS stops at req_long (0 < 36 < 64).
+    monkeypatch.setenv("VLLM_SCHED_MAMBA_SUBBLOCK_TAIL_SCAN", "0")
+    assert envs.VLLM_SCHED_MAMBA_SUBBLOCK_TAIL_SCAN == 0
+    sched0, _ = _build_sched()
+    out0 = sched0.schedule()
+    assert out0.num_scheduled_tokens == {"req_head": 64}
+
+    # Opt-in (8): packs req_short_tail (24 <= 36, final chunk) while keeping
+    # req_long at the front of waiting and out of deferred_waiting.
+    monkeypatch.setenv("VLLM_SCHED_MAMBA_SUBBLOCK_TAIL_SCAN", "8")
+    assert envs.VLLM_SCHED_MAMBA_SUBBLOCK_TAIL_SCAN == 8
+    sched1, reqs1 = _build_sched()
+    out1 = sched1.schedule()
+    assert out1.num_scheduled_tokens == {"req_head": 64, "req_short_tail": 24}
+    assert reqs1[1] not in sched1.deferred_waiting
+    assert sched1.prefill_capacity_bound is True
+    assert sched1.waiting.peek_request().request_id == "req_long"
+

@@ -504,6 +504,7 @@ if TYPE_CHECKING:
     VLLM_DP_SYNC_DYNAMIC_SPEC_DEPTH: bool = True
     VLLM_DP_PREFILL_PACE: bool = False
     VLLM_DP_PREFILL_PACE_CONFIG: str = ""
+    VLLM_SCHED_MAMBA_SUBBLOCK_TAIL_SCAN: int = 0
     VLLM_PREFILL_COHORT_SYNC: bool = False
     VLLM_PREFILL_COHORT_CONFIG: str = ""
     VLLM_DP_PIECEWISE_SKEW_MIN_TOKENS: int = 512
@@ -4456,6 +4457,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DP_PREFILL_PACE_CONFIG": lambda: os.environ.get(
         "VLLM_DP_PREFILL_PACE_CONFIG", ""
     ).strip(),
+    # Opt-in bounded lookahead scan when Mamba block-aligned prefill splitting
+    # leaves a sub-block token_budget remainder (0 < budget < mamba_block_size)
+    # that cannot fund a non-final chunk at the queue head. 0 preserves strict
+    # FCFS stop; N > 0 scans up to N non-fitting requests to pack behind-head
+    # final-chunk tails and admit async KV loads without marking deferred_waiting.
+    "VLLM_SCHED_MAMBA_SUBBLOCK_TAIL_SCAN": lambda: int(
+        os.environ.get("VLLM_SCHED_MAMBA_SUBBLOCK_TAIL_SCAN", "0")
+    ),
     # Opt-in equal-completion cohort prefill scheduling + zero-RPC cross-DP
     # finish pacing over existing DP state sync. Eliminates Wave-2 overflow
     # and early-bird TPOT destruction under high-concurrency mixed P+D without

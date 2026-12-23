@@ -194,9 +194,9 @@ def test_pace_peer_async_kv_load_suppresses_solo_escalation():
     [
         # Light short tails on peers -> cap straggler to 2048 (4x reduction).
         ([512, 8192, 1024, 0], 1, 2048, "peer_skew"),
-        # 3 peers at 2048, 1 heavy at 8192 -> match 2048 (0 skew, sum=8192 hits D22 C2!).
+        # 3 peers at 2048, 1 heavy at 8192 -> match 2048 (0 skew, sum=8192).
         ([2048, 8192, 2048, 2048], 1, 2048, "peer_skew"),
-        # 2 ranks at 8192, 2 idle -> both heavy ranks pace symmetrically to 4096 (sum=8192 hits D22 C2!).
+        # 2 ranks at 8192, 2 idle -> both heavy ranks pace symmetrically to 4096.
         ([0, 8192, 0, 8192], 1, 4096, "peer_skew"),
         ([0, 8192, 0, 8192], 3, 4096, "peer_skew"),
         # 3 peers at 4096, 1 heavy at 8192 -> pace to 6144 (sum=18432 hits D22 C2!).
@@ -218,7 +218,7 @@ def test_pace_dp4_skew_matrix_and_c2_preservation(
     assert cap == expected_cap
     assert reason == expected_reason
 
-    # Verify effective global tokens preserve VLLM_HUMMING_MASKED_PREFILL_2CTA (sum >= 6401
+    # Verify effective global tokens preserve HUMMING_MASKED_PREFILL_2CTA (sum >= 6401
     # for E_local=100, prefill_cut=12801) whenever at least 2 ranks have >=2K work.
     if sum(1 for d in demands if d >= 2048) >= 2:
         effective = []
@@ -789,7 +789,7 @@ def test_residual_sjf_adaptive_aged_express_warm_turn_not_blocked_by_multi_chunk
     assert reserved_waiting is True
     assert limits["c1"] == int(8192 * 0.80)
     assert limits["warm"] == 8192 - int(8192 * 0.80)
-    # True multi-chunk cold_wait (> avail=8192) is still blocked by active_multi_chunk==2.
+    # True multi-chunk cold_wait (> avail=8192) stays blocked by active_multi_chunk==2.
     assert limits.get("cold_wait", 0) == 0
 
 
@@ -917,7 +917,7 @@ def test_disagg_prefill_multiconnector_suppresses_false_peer_decode():
     )
     assert dpp.is_disagg_prefill_config(mc_prefill) is True
 
-    # Decode MultiConnector(NixlConnector[kv_consumer] + MooncakeStoreConnector[kv_both])
+    # Decode MultiConnector(Nixl[kv_consumer] + MooncakeStore[kv_both])
     mc_decode = _FakeVllmCfg(
         _FakeKTC(
             "MultiConnector",
@@ -955,7 +955,7 @@ def test_context_kv_weighting_homogeneous_invariance_and_skew_equalization():
     cfg = dpp.parse_dp_prefill_pace_config("ctx_scale=32768")
     assert cfg.context_scale_tokens == 32768
 
-    # 1. Homogeneous 64K 90%-hit across all 4 DP ranks -> stays uncapped (None, "saturated")!
+    # 1. Homogeneous 64K 90%-hit across all 4 DP ranks -> uncapped (None, "saturated")!
     scheds = [_FakeScheduler(dp_rank=r, max_budget=8192) for r in range(4)]
     pacers = [dpp.DPPrefillPacer(s, chunk_unit=2048, config=cfg) for s in scheds]
     for s in scheds:
@@ -1032,4 +1032,54 @@ def test_default_chunk_unit_rounds_up_to_mamba_block_size():
         )
         == 512
     )
+
+
+def test_active_subset_escalate_multi_dp_single_busy_node():
+    # 4-node DP=8 x EP=32 (2 DP ranks per node): Node 0 (ranks 0, 1) has heavy
+    # 9216-token demand while Nodes 1..3 (ranks 2..7) are completely idle with
+    # 0 pending KV loads and 0 decodes.
+    rows = [
+        (9216.0, 0.0, 0.0),
+        (9216.0, 0.0, 0.0),
+        *[(0.0, 0.0, 0.0) for _ in range(6)],
+    ]
+    # Default (subset_esc=0): stays capped at min_tokens=2304 forever.
+    base = dpp.DPPrefillPacePolicy(9216, chunk_unit=2304)
+    for _ in range(5):
+        cap, reason = base.update(rows, dp_rank=0)
+        assert (cap, reason) == (2304, "peer_skew")
+
+    # Opt-in subset_esc=1: caps first 2 steps at 2304, then escalates 4608 -> uncapped,
+    # and snaps back immediately if an idle rank starts a pending KV load or lags.
+    cfg = dpp.parse_dp_prefill_pace_config("subset_esc=1,solo_escalate_steps=2")
+    assert cfg.active_subset_escalate == 1
+    pol0 = dpp.DPPrefillPacePolicy(9216, chunk_unit=2304, config=cfg)
+    pol1 = dpp.DPPrefillPacePolicy(9216, chunk_unit=2304, config=cfg)
+    for _ in range(2):
+        assert pol0.update(rows, dp_rank=0) == (2304, "peer_skew")
+        assert pol1.update(rows, dp_rank=1) == (2304, "peer_skew")
+    assert pol0.update(rows, dp_rank=0) == (4608, "subset_escalate")
+    assert pol1.update(rows, dp_rank=1) == (4608, "subset_escalate")
+    assert pol0.update(rows, dp_rank=0) == (None, "uncapped")
+    assert pol1.update(rows, dp_rank=1) == (None, "uncapped")
+
+    # Snaps back immediately when an idle peer has a pending async KV load.
+    load_rows = [
+        (9216.0, 0.0, 0.0),
+        (9216.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        *[(0.0, 0.0, 0.0) for _ in range(5)],
+    ]
+    assert pol0.update(load_rows, dp_rank=0) == (2304, "peer_skew")
+
+    # Also does NOT escalate when active peer is lagging (2304 vs 9216).
+    lag_rows = [
+        (9216.0, 0.0, 0.0),
+        (2304.0, 0.0, 0.0),
+        *[(0.0, 0.0, 0.0) for _ in range(6)],
+    ]
+    pol_lag = dpp.DPPrefillPacePolicy(9216, chunk_unit=2304, config=cfg)
+    for _ in range(5):
+        assert pol_lag.update(lag_rows, dp_rank=0) == (2304, "peer_skew")
+
 

@@ -1888,6 +1888,20 @@ class Scheduler(SchedulerInterface):
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
+            def defer_subblock_request(from_queue: RequestQueue) -> None:
+                request_to_defer = from_queue.pop_request()
+                if self._holds_kv_blocks(request_to_defer):
+                    step_skipped_kv_holding.appendleft(request_to_defer)
+                elif from_queue is self.async_kv_waiting:
+                    step_skipped_async_kv.appendleft(request_to_defer)
+                else:
+                    step_skipped_waiting.appendleft(request_to_defer)
+
+            mamba_subblock_scan_limit = max(
+                0, envs.VLLM_SCHED_MAMBA_SUBBLOCK_TAIL_SCAN
+            )
+            mamba_subblock_scans = 0
+
             max_async_kv_loads = (
                 self.scheduler_config.max_async_kv_loads_per_step or float("inf")
             )
@@ -2338,6 +2352,7 @@ class Scheduler(SchedulerInterface):
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
+                    prev_replay_start = request.replay_start
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         sync_boundary_replay_end = (
@@ -2526,6 +2541,23 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
+                            if did_prefix_cache_lookup:
+                                request.replay_start = prev_replay_start
+                            if mamba_subblock_scans < mamba_subblock_scan_limit:
+                                mamba_subblock_scans += 1
+                                defer_subblock_request(request_queue)
+                                continue
+                            if mamba_subblock_scan_limit > 0:
+                                if request_queue is self.async_kv_waiting:
+                                    take_async_kv = False
+                                    continue
+                                if (
+                                    take_async_kv
+                                    and self.scheduler_config.max_num_inflight_kv_loads
+                                    and self._pause_state == PauseState.UNPAUSED
+                                ):
+                                    skip_prefill_admissions = True
+                                    continue
                             break
                         if (
                             pad_spec_decode
