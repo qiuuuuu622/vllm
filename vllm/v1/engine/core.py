@@ -1723,7 +1723,7 @@ class EngineCoreProc(EngineCore):
             # Only publish request queue stats to coordinator for "internal"
             # and "hybrid" LB modes.
             self.publish_dp_lb_stats = internal_dp_balancing
-            self.last_counts = (0, 0)
+            self.last_counts = (0, 0, 0)
 
             self.addresses = addresses
             self.process_input_queue_block = True
@@ -2244,10 +2244,16 @@ class EngineCoreProc(EngineCore):
 
         # Publish our request counts (if they've changed).
         counts = self.scheduler.get_request_counts()
-        if counts != self.last_counts:
-            self.last_counts = counts
+        pending_toks = self.scheduler.get_pending_prefill_tokens()
+        max_bt = max(1, self.vllm_config.scheduler_config.max_num_batched_tokens)
+        pending_waves = (pending_toks + max_bt - 1) // max_bt
+        key = (*counts, pending_waves)
+        if key != self.last_counts:
+            self.last_counts = key
             stats = SchedulerStats(
-                *counts, kv_cache_usage=self.scheduler.get_kv_cache_usage()
+                *counts,
+                kv_cache_usage=self.scheduler.get_kv_cache_usage(),
+                num_pending_prefill_tokens=pending_toks,
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
@@ -3230,11 +3236,16 @@ class DPEngineCoreProc(EngineCoreProc):
         # Publish our request counts (if they've changed), stamped with the
         # lockstep-synchronized step counter and wave number.
         counts = self.scheduler.get_request_counts()
-        if counts != self.last_counts:
-            self.last_counts = counts
+        pending_toks = self.scheduler.get_pending_prefill_tokens()
+        max_bt = max(1, self.vllm_config.scheduler_config.max_num_batched_tokens)
+        pending_waves = (pending_toks + max_bt - 1) // max_bt
+        key = (*counts, pending_waves)
+        if key != self.last_counts:
+            self.last_counts = key
             stats = SchedulerStats(
                 *counts,
                 kv_cache_usage=self.scheduler.get_kv_cache_usage(),
+                num_pending_prefill_tokens=pending_toks,
                 step_counter=self.step_counter,
                 current_wave=self.current_wave,
             )

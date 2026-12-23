@@ -1575,11 +1575,14 @@ class DPAsyncMPClient(AsyncMPClient):
             on_cores_started,
         )
 
-        # List of [waiting, running, kv_cache_usage] per engine.
+        # List of [waiting, running, kv_cache_usage, pending_prefill_tokens] per engine.
         # Used only by DPLBAsyncMPClient subclass.
         self.lb_engines: list[list[int | float]] = [
-            [0, 0, 0.0] for _ in self.core_engines
+            [0, 0, 0.0, 0] for _ in self.core_engines
         ]
+        self._lb_prefill_chunk_tokens: int = max(
+            1, int(vllm_config.scheduler_config.max_num_batched_tokens)
+        )
 
         self.eep_scaling_cache: ElasticScalingCache | None = None
 
@@ -1640,7 +1643,7 @@ class DPAsyncMPClient(AsyncMPClient):
                             self.engine_ranks_managed = list(range(dp_size))
                             if len(self.lb_engines) < new_engine_count:
                                 self.lb_engines += [
-                                    [0, 0, 0.0]
+                                    [0, 0, 0.0, 0]
                                     for _ in range(
                                         new_engine_count - len(self.lb_engines)
                                     )
@@ -1849,7 +1852,9 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                 # Start from client_index to help with balancing when engines
                 # are empty.
                 idx = (self.eng_start_index + i) % num_engines
-                waiting, running, kv_cache_usage = current_counts[idx]
+                entry = current_counts[idx]
+                waiting, running, kv_cache_usage = entry[0], entry[1], entry[2]
+                pending_prefill_tokens = entry[3] if len(entry) > 3 else 0
                 # Estimate engine load as the greater of the coordinator's
                 # latest (waiting + running) snapshot and this client's own
                 # in-flight count (scaled by the number of clients). The
@@ -1867,6 +1872,13 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                     # the penalty stays off, preserving exact round-robin.
                     # Ramps from 0 at <=50% usage to 3x waiting at 100%.
                     score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
+                if pending_prefill_tokens > 0:
+                    # Token-Aware DP LB: add remaining post-prefix-cache prefill
+                    # chunk waves so incoming requests avoid piling onto a rank
+                    # chewing through a 64K-128K cold prefill.
+                    score += pending_prefill_tokens / float(
+                        self._lb_prefill_chunk_tokens
+                    )
                 if score < min_score:
                     min_score = score
                     eng_index = idx

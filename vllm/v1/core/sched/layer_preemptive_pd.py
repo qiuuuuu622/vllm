@@ -18,9 +18,9 @@ Architecture (Phase 3):
      `sync_dp_state` and run the exact same deterministic `update(rows)`.
    - Gate 1 (Cross-DP Admission at `s == 0`): reuses `dp_prefill_hold._Cost3D`
      (`extra_ms(M, S) = F + a*M + b*S`) + Online Ski-Rental in `req*ms` units to
-     coalesce skewed single-rank arrivals for up to `_MAX_SKI_HOLD_STEPS` pure
-     CG Decode steps, while releasing immediately (`buy_cost == 0`) under
-     balanced full load.
+     coalesce skewed arrivals up to the physical anti-starvation ceiling
+     `dp_size * T_full`, guarded by work-conserving `no_local_decode`, while
+     releasing immediately (`buy_cost == 0`) under balanced full load.
    - Gate 2 (Super-Step Quantum DRR for `(s, e)`): unfolds vLLM's unified step
      temporally into `1 CG Decode pass + 1 Prefill quantum` with intrinsic
      per-Decode budget:
@@ -31,6 +31,7 @@ Architecture (Phase 3):
 from __future__ import annotations
 
 import math
+import time
 from collections import deque
 from collections.abc import Iterable, Sequence, Sized
 from dataclasses import dataclass
@@ -92,8 +93,8 @@ _MAX_VALID_STEP_MS = 10_000.0
 _SPAN_FIT_TOLERANCE = 1.05
 _MIN_SLICE_DEC_FRAC = 0.75
 _TAIL_MERGE_FRAC = 0.92
-_MAX_SKI_HOLD_STEPS = 3
 _MAX_QUEUE_SCAN = 128
+_LPD_LOG_INTERVAL_S = 15.0
 
 
 @dataclass(frozen=True)
@@ -136,6 +137,8 @@ class FiberPDPolicy:
         # Gate 1: Cross-DP Ski-Rental admission state (in req * ms).
         self._ski_rent_req_ms: float = 0.0
         self._ski_held_steps: int = 0
+        self._ski_peak_ranks: int = 0
+        self._ski_stagnant_steps: int = 0
 
         # Gate 2: Super-Step Quantum Deficit Round-Robin state (in ms).
         self._deficit_ms: float = 0.0
@@ -146,6 +149,8 @@ class FiberPDPolicy:
     def reset_idle(self) -> None:
         self._ski_rent_req_ms = 0.0
         self._ski_held_steps = 0
+        self._ski_peak_ranks = 0
+        self._ski_stagnant_steps = 0
         self._deficit_ms = 0.0
         self._last_mode = LayerPDStepMode.UNRESTRICTED
         self._last_slice = None
@@ -207,6 +212,10 @@ class FiberPDPolicy:
         # Prefill slice or full-model prefill completed.
         max_tok = max(r.done_tokens for r in rows)
         sum_tok = sum(r.done_tokens for r in rows)
+        if max_tok <= 0.0:
+            # No rank executed prefill tokens (e.g. KV-blocked prefill while
+            # idle ranks free-rode Decode): do not pollute prefill timers.
+            return
         enc_layers = max(int(round(r.done_enc_layers)) for r in kind_rows)
         has_tail = kind == DoneStepKind.PREFILL_WITH_TAIL
 
@@ -249,7 +258,11 @@ class FiberPDPolicy:
                 + (self._tail_ms if has_tail and self._tail_ms > 0 else 0.0),
             )
             full_equiv_ms = dur_ms * (t_full_est / est_this)
-            self._cost3d.update(max_tok / 1e3, sum_tok / 1e3, full_equiv_ms)
+            # Marginal straggler delay above a pure Decode step (matches
+            # dp_prefill_hold._Cost3D and reflects Cut 2 free-riding Decode
+            # on idle ranks during full-layer passes).
+            extra_ms = max(0.0, full_equiv_ms - self._t_dec_ms)
+            self._cost3d.update(max_tok / 1e3, sum_tok / 1e3, extra_ms)
 
     def _should_hold_for_dp_coalescing(
         self, rows: list[_FiberRankRow], total_decode: float, total_prefill: float
@@ -259,7 +272,19 @@ class FiberPDPolicy:
             return False
         if self._t_dec_ms <= 0.0 or self._cost3d.w < 2.0:
             return False
-        if self._ski_held_steps >= _MAX_SKI_HOLD_STEPS:
+
+        # Work-conserving guard: never hold if a rank with ready Prefill has
+        # zero local Decode work to keep its GPU busy during the hold.
+        if any(r.ready_decodes <= 0.0 and r.ready_tokens > 0.0 for r in rows):
+            return False
+
+        # Zero-magic-knob physical anti-starvation ceiling: one full-cluster
+        # coalescing cycle `dp_size * T_full` caps orphan tail-drain holds
+        # while allowing steady traffic to coalesce 6-8/8 ranks naturally.
+        t_full = self.estimate_full_ms()
+        if t_full > 0.0 and (self._ski_held_steps * self._t_dec_ms) >= (
+            float(self.dp_size) * t_full
+        ):
             return False
 
         m_ktok = max(r.ready_tokens for r in rows) / 1e3
@@ -270,6 +295,15 @@ class FiberPDPolicy:
         # If every DP rank already has prefill work queued, holding saves nothing.
         active_prefill_ranks = sum(1 for r in rows if r.ready_tokens > 0.0)
         if active_prefill_ranks >= self.dp_size:
+            return False
+
+        # Zero-magic-knob arrival-stagnation early release: if no additional DP
+        # rank joins for `1 * T_full`, we are in tail-drain or sparse-arrival
+        # regime; release promptly instead of starving tail latency.
+        if active_prefill_ranks > self._ski_peak_ranks:
+            self._ski_peak_ranks = active_prefill_ranks
+            self._ski_stagnant_steps = 0
+        if t_full > 0.0 and (self._ski_stagnant_steps * self._t_dec_ms) >= t_full:
             return False
 
         cluster_cap_ktok = (self.dp_size * self._effective_budget) / 1e3
@@ -364,6 +398,8 @@ class FiberPDPolicy:
         if not has_prefill_work:
             self._ski_rent_req_ms = 0.0
             self._ski_held_steps = 0
+            self._ski_peak_ranks = 0
+            self._ski_stagnant_steps = 0
             self._deficit_ms = 0.0
             mode = (
                 LayerPDStepMode.DECODE_ONLY
@@ -376,6 +412,8 @@ class FiberPDPolicy:
         if total_decode <= 0.0:
             self._ski_rent_req_ms = 0.0
             self._ski_held_steps = 0
+            self._ski_peak_ranks = 0
+            self._ski_stagnant_steps = 0
             self._deficit_ms = 0.0
             if global_cursor > 0:
                 span = (global_cursor, self.config.num_layers)
@@ -408,11 +446,28 @@ class FiberPDPolicy:
         ):
             self._ski_rent_req_ms += total_prefill * t_dec
             self._ski_held_steps += 1
+            self._ski_stagnant_steps += 1
             self._last_mode, self._last_slice = LayerPDStepMode.DECODE_ONLY, None
             return LayerPDStepMode.DECODE_ONLY, None
 
         self._ski_rent_req_ms = 0.0
         self._ski_held_steps = 0
+        self._ski_peak_ranks = 0
+        self._ski_stagnant_steps = 0
+
+        # Work-conserving full-layer fast path: in un-sliced mode (`cuts == ()`),
+        # if a rank with ready Prefill has zero local Decode work, launch full
+        # `(0, L)` immediately so it never sits idle (while peer Decode ranks
+        # free-ride via Cut 2).
+        if (
+            not self.config.cuts
+            and global_cursor == 0
+            and any(r.ready_decodes <= 0.0 and r.ready_tokens > 0.0 for r in parsed)
+        ):
+            self._deficit_ms = 0.0
+            span = (0, self.config.num_layers)
+            self._last_mode, self._last_slice = LayerPDStepMode.PREFILL_SLICE, span
+            return LayerPDStepMode.PREFILL_SLICE, span
 
         # Gate 2: Super-Step Quantum DRR span selection.
         span = self._choose_slice_span(global_cursor, self._deficit_ms)
@@ -429,9 +484,16 @@ class FiberPDPolicy:
 class LayerPreemptivePDCoordinator:
     """Per-rank Scheduler coordinator driving `PrefillFiber` and `FiberPDPolicy`."""
 
-    def __init__(self, config: LayerPreemptivePDConfig, *, dp_size: int) -> None:
+    def __init__(
+        self,
+        config: LayerPreemptivePDConfig,
+        *,
+        dp_size: int,
+        dp_rank: int = 0,
+    ) -> None:
         self.config = config
         self.dp_size = max(1, int(dp_size))
+        self.dp_rank = int(dp_rank)
         self.uses_dp_sync = self.dp_size > 1
         self._last_cut = config.cuts[-1] if config.cuts else config.num_layers
         self.policy = FiberPDPolicy(config, dp_size=self.dp_size)
@@ -455,10 +517,16 @@ class LayerPreemptivePDCoordinator:
         self._in_flight_finals: deque[tuple[SchedulerOutput, set[str]]] = deque()
         self._deferred_aborts: list[tuple[list[str], Any]] = []
 
-        # Diagnostics counters.
+        # Diagnostics counters (periodic summary logged on DP rank 0).
         self.total_prefill_slices: int = 0
         self.total_full_prefill_turns: int = 0
         self.total_decode_turns: int = 0
+        self.total_ski_hold_steps: int = 0
+        self.total_prefill_start_turns: int = 0
+        self.total_prefill_start_active_ranks: int = 0
+        self.total_freeride_rank_slots: int = 0
+        self._last_log_ts: float = time.monotonic()
+        self._last_log_events: int = 0
 
     @property
     def num_layers(self) -> int:
@@ -576,15 +644,66 @@ class LayerPreemptivePDCoordinator:
     def on_dp_sync(
         self, rows: Sequence[Sequence[float]], *, idle: bool = False
     ) -> None:
+        prev_ski_steps = self.policy._ski_held_steps
         mode, span = self.policy.update(rows, idle=idle)
         self.next_mode = mode
         self.next_layer_slice = span
         if mode == LayerPDStepMode.DECODE_ONLY:
             self.total_decode_turns += 1
+            if self.policy._ski_held_steps > prev_ski_steps:
+                self.total_ski_hold_steps += 1
         elif mode == LayerPDStepMode.PREFILL_SLICE:
             self.total_prefill_slices += 1
-            if span is not None and span[0] == 0 and span[1] >= self.config.num_layers:
-                self.total_full_prefill_turns += 1
+            if span is not None and span[0] == 0:
+                self.total_prefill_start_turns += 1
+                active_ranks = sum(
+                    1 for r in rows if len(r) == LAYER_PD_ROW_SIZE and r[4] > 0.0
+                )
+                self.total_prefill_start_active_ranks += active_ranks
+                if span[1] >= self.config.num_layers:
+                    self.total_full_prefill_turns += 1
+                    self.total_freeride_rank_slots += sum(
+                        1
+                        for r in rows
+                        if len(r) == LAYER_PD_ROW_SIZE
+                        and r[4] <= 0.0
+                        and r[6] > 0.0
+                    )
+        if self.dp_rank == 0:
+            now = time.monotonic()
+            total_events = self.total_decode_turns + self.total_prefill_slices
+            if (
+                total_events > self._last_log_events
+                and (now - self._last_log_ts) >= _LPD_LOG_INTERVAL_S
+            ):
+                self._last_log_ts = now
+                self._last_log_events = total_events
+                avg_active = (
+                    self.total_prefill_start_active_ranks
+                    / float(self.total_prefill_start_turns)
+                    if self.total_prefill_start_turns > 0
+                    else 0.0
+                )
+                c = self.policy._cost3d
+                logger.info(
+                    "[LPD DP0] dec=%d ski_holds=%d pref_slices=%d full_pref=%d "
+                    "start_turns=%d avg_active_ranks=%.2f/%d freeride_ranks=%d "
+                    "T_dec=%.1fms T_full=%.1fms Cost3D=(F=%.1f a=%.1f b=%.1f w=%.0f)",
+                    self.total_decode_turns,
+                    self.total_ski_hold_steps,
+                    self.total_prefill_slices,
+                    self.total_full_prefill_turns,
+                    self.total_prefill_start_turns,
+                    avg_active,
+                    self.dp_size,
+                    self.total_freeride_rank_slots,
+                    self.policy._t_dec_ms,
+                    self.policy.estimate_full_ms(),
+                    c.f,
+                    c.a,
+                    c.b,
+                    c.w,
+                )
 
     def on_new_prefill_slice_scheduled(
         self, orig_output: SchedulerOutput, layer_slice: tuple[int, int]

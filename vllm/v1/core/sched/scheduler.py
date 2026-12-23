@@ -673,12 +673,18 @@ class Scheduler(SchedulerInterface):
         if envs.VLLM_LAYER_PREEMPTIVE_PD:
             hf_tc = vllm_config.model_config.hf_text_config
             num_hidden_layers = int(getattr(hf_tc, "num_hidden_layers", 0) or 0)
-            cuts = resolve_safe_layer_cuts(
-                hf_tc, envs.VLLM_LAYER_PREEMPTIVE_PD_CUTS
+            raw_cuts = envs.VLLM_LAYER_PREEMPTIVE_PD_CUTS.strip().lower()
+            full_layer_only = raw_cuts in ("none", "off", "0", "full")
+            cuts = (
+                ()
+                if full_layer_only
+                else resolve_safe_layer_cuts(
+                    hf_tc, envs.VLLM_LAYER_PREEMPTIVE_PD_CUTS
+                )
             )
             if (
                 num_hidden_layers > 1
-                and cuts
+                and (cuts or full_layer_only)
                 and vllm_config.parallel_config.pipeline_parallel_size == 1
             ):
                 lpd_cfg = LayerPreemptivePDConfig(
@@ -690,6 +696,7 @@ class Scheduler(SchedulerInterface):
                 self.layer_preemptive_pd = LayerPreemptivePDCoordinator(
                     lpd_cfg,
                     dp_size=vllm_config.parallel_config.data_parallel_size,
+                    dp_rank=vllm_config.parallel_config.data_parallel_rank,
                 )
                 logger.info_once(
                     "vLLM-native PrefillFiber P/D enabled (VLLM_LAYER_PREEMPTIVE_PD=1): "
@@ -1337,9 +1344,19 @@ class Scheduler(SchedulerInterface):
                     if lpd.has_paused_prefill:
                         return lpd.on_resume_slice_scheduled((slice_s, slice_e))
                     return SchedulerOutput.make_empty()
-                lpd_prefill_only = True
+                is_full_layer_span = slice_s == 0 and slice_e >= lpd.num_layers
+                local_has_prefill = any(
+                    r.is_prefill_chunk and (r.request_id not in lpd_protected)
+                    for r in self.running
+                ) or any(
+                    r.request_id not in lpd_protected for r in self.waiting
+                )
+                # Cut 2: On un-sliced full-model (0, L) Prefill turns, ranks
+                # with zero local Prefill free-ride their ready Decode requests
+                # instead of running 0-token dummy lockstep passes.
+                lpd_prefill_only = not (is_full_layer_span and not local_has_prefill)
                 lpd_new_slice = (slice_s, slice_e)
-                if lpd.config.max_prefill_tokens > 0:
+                if lpd_prefill_only and lpd.config.max_prefill_tokens > 0:
                     token_budget = min(token_budget, lpd.config.max_prefill_tokens)
             elif lpd.next_mode == LayerPDStepMode.DECODE_ONLY:
                 lpd_decode_only = True
@@ -3121,7 +3138,9 @@ class Scheduler(SchedulerInterface):
                 lpd.record_scheduled_step(
                     LayerPDStepMode.PREFILL_SLICE,
                     lpd_new_slice,
-                    prefill_tokens=total_num_scheduled_tokens,
+                    prefill_tokens=(
+                        total_num_scheduled_tokens if lpd_prefill_only else 0
+                    ),
                 )
             elif lpd_decode_only:
                 lpd.record_scheduled_step(LayerPDStepMode.DECODE_ONLY, None)
@@ -4795,6 +4814,16 @@ class Scheduler(SchedulerInterface):
 
             sched_spec_tokens[req_id] = spec_token_ids
 
+    def get_pending_prefill_tokens(self) -> int:
+        """Exact post-prefix-cache uncomputed prefill tokens in running chunks."""
+        total = 0
+        for req in self.running:
+            if req.is_prefill_chunk:
+                rem = req.num_tokens - req.num_computed_tokens
+                if rem > 0:
+                    total += rem
+        return total
+
     def get_request_counts(self) -> tuple[int, int]:
         """Returns (num_running_reqs, num_waiting_reqs)."""
         return len(self.running), (
@@ -5406,6 +5435,7 @@ class Scheduler(SchedulerInterface):
             num_preempted_reqs=num_preempted_reqs,
             num_kv_fetch_reqs_by_stage=self._kv_fetch_counts.copy(),
             kv_cache_usage=self.kv_cache_manager.usage,
+            num_pending_prefill_tokens=self.get_pending_prefill_tokens(),
             prefix_cache_stats=prefix_cache_stats,
             connector_prefix_cache_stats=connector_prefix_cache_stats,
             kv_cache_eviction_events=eviction_events,
