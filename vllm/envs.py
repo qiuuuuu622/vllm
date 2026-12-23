@@ -330,6 +330,8 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_B300_PROJ_CUBLAS_MIN_ROWS: int = 0
     VLLM_KIMI_K3_B300_PROJ_SPLITK_EXACT_SMEM: bool = False
     VLLM_KIMI_K3_B300_PROJ_SPLITK_POLICY: str = ""
+    VLLM_KIMI_K3_B300_WIDE_RESIDUAL_AR_FUSION: bool = False
+    VLLM_KIMI_K3_B300_DSA_DCP_CHAIN_FUSION: bool = False
     VLLM_HUMMING_PREFILL_2CTA_MIN_M: int = 4097
     VLLM_SM120_DCP_COALESCED_QGATHER: bool = False
     VLLM_SM120_DCP_V_FIRST_AGRS: bool = False
@@ -2867,6 +2869,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # mma_n), or "2cta" (exact-SMEM <= 112 KiB 2-CTA/SM single-wave residency).
     "VLLM_KIMI_K3_B300_PROJ_SPLITK_POLICY": lambda: (
         os.getenv("VLLM_KIMI_K3_B300_PROJ_SPLITK_POLICY", "").strip().lower()
+    ),
+    # Opt-in B300 (SM100/103) FP32-exact wide residual AllReduce fusion across
+    # M=65..768: fuses SpecializedDecode.run_wide() vocab-parallel embedding +
+    # Layer-0 Pre-Attn WideAttnRes and dense KimiMLP down_proj + next-layer
+    # WideAttnRes onto 148-CTA TwoShot (parity 2, zero extra multicast objects),
+    # and fuses wide DSpark drafter embedding + first RMSNorm via
+    # PreparedEmbedding + fused_allreduce_rms_norm.
+    "VLLM_KIMI_K3_B300_WIDE_RESIDUAL_AR_FUSION": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_WIDE_RESIDUAL_AR_FUSION", "0").strip().lower()
+        in ("true", "1", "yes", "on")
+    ),
+    # Opt-in B300 (SM100/103) K3.1 DSA DCP=8 chain fusion: (1) unified 144-CTA
+    # preprojected DcpValue push+merge eliminating the 96-push / 48-merge split,
+    # (2) 2-row/CTA SM-wide QueryNorm + fused IndexFrontMma(normalized=True)
+    # under SplitQuery ("fork"/"wait"), and (3) zero dead -1 tail-pad stores +
+    # PDL dependent launch in exchange_merge_digits for DsMla96Decode.
+    "VLLM_KIMI_K3_B300_DSA_DCP_CHAIN_FUSION": lambda: (
+        os.getenv("VLLM_KIMI_K3_B300_DSA_DCP_CHAIN_FUSION", "0").strip().lower()
+        in ("true", "1", "yes", "on")
     ),
     # Opt-in minimum M cutoff for SM120 Humming 2-CTA/SM prefill kernel
     # (48x256x128 c=2) when VLLM_HUMMING_MASKED_PREFILL_2CTA=1 and E <= 32.

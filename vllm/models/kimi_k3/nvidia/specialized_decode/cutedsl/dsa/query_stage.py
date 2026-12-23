@@ -28,7 +28,7 @@ from ..mla.query_wide import MlaAbsorb, MlaQuant, absorb_bmm, fi_heads, split_qu
 from .front import IndexFront
 from .front_mma import IndexFrontMma
 from .index import DIM, HEADS, DsaIndex
-from .overlap import QueryNorm, QueryWait
+from .overlap import QueryNorm, QueryWait, query_norm_rows_per_cta
 
 QUERY_HEADS = 64  # FlashMLA sparse FP8 decode reads 64 or 128 query heads
 
@@ -230,11 +230,20 @@ def q_rows_buffer(device, rows, columns):
     return torch.empty((rows, columns), dtype=torch.bfloat16, device=device)
 
 
-@cache
-def compile_norm(batch, heads, pitch):
+def compile_norm(batch, heads, pitch, rows_per_cta=None):
     """QueryNorm of one batch of rows (shared by every DSA layer: no state)."""
+    resolved = (
+        query_norm_rows_per_cta(heads, batch)
+        if rows_per_cta is None
+        else int(rows_per_cta)
+    )
+    return _compile_norm_cached(batch, heads, pitch, resolved)
+
+
+@cache
+def _compile_norm_cached(batch, heads, pitch, rows_per_cta):
     return cute.compile(
-        QueryNorm(heads, batch),
+        QueryNorm(heads, batch, rows_per_cta=rows_per_cta),
         fake((batch, pitch), (pitch, 1)),
         fake((1536,), (1,)),
         fake((batch, 1536), (1536, 1)),

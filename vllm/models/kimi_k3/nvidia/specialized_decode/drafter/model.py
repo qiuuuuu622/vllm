@@ -231,6 +231,7 @@ def after_loading(model) -> None:
         device = next(model.parameters()).device
         reserved = reserve_cake_workspace(device, **shape)
     comm, dcp = install_collectives(model)
+    _prewarm_draft_zero_residual(model.model)
     init_logger(__name__).info_once(
         "Specialized DSpark drafter: %d linears on DraftGemm, CAKE workspace %.0f MiB, "
         "collectives %s, DCP attention %s",
@@ -308,6 +309,51 @@ def _build_dcp(backbone):
     return dcp
 
 
+def _wide_draft_embed_ar_fusion_enabled() -> bool:
+    """Fail-closed SM100/SM103 gate for wide drafter embedding + RMSNorm fusion."""
+    import vllm.envs as envs
+    from vllm.distributed import get_tensor_model_parallel_world_size
+    from vllm.platforms import current_platform
+
+    return bool(
+        envs.VLLM_KIMI_K3_B300_WIDE_RESIDUAL_AR_FUSION
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+        and get_tensor_model_parallel_world_size() > 1
+    )
+
+
+def _prewarm_draft_zero_residual(backbone) -> None:
+    """Pre-allocate `fused_allreduce_rms_norm`'s read-only zero residual in
+    eager load time so CUDA Graph capture never trips the eager-only assert."""
+    if not _wide_draft_embed_ar_fusion_enabled():
+        return
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.distributed import get_tensor_model_parallel_world_size
+    from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+        _can_use_flashinfer,
+    )
+    from vllm.models.common.ops.fused_allreduce_rms_norm import _zero_residual
+
+    try:
+        param = next(backbone.parameters())
+    except StopIteration:
+        return
+    if param.device.type != "cuda":
+        return
+    hidden = int(getattr(backbone.config, "hidden_size", 7168))
+    cfg = get_current_vllm_config_or_none()
+    sched_max = (
+        int(cfg.scheduler_config.max_num_batched_tokens)
+        if cfg is not None and getattr(cfg, "scheduler_config", None) is not None
+        else 1024
+    )
+    sample = torch.empty((1, hidden), dtype=torch.bfloat16, device=param.device)
+    ok, fi_max = _can_use_flashinfer(sample, get_tensor_model_parallel_world_size())
+    max_toks = max(sched_max, fi_max if ok else 0, 1024)
+    _zero_residual(sample, max_toks)
+
+
 def _prepared_embedding(backbone, tp):
     """The vocab-parallel embedding's local lookup (`cutedsl.common.embedding`,
     zero rows for ids another rank owns) whose all-reduce `forward` fuses with
@@ -378,6 +424,24 @@ def forward(backbone, comm, dcp, embed, input_ids, positions, inputs_embeds):
         out = comm.ar_norm(partial, None, first_norm, 0)
         assert out is not None, (tuple(partial.shape), partial.dtype)  # BF16 checked
         hidden, residual = out
+    elif (
+        inputs_embeds is None
+        and embed is not None
+        and input_ids.ndim == 1
+        and input_ids.is_contiguous()
+        and input_ids.dtype in embed.kernels
+        and first_norm.weight.dtype == torch.bfloat16
+        and _wide_draft_embed_ar_fusion_enabled()
+    ):
+        partial = torch.empty(
+            (rows, embed.weight.shape[1]),
+            dtype=embed.weight.dtype,
+            device=input_ids.device,
+        )
+        embed.kernels[input_ids.dtype](
+            input_ids, embed.weight, partial, embed.start, embed.vocab
+        )
+        hidden, residual = fused_allreduce_rms_norm(partial, None, first_norm)
     else:
         if inputs_embeds is None:
             inputs_embeds = backbone.embed_input_ids(input_ids)

@@ -357,12 +357,15 @@ def build_merge(
     use_pdl: bool | None = None,
     interleave: int = 1,
     fast_rescue: bool = False,
+    skip_pad_fill: bool = False,
 ):
     """`ExchangeMerge` of `rows` rows (see the module docstring); `digits`:
     its "digits" first round (`merge_select`); `settle_all`: that round re-polls a
     lane's pairs together (`merge_settle_all`); `use_pdl`: launch with PDL
     (`merge_use_pdl(rows)` when omitted); `fast_rescue`: 16B-vectorized
-    4096-token-chunk `push_local_topk` and pipelined post-plane LL reloads."""
+    4096-token-chunk `push_local_topk` and pipelined post-plane LL reloads;
+    `skip_pad_fill`: omit `-1` tail stores past `valid_out[row]` and trigger PDL
+    dependents when `DsMla96Decode` consumes `valid_out`-bounded rows."""
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import kernels as stock
 
     from .indexer import low_digit, shared_add, shared_or, warp_inclusive
@@ -371,6 +374,7 @@ def build_merge(
         use_pdl = merge_use_pdl(rows)
     use_pdl = bool(use_pdl)
     fast_rescue = bool(fast_rescue)
+    skip_pad = bool(digits and skip_pad_fill and not emit_ids)
 
     assert world <= 16 and local_topk < topk and block_size > 0
     assert interleave >= 1 and (interleave == 1 or block_size % interleave == 0), (
@@ -1213,8 +1217,9 @@ def build_merge(
             info[6] = Int32(0)
             info[7] = Int32(0)
             info[12] = Int32(0)
-        for i in cutlass.range(Int32(n) + tid, rows_out.shape[1], tb, unroll=1):
-            rows_out[row, i] = Int32(-1)
+        if cutlass.const_expr(not skip_pad):
+            for i in cutlass.range(Int32(n) + tid, rows_out.shape[1], tb, unroll=1):
+                rows_out[row, i] = Int32(-1)
         cute.arch.sync_threads()
 
         if cutlass.const_expr(settle_all_pairs):
@@ -1514,13 +1519,14 @@ def build_merge(
                             rows_out[row, Int32(pos)] = page * stride_rows + offs[k]
                     for e in cutlass.range_constexpr(2):
                         run += popc(bits[2 * m + e])
-                for i in cutlass.range(
-                    Int32(total_own) + sub * Int32(_WARP) + lane,
-                    Int32(n),
-                    warps_per_rank * _WARP,
-                    unroll=1,
-                ):
-                    rows_out[row, i] = Int32(-1)
+                if cutlass.const_expr(not skip_pad):
+                    for i in cutlass.range(
+                        Int32(total_own) + sub * Int32(_WARP) + lane,
+                        Int32(n),
+                        warps_per_rank * _WARP,
+                        unroll=1,
+                    ):
+                        rows_out[row, i] = Int32(-1)
                 if sub == Int32(0) and lane == Int32(0):
                     valid_out[row] = Int32(total_own)
 
@@ -1569,6 +1575,8 @@ def build_merge(
                 rows_out, valid_out, dcp_rank, stride_rows, seq2, logits, row_ends,
                 peer_recv, peer_flags, max_rows, rescue_recv, flags,
             )  # fmt: skip
+        if cutlass.const_expr(skip_pad):
+            cute.arch.griddepcontrol_launch_dependents()
 
     merge_kernel = exchange_merge_digits if digits else device_kernel
 
@@ -1610,7 +1618,7 @@ def build_merge(
 def compile_merge(
     rows, topk, local_topk, world, block_size, emit_ids, device, digits=False,
     settle_all=False, use_pdl: bool | None = None, interleave: int = 1,
-    fast_rescue: bool = False,
+    fast_rescue: bool = False, skip_pad_fill: bool = False,
 ):  # fmt: skip
     """The compiled `ExchangeMerge` of `rows` rows (shared by every layer)."""
     args = rows, topk, local_topk, world, block_size, emit_ids
@@ -1623,6 +1631,7 @@ def compile_merge(
         use_pdl=use_pdl,
         interleave=interleave,
         fast_rescue=fast_rescue,
+        skip_pad_fill=skip_pad_fill,
     )
     i32 = torch.int32
     vec, mat = dynamic_fake(1, i32), dynamic_fake(2, i32)
@@ -1665,6 +1674,7 @@ class ExchangeMerge:
         emit_ids=False,
         interleave: int = 1,
         producer_ctas: int | None = None,
+        skip_pad_fill: bool = False,
     ):
         assert rows <= exchange.rows and rows <= workspace.max_rows
         assert (workspace.topk, workspace.local_topk) == (topk, exchange.local_topk)
@@ -1677,9 +1687,11 @@ class ExchangeMerge:
         settle_all = merge_settle_all(rows, exchange.world, digits)
         use_pdl = merge_use_pdl(rows, producer_ctas=producer_ctas)
         fast_rescue = merge_fast_rescue()
+        effective_skip_pad = bool(digits and skip_pad_fill and not emit_ids)
         self.settle_all = settle_all
         self.use_pdl = use_pdl
         self.fast_rescue = fast_rescue
+        self.skip_pad_fill = effective_skip_pad
         self.kernel = compile_merge(
             *args,
             exchange.recv.device.index,
@@ -1688,6 +1700,7 @@ class ExchangeMerge:
             use_pdl,
             interleave,
             fast_rescue,
+            effective_skip_pad,
         )
         self.emit_ids = emit_ids
 

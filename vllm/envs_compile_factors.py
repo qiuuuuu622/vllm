@@ -489,6 +489,12 @@ COMPILE_FACTORS: dict[str, str] = {
     "DecodeProjection SplitKGemm exact dynamic SMEM launch sizing.",
     "VLLM_KIMI_K3_B300_PROJ_SPLITK_POLICY": "Opt-in B300 Kimi-K3 "
     "DecodeProjection SplitKGemm tactic policy override (deep/splitk4/2cta).",
+    "VLLM_KIMI_K3_B300_WIDE_RESIDUAL_AR_FUSION": "Opt-in B300 Kimi-K3 "
+    "FP32-exact wide embedding/dense-MLP TwoShot + WideAttnRes and DSpark "
+    "drafter wide embedding + RMSNorm fusion.",
+    "VLLM_KIMI_K3_B300_DSA_DCP_CHAIN_FUSION": "Opt-in B300 Kimi-K3 DSA DCP "
+    "unified preprojected DcpValue, SplitQuery IndexFrontMma + 2-row QueryNorm, "
+    "and DsMla96Decode zero-pad-fill TopkExchange.",
     "VLLM_HUMMING_PREFILL_2CTA_MIN_M": "Opt-in SM120 Humming 2-CTA/SM prefill "
     "minimum-M cutoff override for E <= 32.",
     "VLLM_SM120_DCP_COALESCED_QGATHER": "Opt-in SM120 coalesced Triton "

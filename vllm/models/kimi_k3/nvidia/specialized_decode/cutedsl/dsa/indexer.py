@@ -2989,11 +2989,13 @@ class FusedIndexer:
         hold=(),
         page=PAGE,
         exchange=None,
+        skip_pad_shapes=(),
     ):
         cache = indexer.k_cache.kv_cache
         # The (rows, q) whose select must not launch the next kernel early (TP: it
         # is a decode that reads the rows before its PDL wait; IndexerSelect).
         self.hold = frozenset(hold)
+        self.skip_pad_shapes = frozenset(skip_pad_shapes)
         self.indexer, self.device, self.page = indexer, device, page
         self.topk = local_topk or indexer.topk_tokens
         self.packed = packed and local_topk > 0
@@ -3106,6 +3108,7 @@ class FusedIndexer:
             if clusters > 1 and _local_split_mid_entry(world, rows) is not None
             else None
         )
+        skip_pad = not emit_ids and (rows, q) in self.skip_pad_shapes
         merge = ExchangeMerge(
             self.exchange,
             self.workspace,
@@ -3115,6 +3118,7 @@ class FusedIndexer:
             emit_ids,
             interleave=self.interleave,
             producer_ctas=producer_ctas,
+            skip_pad_fill=skip_pad,
         )
         return local, merge
 

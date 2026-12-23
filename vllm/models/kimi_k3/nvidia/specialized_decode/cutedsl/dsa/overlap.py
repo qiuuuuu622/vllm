@@ -148,18 +148,51 @@ def side_stream(device_index):
     return torch.cuda.Stream(device=device_index, priority=high)
 
 
+def dsa_dcp_chain_fusion_enabled() -> bool:
+    """Fail-closed SM100/SM103 gate for B300 DSA DCP chain fusion."""
+    from vllm.platforms import current_platform
+
+    return bool(
+        getattr(envs, "VLLM_KIMI_K3_B300_DSA_DCP_CHAIN_FUSION", False)
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+    )
+
+
+def query_norm_rows_per_cta(heads: int, batch: int) -> int:
+    """Rows normalized per `QueryNorm` CTA (1 for scalar, 2 or 8 for tiled)."""
+    if batch < tiled_from(heads):
+        return 1
+    if batch >= 32 and dsa_dcp_chain_fusion_enabled():
+        return 2
+    return 8
+
+
 class QueryNorm:
     """The q_a RMSNorm of `batch` rows of the packed projection -> q_c [B, 1536]
     BF16, exactly as MlaQuery (`heads`) computes it for the same batch."""
 
-    def __init__(self, heads: int, batch: int):
+    def __init__(
+        self,
+        heads: int,
+        batch: int,
+        rows_per_cta: int | None = None,
+    ):
         self.batch = batch
         self.wide = batch >= tiled_from(heads)
-        self.grid = -(-batch // 8) if self.wide else batch
+        resolved = (
+            query_norm_rows_per_cta(heads, batch)
+            if rows_per_cta is None
+            else int(rows_per_cta)
+        )
+        assert 1 <= resolved <= 8, resolved
+        self.rows_per_cta = resolved if self.wide else 1
+        self.threads = self.rows_per_cta * 32 if self.wide else 256
+        self.grid = -(-batch // self.rows_per_cta) if self.wide else batch
 
     @cute.jit
     def __call__(self, *args):
-        launch(self.tiled if self.wide else self.kernel, args, self.grid, 256)
+        launch(self.tiled if self.wide else self.kernel, args, self.grid, self.threads)
 
     @cute.kernel
     def kernel(self, args):
@@ -202,7 +235,7 @@ class QueryNorm:
         tid, _, _ = cute.arch.thread_idx()
         tile, _, _ = cute.arch.block_idx()
         lane, warp = tid % 32, tid // 32
-        row = tile * 8 + warp
+        row = tile * self.rows_per_cta + warp
         gamma = []
         for i in cutlass.range_constexpr(6):
             gamma += list(load_bf16x8(w_qa.iterator + 256 * i + 8 * lane))

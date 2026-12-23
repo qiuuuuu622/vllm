@@ -76,6 +76,7 @@ from .overlap import (
     MODES,
     NORM,
     QUERY_OVERLAP_UNFUSED,
+    dsa_dcp_chain_fusion_enabled,
     overlap_for,
     query_after_front,
     side_stream,
@@ -777,6 +778,15 @@ class PreparedDsa:
             and (self.fp8 or self.fp8_ds_mla_dcp_merge)
             and not any(unsupported)
         ):
+            skip_pad_shapes = (
+                frozenset(
+                    shape
+                    for shape, core in self.cores.items()
+                    if core == "dsmla96"
+                )
+                if dsa_dcp_chain_fusion_enabled()
+                else frozenset()
+            )
             stage.fused = FusedIndexer(
                 self.indexer,
                 self.shapes,
@@ -786,6 +796,7 @@ class PreparedDsa:
                 packed=True,
                 page=kv.shape[1],
                 exchange=self.exchange,
+                skip_pad_shapes=skip_pad_shapes,
             )
             if self.fp8_ds_mla_dcp_merge:
                 logger.info_once(
@@ -890,7 +901,13 @@ class PreparedDsa:
             norm = None
             if mode in NORM:
                 norm = compile_norm(batch, self.heads, pitch)
-            fused = mode == "serial" and batch <= FUSED_INDEX
+            split_front = (
+                dsa_dcp_chain_fusion_enabled()
+                and self.split[batch, q]
+                and mode in ("fork", "wait")
+                and batch <= 1024
+            )
+            fused = (mode == "serial" and batch <= FUSED_INDEX) or split_front
             if mode in FRONT or fused:
                 weight = self.query_stage.index_projection.weight
                 specs = layout(weight), index_spec
