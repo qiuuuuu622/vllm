@@ -324,9 +324,12 @@ class LatentMoERunner(MoERunner):
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
-    ) -> torch.Tensor:
+        *,
+        return_unreduced_shared_and_routed: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         if (
-            self._use_fused_path()
+            not return_unreduced_shared_and_routed
+            and self._use_fused_path()
             and not isinstance(hidden_states, QuantizedActivation)
             and not isinstance(shared_experts_input, QuantizedActivation)
         ):
@@ -334,7 +337,11 @@ class LatentMoERunner(MoERunner):
                 hidden_states, router_logits, input_ids, shared_experts_input
             )
         return super().forward(
-            hidden_states, router_logits, input_ids, shared_experts_input
+            hidden_states,
+            router_logits,
+            input_ids,
+            shared_experts_input,
+            return_unreduced_shared_and_routed=return_unreduced_shared_and_routed,
         )
 
     def _fused_forward(

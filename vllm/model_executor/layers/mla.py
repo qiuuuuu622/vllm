@@ -250,11 +250,15 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         self._can_share_qkv_g_mxfp8_input = False
         self._can_fuse_wkv_index_mxfp8_input = False
         self._can_fuse_qkv_a_mxfp8_input = False
+        decode_attn_res_fuse = bool(
+            getattr(envs, "VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE", False)
+            or getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
+        )
         sp_ag_mxfp8 = getattr(envs, "VLLM_KIMI_K3_SM120_SP_AG_MXFP8", False)
         if (
             not (
                 envs.VLLM_PREFILL_QUANT_FUSION
-                or envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+                or decode_attn_res_fuse
                 or sp_ag_mxfp8
             )
             or not current_platform.is_cuda()
@@ -288,7 +292,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         if self.q_lora_rank is not None:
             qkv_in = _swizzled_mxfp8_unpadded_in_features(self.fused_qkv_a_proj)
             if qkv_in is not None:
-                if envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE or sp_ag_mxfp8:
+                if decode_attn_res_fuse or sp_ag_mxfp8:
                     assert self.fused_qkv_a_proj is not None
                     self.fused_qkv_a_proj.prequantized_input = True
                     self._can_fuse_qkv_a_mxfp8_input = True
@@ -326,7 +330,10 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         can_qkv = getattr(self, "_can_fuse_qkv_a_mxfp8_input", False)
         can_share_g = getattr(self, "_can_share_qkv_g_mxfp8_input", False)
         if not (
-            envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+            (
+                envs.VLLM_KIMI_K3_SM120_DECODE_ATTN_RES_FUSE
+                or getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
+            )
             and self.q_lora_rank is not None
             and self.fused_qkv_a_proj is not None
             and (can_qkv or can_share_g)

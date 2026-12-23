@@ -426,6 +426,9 @@ COMPILE_FACTORS: dict[str, str] = {
     "VLLM_KIMI_K3_SM120_SP_AG_MXFP8": "Opt-in SM120 CUDA-Graph-safe decode "
     "MXFP8-packed sequence-parallel all_gather (+ F8_128x4 swizzle unpack and "
     "PCIe IPC int32 width registration).",
+    "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE": "Opt-in SM120 CUDA-Graph-safe "
+    "single-kernel lossless BF16 PCIe IPC ReduceScatter/AllReduce + AttnRes "
+    "(+ RMSNorm and MXFP8/packed-MXFP8) fusion.",
     "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D": "Opt-in FlashKDA K1 inline width-4 "
     "causal conv1d + SiLU fusion for Kimi-K3 prefill.",
     "VLLM_KIMI_K3_FLASHKDA_FUSED_CONV1D_MIN_TOKENS": "Minimum non-spec prefill "

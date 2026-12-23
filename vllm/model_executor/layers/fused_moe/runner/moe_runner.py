@@ -1688,7 +1688,9 @@ class MoERunner(MoERunnerInterface):
         input_ids: torch.Tensor | None = None,
         shared_experts_input: SharedExpertsInput | None = None,
         output_row_multiple: int = 1,
-    ) -> torch.Tensor:
+        *,
+        return_unreduced_shared_and_routed: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """Invoke the fused moe layer.
 
         Input:
@@ -1732,16 +1734,21 @@ class MoERunner(MoERunnerInterface):
             )
         )
 
-        combine_shared_in_impl = og_hidden_dim_pre_xform is None and (
-            self.supports_accumulate_into_shared_output()
-            or self._supports_chunk_pipeline_accumulate_shared_output()
-            or self._supports_expert_pipeline_accumulate_shared_output()
-            or self._supports_agrs_pipeline_combine_shared()
+        combine_shared_in_impl = (
+            not return_unreduced_shared_and_routed
+            and og_hidden_dim_pre_xform is None
+            and (
+                self.supports_accumulate_into_shared_output()
+                or self._supports_chunk_pipeline_accumulate_shared_output()
+                or self._supports_expert_pipeline_accumulate_shared_output()
+                or self._supports_agrs_pipeline_combine_shared()
+            )
         )
         effective_row_multiple = (
             output_row_multiple
             if (
-                output_row_multiple > 1
+                not return_unreduced_shared_and_routed
+                and output_row_multiple > 1
                 and og_hidden_dim_pre_xform is None
                 and not torch.compiler.is_compiling()
                 and self.supports_padded_output_rows()
@@ -1750,7 +1757,8 @@ class MoERunner(MoERunnerInterface):
         )
 
         if (
-            isinstance(hidden_states, QuantizedActivation)
+            return_unreduced_shared_and_routed
+            or isinstance(hidden_states, QuantizedActivation)
             or isinstance(shared_experts_input, QuantizedActivation)
             or effective_row_multiple > 1
         ):
@@ -1800,6 +1808,32 @@ class MoERunner(MoERunnerInterface):
         fused_output = cast(torch.Tensor, fused_output)
 
         fused_output_is_reduced = self._fused_output_is_reduced
+        if return_unreduced_shared_and_routed:
+            if has_pending_chunk_combine():
+                flush_pending_chunk_combine()
+            if og_hidden_dim_pre_xform is not None:
+                fused_output = fused_output[..., :og_hidden_dim_pre_xform]
+            fused_output, fused_output_is_reduced = (
+                self._maybe_reduce_routed_output_before_transform(
+                    fused_output,
+                    fused_output_is_reduced,
+                )
+            )
+            shared_output, fused_output = self._maybe_apply_routed_scale_to_output(
+                shared_output, fused_output
+            )
+            routed_out = self.apply_routed_output_transform(fused_output)
+            if og_hidden_dim_post_xform is not None:
+                routed_out = routed_out[..., :og_hidden_dim_post_xform]
+                if shared_output is not None:
+                    shared_output = shared_output[..., :og_hidden_dim_post_xform]
+            routed_out = self._maybe_add_zero_expert_output(routed_out)
+            if shared_output is None:
+                return routed_out, None
+            if self.moe_config.is_sequence_parallel or fused_output_is_reduced:
+                return shared_output, routed_out
+            return shared_output + routed_out, None
+
         deferred_result = self._try_apply_deferred_post_combine(
             fused_output,
             shared_output,

@@ -1674,10 +1674,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if not getattr(self, "_owns_fi_pcie_ipc_comms", True):
             yield
             return
+        from vllm.models.kimi_k3.nvidia.ops.sm120_pcie_ipc_ar_attn_res import (
+            sm120_pcie_ipc_attn_res_capture,
+        )
+
         with ExitStack() as stack:
             for comm in (self.fi_pcie_ipc_ar_comm, self.fi_pcie_ipc_ag_comm):
                 if comm is not None:
                     stack.enter_context(comm.capture())
+            stack.enter_context(
+                sm120_pcie_ipc_attn_res_capture(
+                    getattr(self, "unique_name", ""), self.device
+                )
+            )
             yield
 
     def destroy(self):
@@ -1711,6 +1720,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.fi_ar_comm.destroy()
             self.fi_ar_comm = None
         owns_pcie_ipc = getattr(self, "_owns_fi_pcie_ipc_comms", True)
+        if owns_pcie_ipc:
+            from vllm.models.kimi_k3.nvidia.ops.sm120_pcie_ipc_ar_attn_res import (
+                close_sm120_pcie_ipc_attn_res_workspaces,
+            )
+
+            close_sm120_pcie_ipc_attn_res_workspaces(unique_name or None)
         if self.fi_pcie_ipc_ar_comm is not None:
             if owns_pcie_ipc:
                 self.fi_pcie_ipc_ar_comm.destroy()

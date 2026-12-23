@@ -2363,8 +2363,12 @@ def warmup_flashinfer_pcie_ipc(worker: "Worker") -> None:
     from vllm.distributed.device_communicators.pcie_ipc_vocab_all_to_all import (
         warmup_pcie_ipc_vocab_all_to_all,
     )
+    from vllm.models.kimi_k3.nvidia.ops.sm120_pcie_ipc_ar_attn_res import (
+        warmup_sm120_pcie_ipc_attn_res,
+    )
 
     warmup_pcie_ipc_vocab_all_to_all(tp_group)
+    warmup_sm120_pcie_ipc_attn_res(tp_group)
     communicator = tp_group.device_communicator
     tp_ar_comm = (
         communicator.fi_pcie_ipc_ar_comm
