@@ -3705,7 +3705,14 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         if not getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False):
             return ()
         tp_size = get_tensor_model_parallel_world_size()
-        if self.use_sequence_parallel and tp_size > 1:
+        use_sp = bool(
+            getattr(
+                self,
+                "use_sequence_parallel",
+                getattr(getattr(self, "model", None), "use_sequence_parallel", False),
+            )
+        )
+        if use_sp and tp_size > 1:
             return (
                 SM120_IPC_ATTN_RES_MAX_ROWS,
                 SM120_IPC_ATTN_RES_MAX_ROWS * tp_size,
