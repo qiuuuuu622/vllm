@@ -43,10 +43,14 @@ _INT_KEYS = frozenset(
         "solo_escalate_steps",
         "load_wait_tokens",
         "context_scale_tokens",
+        "active_subset_escalate",
     }
 )
 _FLOAT_KEYS = frozenset({"skew_ratio", "saturate_ratio", "max_ctx_extra"})
-_KEY_ALIASES: dict[str, str] = {"ctx_scale": "context_scale_tokens"}
+_KEY_ALIASES: dict[str, str] = {
+    "ctx_scale": "context_scale_tokens",
+    "subset_esc": "active_subset_escalate",
+}
 _ALL_CONFIG_KEYS = _INT_KEYS | _FLOAT_KEYS
 _SUPPORTED_RAW_KEYS = _ALL_CONFIG_KEYS | frozenset(_KEY_ALIASES)
 
@@ -87,8 +91,12 @@ class DPPrefillPaceConfig:
     # Cached KV context tokens per +1.0x pre-MoE Attention cost weight
     # (0 disables context-KV weighting; opt in via ctx_scale=32768).
     context_scale_tokens: int = 0
-    # Maximum extra context multiplier above 1.0 (bounds mult in [1.0, 1.0 + max_ctx_extra]).
+    # Maximum extra context multiplier above 1.0 (in [1.0, 1.0 + max_ctx_extra]).
     max_ctx_extra: float = 3.0
+    # Opt-in (>0): also escalate balanced active rank subsets (1 < active < num_ranks)
+    # when all other DP ranks are idle (0 demand, 0 pending KV loads, 0 decodes), so a
+    # single busy multi-DP node does not lock at min_tokens during dummy EP barriers.
+    active_subset_escalate: int = 0
 
     def __post_init__(self) -> None:
         if self.min_tokens < 0:
@@ -121,6 +129,11 @@ class DPPrefillPaceConfig:
         if self.max_ctx_extra < 0.0 or not math.isfinite(self.max_ctx_extra):
             raise ValueError(
                 f"max_ctx_extra must be finite and >= 0, got {self.max_ctx_extra}."
+            )
+        if self.active_subset_escalate < 0:
+            raise ValueError(
+                "active_subset_escalate must be >= 0, "
+                f"got {self.active_subset_escalate}."
             )
 
 
@@ -399,7 +412,7 @@ class DPPrefillPacePolicy:
         active_ranks = sum(1 for d in demands if d > 0.0)
 
         # Saturated balanced load: disengage completely so full batches hit
-        # peak throughput and large-M MoE kernels (e.g. VLLM_HUMMING_MASKED_PREFILL_2CTA).
+        # peak throughput and large-M MoE kernels (e.g. HUMMING_MASKED_PREFILL_2CTA).
         sat_threshold = self.max_budget * self.config.saturate_ratio
         if peer_mean >= sat_threshold:
             self._solo_steps = 0
@@ -412,7 +425,25 @@ class DPPrefillPacePolicy:
             and peer_pending_loads <= 0.0
             and not peer_has_decodes
         )
-        if is_truly_solo:
+        is_subset_balanced = False
+        if (
+            self.config.active_subset_escalate > 0
+            and 1 < active_ranks < num_ranks
+            and my_demand > 0.0
+            and peer_pending_loads <= 0.0
+            and not peer_has_decodes
+        ):
+            active_peer_eff = [d for d in peer_demands if d > 0.0]
+            if active_peer_eff:
+                active_peer_mean = (
+                    sum(active_peer_eff) / len(active_peer_eff)
+                ) / eff_mult
+                my_local_demand = my_demand / eff_mult
+                is_subset_balanced = (
+                    my_local_demand <= active_peer_mean * self.config.skew_ratio
+                )
+        can_escalate = is_truly_solo or is_subset_balanced
+        if can_escalate:
             if not suppress_solo_escalation:
                 self._solo_steps += 1
         else:
@@ -423,14 +454,14 @@ class DPPrefillPacePolicy:
             floor_tokens = self.load_wait_tokens
             reason = "peer_kv_load"
         elif (
-            is_truly_solo
+            can_escalate
             and not suppress_solo_escalation
             and self.config.solo_escalate_steps > 0
             and self._solo_steps > self.config.solo_escalate_steps
         ):
             shift = min(16, self._solo_steps - self.config.solo_escalate_steps)
             floor_tokens = min(self.max_budget, self.min_tokens << shift)
-            reason = "solo_escalate"
+            reason = "solo_escalate" if is_truly_solo else "subset_escalate"
         else:
             floor_tokens = self.min_tokens
             if peer_mean > 0.0:
@@ -464,7 +495,7 @@ class DPPrefillPacer:
 
     def __init__(
         self,
-        scheduler: "Scheduler",
+        scheduler: Scheduler,
         *,
         chunk_unit: int = _DEFAULT_CHUNK_UNIT,
         config: DPPrefillPaceConfig | None = None,
