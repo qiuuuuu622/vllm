@@ -30,7 +30,13 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
 
 from .linears import DraftGemm
-from .model import EMBED_ROWS, _gathered_linear, _prepared_embedding
+from .model import (
+    EMBED_ROWS,
+    _gathered_linear,
+    _prepared_embedding,
+    _prewarm_draft_zero_residual,
+    _wide_draft_embed_ar_fusion_enabled,
+)
 
 DRAFT_ARCH = "Qwen3DSparkModel"
 
@@ -93,17 +99,29 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
         rows = input_ids.shape[0] if input_embeds is None else input_embeds.shape[0]
         first_norm = self.layers[0].input_layernorm
         embed = None
-        if (
+        use_ar_norm_embed = bool(
             comm is not None
             and input_embeds is None
             and not self.has_separate_mask_embedding
             and 1 <= rows <= min(EMBED_ROWS, ROWS_CAP)
             and first_norm.weight.dtype == torch.bfloat16
-        ):
+        )
+        use_wide_fi_embed = bool(
+            not use_ar_norm_embed
+            and self._tp is not None
+            and input_embeds is None
+            and input_ids.ndim == 1
+            and input_ids.is_contiguous()
+            and not self.has_separate_mask_embedding
+            and rows >= 1
+            and first_norm.weight.dtype == torch.bfloat16
+            and _wide_draft_embed_ar_fusion_enabled()
+        )
+        if use_ar_norm_embed or use_wide_fi_embed:
             if not self._embed:
                 self._embed.append(_prepared_embedding(self, self._tp))
             embed = self._embed[0]
-        if embed is not None:
+        if embed is not None and use_ar_norm_embed:
             partial = torch.empty(
                 (rows, embed.weight.shape[1]),
                 dtype=embed.weight.dtype,
@@ -115,6 +133,20 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
             out = comm.ar_norm(partial, None, first_norm, 0)
             assert out is not None, (tuple(partial.shape), partial.dtype)
             hidden, residual = out
+        elif (
+            embed is not None
+            and use_wide_fi_embed
+            and input_ids.dtype in embed.kernels
+        ):
+            partial = torch.empty(
+                (rows, embed.weight.shape[1]),
+                dtype=embed.weight.dtype,
+                device=input_ids.device,
+            )
+            embed.kernels[input_ids.dtype](
+                input_ids, embed.weight, partial, embed.start, embed.vocab
+            )
+            hidden, residual = fused_allreduce_rms_norm(partial, None, first_norm)
         else:
             if input_embeds is None:
                 input_embeds = self.embed_input_ids(input_ids)
@@ -205,12 +237,14 @@ def _after_loading(model) -> None:
             backbone._context_kv_gemm = gemm
             n += 1
     tp = get_tp_group()
+    backbone._tp = tp
     comm = comm_module.build(model, tp)
     if comm is not None:
         if hasattr(type(backbone.fc), "comm"):
             backbone.fc.comm = comm
         model._drafter_comm = comm
-        backbone._comm, backbone._tp = comm, tp
+        backbone._comm = comm
+    _prewarm_draft_zero_residual(backbone)
     init_logger(__name__).info_once(
         "Specialized GQA DSpark drafter: %d linears on DraftGemm, collectives %s",
         n,

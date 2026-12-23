@@ -149,6 +149,17 @@ TCS_ROWS = {
 }
 
 
+def _dsa_dcp_chain_fusion_enabled() -> bool:
+    """Fail-closed SM100/SM103 gate for B300 DSA DCP chain fusion."""
+    from vllm.platforms import current_platform
+
+    return bool(
+        getattr(envs, "VLLM_KIMI_K3_B300_DSA_DCP_CHAIN_FUSION", False)
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+    )
+
+
 def resolve_partials(spec, kind):
     """The DcpBox policy of a `spec` ("default": PARTIALS_DEFAULT of the layer
     `kind`, "mla" or "dsa"; anything else as given)."""
@@ -349,6 +360,7 @@ class DcpValue:
         poll_all=None,
         spread=None,
         spread_poll_all=None,
+        unified_preproj: bool | None = None,
     ):
         """`q_chunks`: 16 B chunks per q mailbox head row (36 FP8, 72 BF16);
         `q_heads`: q mailbox rows per token (default DCP * H); `lse_scale`: to
@@ -371,6 +383,14 @@ class DcpValue:
         self.q, self.per_row, self.partials = q, per_row, partials
         self.projected = partials == PROJECTED
         self.preprojected = preprojected and self.projected
+        self.unified_preproj = bool(
+            self.preprojected
+            and (
+                _dsa_dcp_chain_fusion_enabled()
+                if unified_preproj is None
+                else unified_preproj
+            )
+        )
         assert not (pushed and self.projected), partials
         self.pushed = pushed
         self.rows_per_cta = 0  # pushed only (below)
@@ -387,6 +407,15 @@ class DcpValue:
         if self.projected:
             # Rows each projecting step stages and pushes (16-row MMA blocks).
             self.prows = min(PROJ_ROWS, tiles * 16)
+            if self.unified_preproj:
+                # `preprojected`: W_UV is already computed by `torch.bmm`, so
+                # every single-wave CTA cooperatively pushes its gathered-head
+                # share (`y < D`) and then merges request tiles (`3x` merge CTAs
+                # on B300: 144 vs 48, eliminating the <64-CTA merge tail).
+                merge = min(tiles, max(1, sms // heads))
+                self.grid = (heads, merge, 1)
+                assert heads * merge <= sms, (self.grid, sms)
+                return
             merge = min(tiles, max(1, (sms - size * heads) // heads))
             self.grid = (heads, size + merge, 1)
             # One CTA per SM at most (the progress argument above).
@@ -690,7 +719,17 @@ class DcpValue:
         group, quarter = lane // 4, lane % 4
         threads: cutlass.Constexpr = H * self.grid[1] * 512
         me = (y * H + head) * 512 + tid
-        if y < D:
+        if cutlass.const_expr(self.unified_preproj):
+            cute.arch.griddepcontrol_wait()
+            for step in cutlass.range_constexpr(-(-D // self.grid[1])):
+                d = y + step * self.grid[1]
+                if d < D:
+                    self.push_values(args, d * H + head, tid)
+            self.rearm(mailbox, me, threads)
+            cute.arch.griddepcontrol_launch_dependents()
+            for t in range(y, self.tiles, self.grid[1]):
+                self.merge_projected(args, scales, tid, t)
+        elif y < D:
             gh = y * H + head
             if cutlass.const_expr(self.preprojected):
                 cute.arch.griddepcontrol_wait()
@@ -1067,7 +1106,6 @@ class DcpValue:
             merged[2 * e + 1] += w * hi
 
 
-@cache
 def compile_value(
     heads,
     size,
@@ -1086,6 +1124,59 @@ def compile_value(
     pushed=False,
     rows_per_cta=None,
     poll_all=None,
+    unified_preproj: bool | None = None,
+):
+    resolved_unified = bool(
+        preprojected
+        and partials == PROJECTED
+        and (
+            _dsa_dcp_chain_fusion_enabled()
+            if unified_preproj is None
+            else unified_preproj
+        )
+    )
+    return _compile_value_cached(
+        heads,
+        size,
+        batch,
+        cap,
+        uv,
+        pitch,
+        device,
+        sms,
+        q,
+        dsa_heads,
+        dsa_bf16,
+        lse_base_e,
+        partials,
+        preprojected,
+        pushed,
+        rows_per_cta,
+        poll_all,
+        resolved_unified,
+    )
+
+
+@cache
+def _compile_value_cached(
+    heads,
+    size,
+    batch,
+    cap,
+    uv,
+    pitch,
+    device,
+    sms=148,
+    q=1,
+    dsa_heads=0,
+    dsa_bf16=True,
+    lse_base_e=True,
+    partials="bf16",
+    preprojected=False,
+    pushed=False,
+    rows_per_cta=None,
+    poll_all=None,
+    unified_preproj: bool = False,
 ):
     """DcpValue of one batch (`q` rows per request); `uv`: the (shape, stride,
     dtype) of W_UV, `pitch`: the projected rows' (the gate follows the 2112 query /
@@ -1100,7 +1191,16 @@ def compile_value(
     rows_lse = fake((batch, 1, size * heads), None, f32, 4)
     mailbox = fake((cap, size * heads, 576), None, torch.uint8)
     lens = fake((batch // q,), None, i32, 4)
-    value = DcpValue(heads, size, batch, sms, q, partials=partials)
+    value = DcpValue(
+        heads,
+        size,
+        batch,
+        sms,
+        q,
+        partials=partials,
+        preprojected=preprojected,
+        unified_preproj=unified_preproj,
+    )
     if dsa_heads:
         rows = fake((batch, 1, size * heads, 512), (dsa_heads * 512, 0, 512, 1))
         rows_lse = fake((batch, 1, size * heads), (dsa_heads, 0, 1), f32, 4)
@@ -1124,6 +1224,7 @@ def compile_value(
             pushed,
             rows_per_cta,
             poll_all,
+            unified_preproj=unified_preproj,
         )
     totals = fake((batch // q,), None, i32, 4)
     width = 512

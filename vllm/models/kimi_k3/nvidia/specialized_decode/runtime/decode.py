@@ -97,6 +97,67 @@ def _wide_oproj_fusion_enabled(tp: int) -> bool:
     )
 
 
+def _wide_residual_ar_fusion_enabled(tp: int) -> bool:
+    """Fail-closed SM100/SM103 gate for wide embedding + dense-MLP TwoShot +
+    WideAttnRes fusion (eliminating standalone twoshotAllreduceKernel<true>)."""
+    if not envs.VLLM_KIMI_K3_B300_WIDE_RESIDUAL_AR_FUSION:
+        return False
+    if tp not in (8, 16):
+        return False
+    if not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+    ):
+        return False
+    vllm_config = get_current_vllm_config()
+    if vllm_config.parallel_config.use_ubatching:
+        return False
+    return (
+        get_symmetric_memory_topology(get_tp_group().cpu_group)
+        is not SymmetricMemoryTopology.UNSUPPORTED
+    )
+
+
+def _can_use_wide_dense_mlp_fusion(decoder, tp: int) -> bool:
+    """Per-layer fail-closed check for wide dense KimiMLP down_proj + FP32
+    TwoShot + next-layer WideAttnRes fusion."""
+    if tp not in (8, 16) or getattr(decoder, "is_moe_layer", True):
+        return False
+    if not getattr(decoder, "use_attn_res", False):
+        return False
+    mlp = getattr(decoder, "mlp", None)
+    if mlp is None:
+        return False
+    if getattr(mlp, "shard_sequence_parallel", False):
+        return False
+    if getattr(mlp, "gemm_rs_ar", None) is not None:
+        return False
+    if not callable(getattr(mlp, "_forward_gate_up_act", None)):
+        return False
+    down_proj = getattr(mlp, "down_proj", None)
+    if down_proj is None:
+        return False
+    if getattr(down_proj, "bias", None) is not None:
+        return False
+    if not getattr(down_proj, "reduce_results", True):
+        return False
+    if not getattr(down_proj, "input_is_parallel", True):
+        return False
+    if isinstance(getattr(down_proj, "quant_method", None), UnquantizedLinearMethod):
+        weight = getattr(down_proj, "weight", None)
+        return (
+            weight is not None
+            and weight.ndim == 2
+            and weight.shape[0] == _WIDE_ATTN_RES_HIDDEN
+            and weight.dtype == torch.bfloat16
+            and weight.is_contiguous()
+        )
+    return (
+        getattr(down_proj, "quant_method", None) is not None
+        and getattr(down_proj, "output_size_per_partition", 0) == _WIDE_ATTN_RES_HIDDEN
+    )
+
+
 def _can_use_wide_oproj_fusion(decoder, tp: int) -> bool:
     """Per-layer fail-closed check for wide o_proj + FP32 TwoShot + WideAttnRes."""
     if tp not in (8, 16) or not getattr(decoder, "use_attn_res", False):
@@ -339,6 +400,8 @@ class SpecializedDecode:
         self.wide_pre_attn: dict[int, Any] = {}
         self.wide_post_attn: dict[int, Any] = {}
         self.wide_post_oproj: dict[int, Any] = {}
+        self.wide_dense_fused_before: dict[int, Any] = {}
+        self.wide_embed_pre_attn: Any = None
         self.wide_final: Any = None
         self.wide_post_hidden: torch.Tensor | None = None
         self.wide_oproj_partial: torch.Tensor | None = None
@@ -353,7 +416,20 @@ class SpecializedDecode:
             and all_attn_res
             and _wide_oproj_fusion_enabled(self.tp)
         )
-        if (use_wide_attn_res or use_wide_oproj) and wide_ar_cap > 0 and all_attn_res and no_aux_ar_stream:  # noqa: E501
+        use_wide_residual_ar = (
+            wide_ar_cap > 0
+            and no_aux_ar_stream
+            and all_attn_res
+            and _wide_residual_ar_fusion_enabled(self.tp)
+        )
+        aux_layer_set = set(backbone.aux_hidden_state_layers)
+        end_layer_idx = layers[-1].layer_idx + 1
+        if (
+            (use_wide_attn_res or use_wide_oproj or use_wide_residual_ar)
+            and wide_ar_cap > 0
+            and all_attn_res
+            and no_aux_ar_stream
+        ):
             from ..cutedsl.attn_res.wide import PreparedWideAttnRes
 
             if use_wide_attn_res:
@@ -375,38 +451,113 @@ class SpecializedDecode:
                     len(self.wide_post_attn),
                     len(self.wide_pre_attn),
                 )
-            if use_wide_oproj:
-                oproj_layers = [
+            oproj_layers = (
+                [
                     layer
                     for layer in layers
                     if _can_use_wide_oproj_fusion(layer, self.tp)
                 ]
-                if oproj_layers:
-                    self.wide_twoshot = TwoShot(
-                        self.group,
-                        self.device,
-                        self.tp,
-                        self.rank,
-                        width=_WIDE_ATTN_RES_HIDDEN,
-                        cap=wide_ar_cap,
-                        parities=2,
+                if use_wide_oproj
+                else []
+            )
+            dense_mlp_pairs = (
+                [
+                    (
+                        layer,
+                        layers[idx + 1] if idx + 1 < len(layers) else None,
                     )
-                    for layer in oproj_layers:
-                        post_ar = self.wide_post_attn.get(layer.layer_idx)
-                        if post_ar is None:
-                            post_ar = PreparedWideAttnRes.for_post_attn(
-                                layer, compile_ordinary=False
+                    for idx, layer in enumerate(layers)
+                    if _can_use_wide_dense_mlp_fusion(layer, self.tp)
+                ]
+                if use_wide_residual_ar
+                else []
+            )
+            need_embed_twoshot = bool(
+                use_wide_residual_ar
+                and layers[0].is_block_write_layer
+                and layers[0].prev_valid_blocks == 0
+                and self.embedding.weight.shape[1] == _WIDE_ATTN_RES_HIDDEN
+            )
+            if oproj_layers or dense_mlp_pairs or need_embed_twoshot:
+                # Parity 0/1 alternate across o_proj layers; dedicated parity 2
+                # serves wide embedding and dense KimiMLP down_proj (each pair
+                # of parity-2 uses is separated by an o_proj cross-rank barrier
+                # on parity 0 or 1, spending zero extra multicast objects).
+                twoshot_parities = (
+                    3 if (dense_mlp_pairs or need_embed_twoshot) else 2
+                )
+                self.wide_twoshot = TwoShot(
+                    self.group,
+                    self.device,
+                    self.tp,
+                    self.rank,
+                    width=_WIDE_ATTN_RES_HIDDEN,
+                    cap=wide_ar_cap,
+                    parities=twoshot_parities,
+                )
+            if oproj_layers:
+                assert self.wide_twoshot is not None
+                for layer in oproj_layers:
+                    post_ar = self.wide_post_attn.get(layer.layer_idx)
+                    if post_ar is None:
+                        post_ar = PreparedWideAttnRes.for_post_attn(
+                            layer, compile_ordinary=False
+                        )
+                    post_ar.bind_twoshot(self.wide_twoshot, layer.layer_idx % 2)
+                    self.wide_post_oproj[layer.layer_idx] = post_ar
+                logger.info_once(
+                    "Kimi K3.1 FP32-exact wide o_proj + TwoShot + "
+                    "WideAttnRes fusion enabled (tp=%d, max_m=%d, "
+                    "layers=%d)",
+                    self.tp,
+                    wide_ar_cap,
+                    len(self.wide_post_oproj),
+                )
+            if need_embed_twoshot:
+                assert self.wide_twoshot is not None
+                embed_ar = PreparedWideAttnRes.for_target(
+                    layers[0], has_delta=False, compile_ordinary=False
+                )
+                if backbone.start_layer in aux_layer_set:
+                    embed_ar.bind_aux()
+                embed_ar.bind_twoshot(self.wide_twoshot, 2)
+                self.wide_embed_pre_attn = embed_ar
+            if dense_mlp_pairs:
+                assert self.wide_twoshot is not None
+                for layer, next_layer in dense_mlp_pairs:
+                    if next_layer is None:
+                        consumer_ar = self.wide_final
+                        if consumer_ar is None:
+                            consumer_ar = PreparedWideAttnRes.for_target(
+                                backbone,
+                                final=True,
+                                has_delta=True,
+                                compile_ordinary=False,
                             )
-                        post_ar.bind_twoshot(self.wide_twoshot, layer.layer_idx % 2)
-                        self.wide_post_oproj[layer.layer_idx] = post_ar
-                    logger.info_once(
-                        "Kimi K3.1 FP32-exact wide o_proj + TwoShot + "
-                        "WideAttnRes fusion enabled (tp=%d, max_m=%d, "
-                        "layers=%d)",
-                        self.tp,
-                        wide_ar_cap,
-                        len(self.wide_post_oproj),
-                    )
+                            self.wide_final = consumer_ar
+                        target_aux_idx = end_layer_idx
+                    else:
+                        consumer_ar = self.wide_pre_attn.get(next_layer.layer_idx)
+                        if consumer_ar is None:
+                            consumer_ar = PreparedWideAttnRes.for_target(
+                                next_layer,
+                                has_delta=True,
+                                compile_ordinary=False,
+                            )
+                        target_aux_idx = next_layer.layer_idx
+                    if target_aux_idx in aux_layer_set:
+                        consumer_ar.bind_aux()
+                    consumer_ar.bind_twoshot(self.wide_twoshot, 2)
+                    self.wide_dense_fused_before[layer.layer_idx] = consumer_ar
+            if self.wide_embed_pre_attn is not None or self.wide_dense_fused_before:
+                logger.info_once(
+                    "Kimi K3.1 FP32-exact wide residual TwoShot + WideAttnRes "
+                    "fusion enabled (tp=%d, max_m=%d, embed=%d, dense_mlp=%d)",
+                    self.tp,
+                    wide_ar_cap,
+                    int(self.wide_embed_pre_attn is not None),
+                    len(self.wide_dense_fused_before),
+                )
         # The AttnRes entering each aux layer (or the final one) also stores the
         # updated prefix: the stock aux stream (prefix sum plus the last MLP output).
         self.aux_layers = tuple(backbone.aux_hidden_state_layers)
@@ -427,12 +578,25 @@ class SpecializedDecode:
             ),
             default=0,
         )
-        if self.wide_pre_attn:
+        if (
+            self.wide_pre_attn
+            or self.wide_embed_pre_attn is not None
+            or self.wide_dense_fused_before
+        ):
             wide_cap = max(wide_cap, wide_ar_cap)
         self.wide_hidden = empty((wide_cap, 7168)) if wide_cap > 0 else None
-        if self.wide_post_attn or self.wide_post_oproj:
+        if (
+            self.wide_post_attn
+            or self.wide_post_oproj
+            or self.wide_embed_pre_attn is not None
+            or self.wide_dense_fused_before
+        ):
             self.wide_post_hidden = empty((wide_ar_cap, 7168))
-        if self.wide_post_oproj:
+        if (
+            self.wide_post_oproj
+            or self.wide_embed_pre_attn is not None
+            or self.wide_dense_fused_before
+        ):
             self.wide_oproj_partial = empty((wide_ar_cap, 7168))
 
     def bind_statistics_ahead(self, layers):
@@ -499,6 +663,8 @@ class SpecializedDecode:
         self.wide_pre_attn = {}
         self.wide_post_attn = {}
         self.wide_post_oproj = {}
+        self.wide_dense_fused_before = {}
+        self.wide_embed_pre_attn = None
         self.wide_final = None
         self.wide_hidden = None
         self.wide_post_hidden = None
@@ -581,6 +747,8 @@ class SpecializedDecode:
         self.wide_pre_attn = {}
         self.wide_post_attn = {}
         self.wide_post_oproj = {}
+        self.wide_dense_fused_before = {}
+        self.wide_embed_pre_attn = None
         self.wide_final = None
         self.wide_hidden = None
         self.wide_post_hidden = None
@@ -776,36 +944,98 @@ class SpecializedDecode:
         MLP), with the attention layers whose kind serves this many rows running the
         specialized input projection and core instead of the stock module's."""
         backbone = self.backbone
-        x = inputs_embeds
-        if x is None:
-            x = backbone.embed_input_ids(input_ids)
-        b, q, slots, positions = x.shape[0], step.q, step.slot_mapping, step.positions
-        aux = [x] if backbone.start_layer in self.aux_layers else []
-        residual = x.new_empty(b, backbone.num_attn_res_blocks, x.shape[1])
+        q, slots, positions = step.q, step.slot_mapping, step.positions
         wide_pre_attn = getattr(self, "wide_pre_attn", None) or {}
         wide_post_attn = getattr(self, "wide_post_attn", None) or {}
         wide_post_oproj = getattr(self, "wide_post_oproj", None) or {}
+        wide_dense_fused_before = getattr(self, "wide_dense_fused_before", None) or {}
+        wide_embed_pre_attn = getattr(self, "wide_embed_pre_attn", None)
         wide_final = getattr(self, "wide_final", None)
         wide_hidden = getattr(self, "wide_hidden", None)
         wide_post_hidden = getattr(self, "wide_post_hidden", None)
         wide_oproj_partial = getattr(self, "wide_oproj_partial", None)
-        has_wide_in_place = bool(
-            self.wide_fused_before
-            or wide_pre_attn
-            or wide_post_attn
-            or wide_post_oproj
-            or wide_final is not None
-        )
-        prefix_sum = (
-            x.clone()
-            if (
-                (inputs_embeds is not None or backbone.start_layer in self.aux_layers)
-                and has_wide_in_place
+        embedding = getattr(self, "embedding", None)
+        if (
+            inputs_embeds is None
+            and input_ids is not None
+            and wide_embed_pre_attn is not None
+            and embedding is not None
+            and input_ids.ndim == 1
+            and input_ids.is_contiguous()
+            and input_ids.dtype in embedding.kernels
+            and 65 <= input_ids.shape[0] <= 768
+            and wide_oproj_partial is not None
+            and input_ids.shape[0] <= wide_oproj_partial.shape[0]
+            and wide_hidden is not None
+            and input_ids.shape[0] <= wide_hidden.shape[0]
+        ):
+            b = input_ids.shape[0]
+            partial_embed = wide_oproj_partial[:b]
+            embedding.kernels[input_ids.dtype](
+                input_ids,
+                embedding.weight,
+                partial_embed,
+                embedding.start,
+                embedding.vocab,
             )
-            else x
-        )
-        wide_ar_batch = 65 <= b <= 768 and x.shape[1] == 7168
-        hidden, pre_ready = None, False
+            prefix_sum = torch.empty(
+                (b, _WIDE_ATTN_RES_HIDDEN),
+                dtype=torch.bfloat16,
+                device=input_ids.device,
+            )
+            residual = torch.empty(
+                (b, backbone.num_attn_res_blocks, _WIDE_ATTN_RES_HIDDEN),
+                dtype=torch.bfloat16,
+                device=input_ids.device,
+            )
+            aux0 = (
+                torch.empty(
+                    (b, _WIDE_ATTN_RES_HIDDEN),
+                    dtype=torch.bfloat16,
+                    device=input_ids.device,
+                )
+                if backbone.start_layer in self.aux_layers
+                else None
+            )
+            aux = [aux0] if aux0 is not None else []
+            hidden = wide_embed_pre_attn.run_twoshot(
+                partial_embed,
+                prefix_sum,
+                residual,
+                wide_hidden[:b],
+                aux=aux0,
+            )
+            x = prefix_sum
+            wide_ar_batch = True
+            pre_ready = True
+        else:
+            x = inputs_embeds
+            if x is None:
+                x = backbone.embed_input_ids(input_ids)
+            b = x.shape[0]
+            aux = [x] if backbone.start_layer in self.aux_layers else []
+            residual = x.new_empty(b, backbone.num_attn_res_blocks, x.shape[1])
+            has_wide_in_place = bool(
+                self.wide_fused_before
+                or wide_pre_attn
+                or wide_post_attn
+                or wide_post_oproj
+                or wide_dense_fused_before
+                or wide_final is not None
+            )
+            prefix_sum = (
+                x.clone()
+                if (
+                    (
+                        inputs_embeds is not None
+                        or backbone.start_layer in self.aux_layers
+                    )
+                    and has_wide_in_place
+                )
+                else x
+            )
+            wide_ar_batch = 65 <= b <= 768 and x.shape[1] == 7168
+            hidden, pre_ready = None, False
         for layer, md in zip(self.layers, step.metadata):
             if not pre_ready:
                 pre_ar = wide_pre_attn.get(layer.layer_idx)
@@ -948,7 +1178,76 @@ class SpecializedDecode:
                 else:
                     hidden = moe.run(hidden)
             else:
-                hidden = layer.mlp(hidden)
+                dense_consumer = wide_dense_fused_before.get(layer.layer_idx)
+                fused_dense_ran = False
+                if (
+                    dense_consumer is not None
+                    and wide_ar_batch
+                    and hidden is not None
+                    and wide_oproj_partial is not None
+                    and b <= wide_oproj_partial.shape[0]
+                    and prefix_sum is not None
+                    and prefix_sum.is_contiguous()
+                    and residual.is_contiguous()
+                    and prefix_sum.dtype == torch.bfloat16
+                ):
+                    act = layer.mlp._forward_gate_up_act(hidden)
+                    down_proj = layer.mlp.down_proj
+                    partial_mlp: torch.Tensor | None = None
+                    if (
+                        isinstance(act, torch.Tensor)
+                        and act.dtype == torch.bfloat16
+                        and isinstance(
+                            getattr(down_proj, "quant_method", None),
+                            UnquantizedLinearMethod,
+                        )
+                        and act.shape == (b, down_proj.weight.shape[1])
+                    ):
+                        partial_mlp = wide_oproj_partial[:b]
+                        torch.mm(act, down_proj.weight.t(), out=partial_mlp)
+                    elif getattr(down_proj, "quant_method", None) is not None:
+                        cand = down_proj.quant_method.apply(
+                            down_proj, act, bias=None
+                        )
+                        if (
+                            isinstance(cand, torch.Tensor)
+                            and cand.dtype == torch.bfloat16
+                            and cand.is_contiguous()
+                            and cand.shape == (b, x.shape[1])
+                        ):
+                            partial_mlp = cand
+                    if partial_mlp is not None:
+                        aux_out = (
+                            torch.empty(
+                                (b, x.shape[1]), dtype=x.dtype, device=x.device
+                            )
+                            if want_aux
+                            else None
+                        )
+                        is_final = dense_consumer is wide_final
+                        if (
+                            wide_hidden is not None
+                            and not is_final
+                            and b <= wide_hidden.shape[0]
+                        ):
+                            target = wide_hidden[:b]
+                        else:
+                            target = torch.empty(
+                                (b, x.shape[1]), dtype=x.dtype, device=x.device
+                            )
+                        hidden = dense_consumer.run_twoshot(
+                            partial_mlp,
+                            prefix_sum,
+                            residual,
+                            target,
+                            aux=aux_out,
+                        )
+                        pre_ready = True
+                        fused_dense_ran = True
+                        if aux_out is not None:
+                            aux.append(aux_out)
+                if not fused_dense_ran:
+                    hidden = layer.mlp(hidden)
             if want_aux and not pre_ready:
                 aux.append(
                     backbone._capture_aux_hidden_stream(
