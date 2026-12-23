@@ -3,6 +3,8 @@
 from collections.abc import Iterable, Iterator
 from typing import Any
 
+import os
+
 import numpy as np
 import torch
 
@@ -179,6 +181,8 @@ def _draft_allowed(logits: torch.Tensor, draft_sampled: torch.Tensor) -> torch.T
 
 
 class RejectionSampler:
+    typical_kappa: float = 0.0
+
     def __init__(
         self,
         sampler: Sampler,
@@ -198,6 +202,9 @@ class RejectionSampler:
         self.fly_window_size = 0
         self.fly_entropy_threshold = spec_config.fly_entropy_threshold
         self.fly_entropy_top_k = spec_config.fly_entropy_top_k
+        cfg_kappa = getattr(spec_config, "typical_posterior_kappa", 0.0) or 0.0
+        env_kappa = float(os.getenv("VLLM_TYPICAL_POSTERIOR_KAPPA", "0.0") or 0.0)
+        self.typical_kappa = float(cfg_kappa if cfg_kappa > 0.0 else env_kappa)
         self.synthetic_conditional_rates: torch.Tensor | None = None
         if rejection_sample_method == "synthetic":
             assert spec_config.synthetic_acceptance_rates is not None
@@ -346,6 +353,7 @@ class RejectionSampler:
                 np.any(self.sampler.may_mask_logits[idx_mapping_np])
             ),
             apply_target_temp=deferred_temp,
+            typical_kappa=self.typical_kappa,
             **self._watermarking_kwargs(
                 draft_sampled, expanded_idx_mapping, expanded_local_pos
             ),

@@ -55,6 +55,44 @@ def _compute_global_logsumexp(
 
 
 @triton.jit
+def _compute_global_entropy(
+    local_max_ptr,
+    local_max_stride,
+    local_sumexp_ptr,
+    local_sumexp_stride,
+    local_z_sumexp_ptr,
+    local_z_sumexp_stride,
+    logit_idx,
+    vocab_num_blocks,
+    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+):
+    blocks = tl.arange(0, PADDED_VOCAB_NUM_BLOCKS)
+    blocks_mask = blocks < vocab_num_blocks
+    maxes = tl.load(
+        local_max_ptr + logit_idx * local_max_stride + blocks,
+        mask=blocks_mask,
+        other=float("-inf"),
+    )
+    sumexps = tl.load(
+        local_sumexp_ptr + logit_idx * local_sumexp_stride + blocks,
+        mask=blocks_mask,
+        other=0.0,
+    )
+    z_sumexps = tl.load(
+        local_z_sumexp_ptr + logit_idx * local_z_sumexp_stride + blocks,
+        mask=blocks_mask,
+        other=0.0,
+    )
+    global_max = tl.max(maxes, axis=0)
+    valid_block = blocks_mask & (global_max > float("-inf")) & (maxes > float("-inf"))
+    shift = tl.where(valid_block, maxes - global_max, 0.0)
+    rescale = tl.where(valid_block, tl.exp(shift), 0.0)
+    Z = tl.sum(sumexps * rescale, axis=0)
+    weighted = tl.sum((z_sumexps + shift * sumexps) * rescale, axis=0)
+    return tl.where(Z > 0.0, tl.maximum(tl.log(Z) - weighted / Z, 0.0), 0.0)
+
+
+@triton.jit
 def _compute_global_residual_mass(
     local_residual_mass_ptr,
     local_residual_mass_stride,
@@ -262,6 +300,9 @@ def _compute_local_logits_stats_kernel(
     HAS_DRAFT_LOGITS: tl.constexpr,
     draft_temp_ptr,
     APPLY_TARGET_TEMP: tl.constexpr = False,
+    target_local_z_sumexp_ptr=None,
+    target_local_z_sumexp_stride=0,
+    COMPUTE_TARGET_ENTROPY: tl.constexpr = False,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
 
@@ -309,11 +350,24 @@ def _compute_local_logits_stats_kernel(
         if APPLY_TARGET_TEMP and temp != 1.0:
             target_logits = target_logits / temp
         target_max, target_idx = tl.max(target_logits, axis=0, return_indices=True)
-        target_sumexp = tl.where(
-            target_max > float("-inf"),
-            tl.sum(tl.exp(target_logits - target_max)),
-            0.0,
-        )
+        has_finite = target_max > float("-inf")
+        if COMPUTE_TARGET_ENTROPY:
+            valid_finite = has_finite & target_mask & (target_logits > float("-inf"))
+            shifted = tl.where(valid_finite, target_logits - target_max, 0.0)
+            exp_shifted = tl.where(valid_finite, tl.exp(shifted), 0.0)
+            target_sumexp = tl.sum(exp_shifted, axis=0)
+            tl.store(
+                target_local_z_sumexp_ptr
+                + logit_idx * target_local_z_sumexp_stride
+                + block_idx,
+                tl.sum(shifted * exp_shifted, axis=0),
+            )
+        else:
+            target_sumexp = tl.where(
+                has_finite,
+                tl.sum(tl.exp(target_logits - target_max)),
+                0.0,
+            )
         tl.store(
             target_local_argmax_ptr
             + logit_idx * target_local_argmax_stride
@@ -398,6 +452,10 @@ def _compute_cumulative_log_p_kernel(
     HAS_DRAFT_LOGITS: tl.constexpr,
     draft_temp_ptr,
     APPLY_TARGET_TEMP: tl.constexpr = False,
+    target_local_z_sumexp_ptr=None,
+    target_local_z_sumexp_stride=0,
+    typical_kappa=0.0,
+    TYPICAL_BLOCK_ENABLED: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
@@ -446,7 +504,43 @@ def _compute_cumulative_log_p_kernel(
                     APPLY_TARGET_TEMP,
                 )
             )
-            log_p = tl.minimum(log_p + (target_logprob - draft_logprob), 0.0)
+            raw_diff = target_logprob - draft_logprob
+            if TYPICAL_BLOCK_ENABLED:
+                target_entropy = _compute_global_entropy(
+                    target_local_max_ptr,
+                    target_local_max_stride,
+                    target_local_sumexp_ptr,
+                    target_local_sumexp_stride,
+                    target_local_z_sumexp_ptr,
+                    target_local_z_sumexp_stride,
+                    logit_idx,
+                    vocab_num_blocks,
+                    PADDED_VOCAB_NUM_BLOCKS,
+                )
+                # Shannon AEP typical-set de-concentration: forgive over-concentrated
+                # draft denominators strictly inside Target's typical set (-ln p_T < kappa*H).
+                denom_h = tl.maximum((typical_kappa - 1.0) * target_entropy, 1e-6)
+                w_typ = tl.minimum(
+                    1.0,
+                    tl.maximum(
+                        0.0,
+                        (typical_kappa * target_entropy + target_logprob) / denom_h,
+                    ),
+                )
+                w_typ = tl.where(
+                    (target_entropy > 1e-5) & (target_logprob > float("-inf")),
+                    w_typ,
+                    0.0,
+                )
+                draft_overconc = tl.maximum(0.0, draft_logprob + target_entropy)
+                step_diff = tl.where(
+                    raw_diff < 0.0,
+                    tl.minimum(raw_diff + w_typ * draft_overconc, 0.0),
+                    raw_diff,
+                )
+                log_p = tl.minimum(log_p + step_diff, 0.0)
+            else:
+                log_p = tl.minimum(log_p + raw_diff, 0.0)
         tl.store(cumulative_log_p_ptr + logit_idx, log_p)
 
 
@@ -1260,6 +1354,7 @@ def rejection_sample(
     skip_masked_vocab_blocks: bool = False,
     draft_temperature: torch.Tensor | None = None,
     apply_target_temp: bool = False,
+    typical_kappa: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
     if draft_temperature is None:
@@ -1346,6 +1441,15 @@ def rejection_sample(
     draft_local_sumexp = target_logits.new_empty(
         num_logits, vocab_num_blocks, dtype=torch.float32
     )
+    typical_block_enabled = use_block_verification and typical_kappa > 1.0
+    target_local_z_sumexp = (
+        target_logits.new_empty(num_logits, vocab_num_blocks, dtype=torch.float32)
+        if typical_block_enabled
+        else None
+    )
+    target_local_z_sumexp_stride = (
+        target_local_z_sumexp.stride(0) if target_local_z_sumexp is not None else 0
+    )
     _compute_local_logits_stats_kernel[(num_logits, vocab_num_blocks)](
         target_local_argmax,
         target_local_argmax.stride(0),
@@ -1373,6 +1477,9 @@ def rejection_sample(
         HAS_DRAFT_LOGITS=has_draft_logits,
         draft_temp_ptr=draft_temperature,
         APPLY_TARGET_TEMP=apply_target_temp,
+        target_local_z_sumexp_ptr=target_local_z_sumexp,
+        target_local_z_sumexp_stride=target_local_z_sumexp_stride,
+        COMPUTE_TARGET_ENTROPY=typical_block_enabled,
     )
 
     # Precompute the running joint ratio and residual mass for block
@@ -1412,6 +1519,10 @@ def rejection_sample(
             HAS_DRAFT_LOGITS=has_draft_logits,
             draft_temp_ptr=draft_temperature,
             APPLY_TARGET_TEMP=apply_target_temp,
+            target_local_z_sumexp_ptr=target_local_z_sumexp,
+            target_local_z_sumexp_stride=target_local_z_sumexp_stride,
+            typical_kappa=typical_kappa,
+            TYPICAL_BLOCK_ENABLED=typical_block_enabled,
             num_warps=1,
         )
 

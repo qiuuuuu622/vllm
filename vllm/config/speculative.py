@@ -830,6 +830,14 @@ class SpeculativeConfig:
     fly_entropy_top_k: int = Field(default=3, ge=1)
     """Number of largest target probabilities used by FLy's entropy gate."""
 
+    typical_posterior_kappa: float = Field(default=0.0, ge=0.0)
+    """Shannon AEP typical-set outer-boundary multiplier (kappa) for block
+    verification (`rejection_sample_method="block"`). When > 1.0 (e.g. 1.8),
+    de-concentrates over-confident draft denominators inside the target's
+    typical set (-ln p_T < kappa * H(p_T)) while remaining strictly lossless
+    (KL = 0) outside the typical set and on low-entropy / skewed distributions.
+    0.0 (default) disables typical-set de-concentration."""
+
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
         `ignored_factors` if it does not affect the computation graph.
@@ -885,6 +893,7 @@ class SpeculativeConfig:
             "fly_window_size",
             "fly_entropy_threshold",
             "fly_entropy_top_k",
+            "typical_posterior_kappa",
         }
         factors = get_compile_factors(self, ignored_factors)
         # Eagle3 and extract_hidden_states affect the computation graph because
@@ -2289,6 +2298,18 @@ class SpeculativeConfig:
                 "FLy cost overlay enabled with synthetic acceptance: "
                 "entropy is computed but never used to defer rejections."
             )
+
+        if self.typical_posterior_kappa > 0.0:
+            if self.typical_posterior_kappa <= 1.0:
+                raise ValueError(
+                    "typical_posterior_kappa must be 0.0 (disabled) or > 1.0 "
+                    f"(got {self.typical_posterior_kappa})."
+                )
+            if self.rejection_sample_method != "block":
+                raise ValueError(
+                    "typical_posterior_kappa > 0 requires "
+                    "rejection_sample_method='block'."
+                )
 
         if (
             self.rejection_sample_method in ("synthetic", "fly")

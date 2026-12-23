@@ -170,6 +170,7 @@ class VocabShardedVerifier:
             and (
                 rejection_sampler.watermark_key is not None
                 or rejection_sampler.fly_window_size > 0
+                or getattr(rejection_sampler, "typical_kappa", 0.0) > 1.0
                 or rejection_sampler.synthetic_conditional_rates is not None
             )
         )
