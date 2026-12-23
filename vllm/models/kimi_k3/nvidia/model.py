@@ -2246,11 +2246,7 @@ class KimiMoE(nn.Module):
             or getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False)
         )
         down_proj_in: torch.Tensor | QuantizedActivation | None = shared_mxfp8
-        if (
-            down_proj_in is not None
-            and decode_mxfp8_fuse
-            and num_tokens <= 256
-        ):
+        if down_proj_in is not None and decode_mxfp8_fuse and num_tokens <= 256:
             from vllm.model_executor.kernels.linear.decode_gemv import (
                 linear_uses_decode_gemv,
             )
@@ -3403,10 +3399,8 @@ class KimiDecoderLayer(nn.Module):
             and isinstance(self.mlp, KimiMLP)
             and self.mlp.can_consume_prequantized_mxfp8(post_attn_probe)
         ):
-            norm_states, shared_mxfp8, prefix_sum, residual = (
-                self._post_attn_norm_impl(
-                    hidden_states, residual, prefix_sum, fuse_mxfp8=True
-                )
+            norm_states, shared_mxfp8, prefix_sum, residual = self._post_attn_norm_impl(
+                hidden_states, residual, prefix_sum, fuse_mxfp8=True
             )
             assert shared_mxfp8 is not None
             rows = int(norm_states.shape[0])
@@ -4358,7 +4352,14 @@ class KimiLinearForCausalLM(
         if not getattr(envs, "VLLM_KIMI_K3_SM120_IPC_ATTN_RES_FUSE", False):
             return ()
         tp_size = get_tensor_model_parallel_world_size()
-        if self.use_sequence_parallel and tp_size > 1:
+        use_sp = bool(
+            getattr(
+                self,
+                "use_sequence_parallel",
+                getattr(getattr(self, "model", None), "use_sequence_parallel", False),
+            )
+        )
+        if use_sp and tp_size > 1:
             return (
                 SM120_IPC_ATTN_RES_MAX_ROWS,
                 SM120_IPC_ATTN_RES_MAX_ROWS * tp_size,
